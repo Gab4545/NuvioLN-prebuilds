@@ -1,0 +1,41 @@
+#!/bin/bash
+# A ordem em que a varredura escolhe o proximo trecho: o Cluster do INSTANTE
+# primeiro. Sem a correcao o primeiro alvo e o trecho mais antigo da janela, que
+# e o que custou 18,7 s sem legenda no registro de 23/11.
+# O teste inclui src/mkvass.c para alcancar proximoVarre (estatica) e falha sem a
+# correcao: medido, indice 1 (10 s) em vez de 4 (40 s).
+#   bash tests/mkvass_boca_ordem.sh
+set -eu
+cd "$(dirname "$0")/.."
+DIR=$(mktemp -d "${TMPDIR:-/tmp}/nuvio-boca-ordem.XXXXXX")
+trap 'rm -rf "$DIR"' EXIT
+# The scan ordering is gated to the Tizen 4/5 package (src/mkvass.c), so the test
+# builds with the same define the package uses. A second binary without it must
+# still pass: that is the old ordering, untouched.
+# -lm: llround comes from tempoSrt/tempoAss.
+# -DNV_TPK -include src/tpk.h is what the real build does (tools/tpk.sh:207), and
+# it is not cosmetic: NV_TPK40 makes rede.c call nv_tpk40_etapa, and tpk.h only
+# declares it when both NV_TPK and NV_TPK40 are set. Setting NV_TPK40 alone leaves
+# rede.c with an implicit declaration and the compile fails.
+cc -Isrc -I/usr/include/SDL2 -O1 -Wall -Wno-deprecated-declarations \
+  -DMKVASS_RANGES_POR_SEG=1000 -DNV_TPK -DNV_TPK40 -include src/tpk.h \
+  tests/mkvass_boca_ordem.c src/fontefamilias.c src/imgsub.c src/pgs.c \
+  src/legenda.c src/asssinais.c tests/mkvass_i18n.c src/assrender.c src/assperf.c \
+  src/rede.c src/redeurl.c src/dados.c src/mkv.c \
+  -o "$DIR/test" -lpthread -lm
+mkdir "$DIR/dados"
+NUVIO_DADOS="$DIR/dados" "$DIR/test"
+
+# The ORDERING is gated to the 4/5 package, and that is a preprocessor fact the
+# test can check directly: the line that turns the mouth on must exist only when
+# NV_TPK40 is set. varrerLaco itself needs a live collector and network, so this
+# is the honest proof of the gate rather than a loop that cannot be driven here.
+# grep -c exits 1 on zero matches, and `set -e` would abort right there: the
+# expected result for the 6+ build IS zero. `|| true` is what makes the check
+# able to report a leak instead of dying before it.
+n40=$(cc -Isrc -DNV_TPK -DNV_TPK40 -include src/tpk.h -E src/mkvass.c 2>/dev/null | grep -c 'int boca = !f->bocaSelada' || true)
+n6=$(cc -Isrc -DNV_TPK -include src/tpk.h -E src/mkvass.c 2>/dev/null | grep -c 'int boca = !f->bocaSelada' || true)
+printf "  gate: ordering present with NV_TPK40=%s, without=%s\n" "$n40" "$n6"
+[ "$n40" = 1 ] || { echo "mkvass_boca_ordem: FAILED - the ordering is missing from the 4/5 build"; exit 1; }
+[ "$n6" = 0 ] || { echo "mkvass_boca_ordem: FAILED - the ordering leaked into a non-4/5 build"; exit 1; }
+echo "mkvass_boca_ordem gate: ok"

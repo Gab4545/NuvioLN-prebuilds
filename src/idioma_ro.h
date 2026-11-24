@@ -4516,6 +4516,7 @@
   T("Quatro coisas que você sente sem procurar: o Guia de TV deixa de esperar a rede, a arte não some quando um servidor cai, o MP4 vem primeiro na LG, e na Samsung as imagens param de pesar.", "Patru lucruri pe care le simți fără să cauți: Ghidul TV nu mai așteaptă rețeaua, imaginile nu dispar când pică un server, MP4 vine primul pe LG, iar pe Samsung imaginile nu mai încarcă televizorul."),
   T("Quatro estilos: Dinâmica, estilizada, gradiente e imersiva.", "Patru stiluri: dinamic, stilizat, gradient și imersiv."),
   T("Que parte da volta do cartaz a borda iluminada percorre.", "Cât din conturul afișului parcurge marginea luminoasă."),
+  T("Queima lenta: aperte OK para voltar ao original", "Burn-in is slow to start. Press OK to go back to the original."),
   T("Queimar ASS pelo TorBox", "Arde ASS cu TorBox"),
   T("Queimar na imagem", "Arde în imagine"),
   T("Quem assiste e curte o mesmo que você", "Oameni care se uită și apreciază aceleași lucruri ca tine"),

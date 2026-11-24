@@ -4517,6 +4517,7 @@
   T("Quatro coisas que você sente sem procurar: o Guia de TV deixa de esperar a rede, a arte não some quando um servidor cai, o MP4 vem primeiro na LG, e na Samsung as imagens param de pesar.", "Bốn điều bạn cảm nhận được mà không cần nhìn: Hướng dẫn TV không còn chờ mạng, hình ảnh không biến mất khi máy chủ sập, MP4 được ưu tiên trên LG, và trên Samsung hình ảnh không còn làm TV nặng nề."),
   T("Quatro estilos: Dinâmica, estilizada, gradiente e imersiva.", "Bốn kiểu: Màu phù hợp, styled, gradient và immersive."),
   T("Que parte da volta do cartaz a borda iluminada percorre.", "Viền sáng chạy dọc bao nhiêu phần đường viền của poster."),
+  T("Queima lenta: aperte OK para voltar ao original", "Burn-in is slow to start. Press OK to go back to the original."),
   T("Queimar ASS pelo TorBox", "Ghi cứng ASS qua TorBox"),
   T("Queimar na imagem", "Ghi cứng vào hình"),
   T("Quem assiste e curte o mesmo que você", "Những người xem và thích giống bạn"),

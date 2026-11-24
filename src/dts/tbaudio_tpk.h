@@ -44,9 +44,6 @@ int  tba_modo(void);
 /* The session failed to prepare (TorBox playlist, original file): 1 with the
  * reason (no URL). The player's open fails too; video_tpk.c falls back. */
 int  tba_falhou(char *motivo, size_t n);
-/* That failure was TorBox sending no video: its playlist came, segment 0
- * did not (owner 22/11/2026). video_tpk.c skips the retry and re-adds. */
-int  tba_sem_video(void);
 /* 1 once the playlists are built (tracks known). */
 int  tba_pronto(void);
 /* Passthrough: renditions offered (= the TV player's audio list, in order) and
@@ -58,6 +55,8 @@ void tba_definir_audio(int audio_ordinal);
 int  tba_audio(void);
 /* A summary line for the 10 s log (counts, timings). */
 void tba_log(void);
+// A seek on Nuvio's stream: log the TV's next 16 requests with the time since it.
+void tba_marcar_busca(void);
 
 /* S2 (logging only): sockets to TorBox's hosts in /proc/net/tcp(6),
  * ESTABLISHED, including the TV player's. tba_sockets_vigiar resolves the

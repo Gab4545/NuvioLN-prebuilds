@@ -53,7 +53,6 @@
 #include <stdio.h>
 #include <string.h>
 #include <time.h>
-static double posBruta(void);
 
 typedef void (*FnAbrir)(const char *url, const char *cabecalhos);
 typedef void (*FnSemArg)(void);
@@ -268,12 +267,7 @@ static MkvFaixa mkvFx[MKV_MAX_FAIXAS];
 // TorBox burn-in state (see the TORBOX BURN-IN block below).
 static struct {
   int ativo, pend, desistiu, voltar;
-  int pre, preFeito, decidido;  // TorBox first: the player is held for TorBox; decidido = auto choice made
-  Uint32 preDesde;
-  // TorBox first without the file's header yet (owner 18/11): the player is
-  // held up to TB_CAB_ESPERA_MS while mkvass's prefetch reads it. cabDesistiuEm:
-  // when the hold gave up (logs how late the header came).
-  int cabEspera; Uint32 cabDesde, cabDesistiuEm;
+  int decidido;                 // the automatic choice was made for this file
   int leg, sub, audio;          // the burned menu entry, TorBox's subtitle/audio indices
   Uint32 pediuEm, abriuEm, logEm;
   double alvo, durOrig;
@@ -294,6 +288,9 @@ static struct {
   // a notice asks for OK (until tardioAte) before switching; aviso: 1 = show
   // the notice, 2 = switched (Main leaves the burned ASS track), read once.
   int registrando, tardio, aviso;
+  // lento: the switched-to burned stream had no picture after TB_LENTO_MS; the
+  // "slow to start" notice is up and OK goes back to the original (24/11/2026).
+  int lento;
   int tirarMain;   // the burned picture just opened: Main leaves the burned ASS track (faixas.c, 22/11/2026)
   Uint32 tardioAte;
   char urlTardio[4096];
@@ -361,7 +358,7 @@ static struct {
   int sondando, naoSup; // naoSup: a TV acusou NotSupportedAudioCodec
   // REABRINDO: o convertido abre outro player (seek do progressivo, reconexao,
   // troca no meio do filme) numa fonte que ja mostrou quadro. Para o app isso e
-  // um seek, nao uma fonte abrindo: video_pronto() segue 1 e posBruta() fica
+  // um seek, nao uma fonte abrindo: video_pronto() segue 1 e video_pos() fica
   // no alvo, senao o cartao "Abrindo fonte" e os prazos de abertura do app.c
   // (aberturaVencida, escolha manual) tratam a fonte como morta.
   int reabrindo; double posMantida; Uint32 reabriuEm, reabTocandoEm;
@@ -439,7 +436,6 @@ static int convPossivel(void);
 static int faixasDaTv(void);
 static void montarListaQueimada(void);
 static int listaDoArquivo(VideoFaixa *a, int *na, VideoFaixa *l, int *nl);
-static void tbSoltar(const char *porque);
 // A ORDEM DO AUDIO (audioescolha.h) sobre a lista do menu: as faixas que a TV
 // toca e as DTS/TrueHD do arquivo que o menu acrescenta (acrescentarRecusadas;
 // escolhida, converte). Sem escolha da regra, fica a do arquivo.
@@ -607,7 +603,6 @@ static struct {
 } mf;
 static char mfEspUrl[sizeof urlAtual], mfEspCab[sizeof cabecalhos];
 static int mfEsperarAntes(const char *url, const char *cab);
-static int tbSegurarAntes(const char *url, const char *cab);
 static int modoAss(void);   // mkvfix.h: Hidden / Void for this TV (below, next to tizenMaior)
 static atomic_int mfRecusas;   // EV_BUSCA_FALHOU (fio do host)
 static atomic_int mfAviso;     // video_tpk_aviso_busca consome
@@ -696,11 +691,20 @@ static void abrirHost(const char *url, const char *cab) {
     snprintf(hostUrl, sizeof hostUrl, "%s", url ? url : "");
     snprintf(hostCab, sizeof hostCab, "%s", cab ? cab : "");
   }
-  if (tbSegurarAntes(url, cab)) return;   // TorBox first: tbBombear opens when the pick is known
   if (mfEsperarAntes(url, cab)) return;   // mfBombear abre quando a sonda responder
-  // The burned stream: the subtitle clock is anchored where the host starts it
-  // (the point of the reopen after Home/sleep, else 0): tbrelogio.h.
-  if (tb.ativo && url && !strcmp(url, tb.url)) tbr_ancorar(hostPontoMs() / 1000.0);
+  // The burned stream: the subtitle clock is anchored at 0 (opened at 0, then
+  // the seek after ready lands it; as on 16/11). The reopen after Home/sleep
+  // starts at its point (retCab): anchored there (7f26ac3e9).
+  if (tb.ativo && url && !strcmp(url, tb.url)) {
+    /* Never at the saved point (owner 24/11/2026, back to 16/11): it opens at
+     * 0 and the seek after ready lands it. */
+    if (!retCab && ini.estado == 0 && !ini.enviado) {
+      ini.estado = -1;
+      printf("[video] saved point: the app seeks after ready (TorBox's burned stream opens at 0)\n");
+      fflush(stdout);
+    }
+    tbr_ancorar(retCab ? hostPontoMs() / 1000.0 : 0);
+  }
   hostAbrir(nv_media_url(url), cab);
 }
 
@@ -733,6 +737,7 @@ void nv_tpk_video_evento(int tipo, int a, int b) {
       atomic_store(&incertaTick, SDL_GetTicks() | 1u);
       atomic_store(&posIncerta, 1);
       atomic_store(&tbAudioDiagBusca, SDL_GetTicks() | 1u);
+      if (tb.ativo && tb.tba) tba_marcar_busca();
       break;
     case EV_CONSULTA_LENTA: atomic_store(&consultaLentaEm, SDL_GetTicks() | 1u); break;
     case EV_PRONTO:  durMs = a; pronto = 1; break;
@@ -1100,9 +1105,21 @@ static int tbConvertidoDeNovo(double alvo) {
   return mf && faixaRecusada(mf) && convPossivel() &&
          convIniciar(f->stream_id, alvo, "burn-in off: the DTS/TrueHD track converts again");
 }
+#ifndef TB_LENTO_MS
+#define TB_LENTO_MS 10000u   // owner 24/11/2026: the "slow to start" notice
+#endif
+/* The "slow to start" notice ends (the burned stream started, or it went back
+ * to the original): faixas.c takes the toast down (aviso 4). */
+static void tbLentoFim(const char *porque) {
+  if (!tb.lento) return;
+  tb.lento = 0; tb.aviso = 4;
+  printf("[tbburn] slow start notice down: %s\n", porque);
+  fflush(stdout);
+}
 static void tbDesligar(const char *porque, int desistir) {
-  double alvo = posBruta(), corr;
+  double alvo = video_pos(), corr;
   if (!tb.ativo) return;
+  tbLentoFim("back to the original");
   // The player's clock on the burned stream runs behind its picture
   // (tbrelogio.h): the original reopens where the picture was (owner 15/11).
   corr = tbr_correcao();
@@ -1147,13 +1164,12 @@ static void tbSemVideo(const char *porque) {
     tbburn_readicionar(urlAtual, sub, aud);
   }
 }
-/* The burned stream is opening (TorBox first holding the player, a request in
- * flight, or the player handed a burned stream that hasn't played yet): its
- * own deadline falls back to the original (log 21: the manual-pick watchdog
- * fired at 25 s, burn-in fell back at 30 s, the original played and the
- * "source didn't respond" message stayed on screen). */
+/* The switch to the burned stream is in progress: the player was handed it and
+ * it hasn't played yet. Its own deadlines go back to the original (log 21: the
+ * manual-pick watchdog must not call the source dead meanwhile). The original
+ * always plays first (owner 24/11/2026), so a pending request is not this. */
 int video_tpk_queimar_abrindo(void) {
-  return tb.pre || tb.cabEspera || (tb.pend && !tb.registrando) || (tb.ativo && tb.esperaDesde);
+  return tb.ativo && tb.esperaDesde;
 }
 // Asks TorBox to burn menu entry `i` (a burnable track).
 static void tbPedir(int i, const char *porque) {
@@ -1163,11 +1179,10 @@ static void tbPedir(int i, const char *porque) {
   tb.registrando = 0; tb.tardio = 0;   // a new request replaces a re-add still waiting
   if (!tb.ativo) tb.durOrig = durMs / 1000.0;
   printf("[tbburn] burn in subtitle %d (%s, %s) [%s]: asking TorBox (subtitle %d, audio %d; playing %s)\n", i,
-         faixaLeg[i].rotulo, faixaLeg[i].codec, porque, sub, aud, tb.ativo ? "TorBox's stream" : tb.pre ? "nothing yet" : "the original file");
+         faixaLeg[i].rotulo, faixaLeg[i].codec, porque, sub, aud, tb.ativo ? "TorBox's stream" : "the original file");
   fflush(stdout);
   tbburn_pedir(urlAtual, sub, aud);
 }
-static void tbSoltar(const char *porque);
 // The Burn in list (legendasui.c): a burnable track, or -1 = Off. A pick is
 // remembered for the show and lasts for the session (tbburn_definir_escolha).
 void video_tpk_queimar_faixa(int i) {
@@ -1199,7 +1214,6 @@ void video_tpk_queimar_faixa(int i) {
     if (tbHdr()) tbburn_hdr_lembrar(0);
     NV_PASSO("Burn in Off: cancel/release");
     if (tb.pend || tb.registrando) { tb.pend = 0; tb.registrando = 0; tb.tardio = 0; tbburn_cancelar(); printf("[tbburn] request dropped: Burn in Off\n"); fflush(stdout); }
-    if (tb.pre) tbSoltar("Burn in Off");
     NV_PASSO("Burn in Off: back to the original");
     if (tb.ativo) tbDesligar("Burn in Off", 0);
     printf("[tbburn] Burn in Off handled in %u ms\n", (unsigned)(SDL_GetTicks() - t0));
@@ -1227,7 +1241,7 @@ int video_tpk_queimada(void) { return tb.ativo || tb.pend ? tb.leg : -1; }
  * carries the signs). -1 = burned or being asked for, held, or not wanted. */
 int video_tpk_queimar_desejada(void) {
   const char *porque = "";
-  if (!ativo || emTrailer || tb.ativo || tb.pend || tb.pre || tb.cabEspera) return -1;
+  if (!ativo || emTrailer || tb.ativo || tb.pend) return -1;
   if (!tbburn_pode()) return -1;
   return tbAutoFaixa(1, &porque);
 }
@@ -1239,6 +1253,19 @@ int video_tpk_queimar_tirar_main(void) { int v = tb.tirarMain; tb.tirarMain = 0;
  * TorBox's burned stream at the current point. 1 = done (the OK is used). */
 static void tbTardioAbrir(const char *m);
 int video_tpk_queimar_tardio_ok(void) {
+  if (tb.lento) {
+    /* "Burn-in is slow to start" (owner 24/11/2026): OK goes back to the
+     * original where the burned stream was opened, Nuvio draws the subtitles,
+     * burn-in off for this playback (Burn in asks again). */
+    tb.lento = 0;
+    if (!tb.ativo || !tb.esperaDesde || pronto) return 0;
+    printf("[tbburn] slow start: OK pressed %u ms after the switch: back to the original\n",
+           (unsigned)(SDL_GetTicks() - tb.esperaDesde));
+    fflush(stdout);
+    tb.esperaDesde = 0;
+    tbDesligar("the viewer chose the original (burned stream slow to start)", 1);
+    return 1;
+  }
   if (!tb.tardio) return 0;
   if (SDL_GetTicks() - tb.tardioAte < 0x80000000u || !ativo || emTrailer || !tb.urlTardio[0]) {
     if (tb.tardio) { printf("[tbburn] late burn-in: the notice ran out without OK; Nuvio keeps drawing (pick Burn in to ask again)\n"); fflush(stdout); }
@@ -1256,166 +1283,13 @@ static void tbTardioAbrir(const char *m) {
   char u[sizeof tb.urlTardio];
   snprintf(u, sizeof u, "%s", m);
   tbUrlPlayer(u);
-  tb.ativo = 1; tb.abriuEm = SDL_GetTicks(); tb.alvo = posBruta(); tb.tocouLog = 0; tb.logEm = SDL_GetTicks();
+  tb.ativo = 1; tb.abriuEm = SDL_GetTicks(); tb.alvo = video_pos(); tb.tocouLog = 0; tb.logEm = SDL_GetTicks();
   printf("[tbburn] opening TorBox's burned stream at %.1f s\n", tb.alvo);
   fflush(stdout);
   tb.tirarMain = 1;   // Main leaves the ASS track TorBox now burns (if it is that track)
   tbReabrir(tb.alvo);
 }
 
-// TORBOX FIRST (owner 13/11): with "Burn in ASS with TorBox" on, a file whose
-// header (read before the open) has an embedded ASS track does not open the
-// original yet: the track to burn is decided from the header (remembered for
-// the show, else Signs & Songs, else dialogue) and TorBox's stream is the first
-// thing the player opens. Main is picked meanwhile on the other tracks. TorBox
-// failing or silent for 15 s, or Off remembered -> the original opens as before.
-static char tbPreUrl[sizeof urlAtual], tbPreCab[sizeof cabecalhos];
-#ifndef TB_CAB_ESPERA_MS
-#define TB_CAB_ESPERA_MS 3000u   // owner 18/11
-#endif
-static void guardarMkv(const MkvFaixa *fx, int n);
-// The header mkvass's prefetch already read (no network), now rather than at
-// sondaMkv's next 500 ms look.
-/* Called every frame while the header is awaited (tbBombear, tbCabEsperar).
- * Log 9 (Fate E01, 17 MB Tracks): the prefetch kept the same 64 KB prefix and
- * this parsed it again every frame, two log lines each time (1,471x). Now the
- * prefix is parsed only when it grew for this URL, and an incomplete one is
- * logged once. */
-static void tbCabecalhoJa(void) {
-  static unsigned urlVista;
-  static long nVisto;
-  unsigned char *cab = NULL;
-  long cabN = 0;
-  unsigned h = 2166136261u;
-  if (mkvEstado != 1 || !urlAtual[0] || !mkvass_cabecalho(urlAtual, &cab, &cabN)) return;
-  for (const char *p = urlAtual; *p; p++) { h ^= (unsigned char)*p; h *= 16777619u; }
-  if (h != urlVista) { urlVista = h; nVisto = 0; }
-  if (cabN <= nVisto) { free(cab); return; }   // the same prefix as last time: nothing new to read
-  { MkvFaixa *fx = calloc(MKV_MAX_FAIXAS, sizeof *fx);
-    int n = fx ? mkv_faixas_do_trecho(cab, cabN, fx, MKV_MAX_FAIXAS, NULL, 0, NULL) : 0;
-    if (n > 0 || !nVisto) {
-      printf("[mkv] sonda pelo trecho da pre-busca (%ld bytes, sem rede, TorBox first): %d faixa(s)%s\n", cabN, n,
-             n > 0 ? "" : "; read again only when more of the header arrives");
-      fflush(stdout);
-    }
-    nVisto = cabN;
-    if (n > 0) { guardarMkv(fx, n); mkvEstado = 3; }
-    free(fx); }
-  free(cab);
-}
-/* The held URL. Log 6 (CRUCiBLE): the header arrived during the hold, so
- * tbCabEsperar called abrirHost(tbPreUrl, tbPreCab), which came back here with
- * url == tbPreUrl. snprintf onto its own source is undefined, and glibc writes
- * the terminator first: the URL became "" and the host refused the source
- * (InvalidUri), blaming a good source. Same buffer = already held. */
-static void tbGuardarPre(const char *url, const char *cab) {
-  if (url != tbPreUrl) snprintf(tbPreUrl, sizeof tbPreUrl, "%s", url ? url : "");
-  if (cab != tbPreCab) snprintf(tbPreCab, sizeof tbPreCab, "%s", cab ? cab : "");
-}
-static int tbSegurarAntes(const char *url, const char *cab) {
-  static VideoFaixa a[MAX_FAIXAS], l[MAX_FAIXAS];
-  AudioCand c[MAX_FAIXAS];
-  const char *porque = "";
-  int na, nl, i, o, k;
-  if (tb.preFeito || tb.ativo || tb.pend || tb.desistiu || !reconPermitida || emTrailer || !urlAtual[0]) return 0;
-  if (!url || mkvfix_e_url(url) || !ajustes_leg_queimar() || !tbburn_pode()) return 0;
-  if (mkvEstado == 1) tbCabecalhoJa();
-  // The header is still being read (owner 18/11): hold the player for it, up
-  // to TB_CAB_ESPERA_MS (tbCabEsperar), instead of opening the original first.
-  if (mkvEstado == 1 && !fonteMp4) {
-    if (!tb.cabEspera) {
-      int fase = mkvass_prebusca_fase();
-      tb.cabEspera = 1; tb.cabDesde = SDL_GetTicks();
-      tbGuardarPre(url, cab);
-      printf("[tbburn] TorBox first: the file's header is not read yet; holding the player up to %u ms for it "
-             "(header prefetch %s)\n", TB_CAB_ESPERA_MS, fase == 1 ? "running" : fase == 2 ? "ended" : "not started yet");
-      fflush(stdout);
-    }
-    return 1;
-  }
-  if (mkvEstado != 3 || !mkvTemAss()) {
-    if (mkvEstado != 3) {
-      tb.preFeito = 1;
-      printf("[tbburn] TorBox first: the file's header is not read yet (state %d); the original opens first\n", mkvEstado);
-      fflush(stdout);
-    }
-    return 0;
-  }
-  tb.preFeito = 1;
-  listaDoArquivo(a, &na, l, &nl);
-  memcpy(faixaAudio, a, (size_t)na * sizeof *a); memcpy(faixaLeg, l, (size_t)nl * sizeof *l);
-  nAudio = na; nLeg = nl; audioAtual = 0; legAtual = -1;
-  // The audio rule on the file's tracks: TorBox transcodes any of them.
-  for (i = 0; i < na; i++) {
-    c[i].idioma = a[i].idioma; c[i].codec = a[i].codec; c[i].rotulo = a[i].rotulo; c[i].canais = a[i].canais;
-    c[i].dts = audioesc_dts_truehd(a[i].codec, a[i].rotulo); c[i].pode = 1;
-    c[i].numero = video_audio_numero_memoria(&a[i]);
-  }
-  k = na > 0 ? audioesc_escolher(c, na, &o) : -1;
-  if (k >= 0) audioAtual = k;
-  faixasLidas = 1; faixasNovas = 0; faixasEm = SDL_GetTicks();
-  tb.decidido = 1;
-  k = tbAutoFaixa(1, &porque);
-  if (k < 0) {
-    printf("[tbburn] TorBox first: nothing to burn (%s); the original opens\n", porque);
-    fflush(stdout);
-    return 0;
-  }
-  tb.pre = 1; tb.preDesde = SDL_GetTicks();
-  tbGuardarPre(url, cab);
-  printf("[tbburn] TorBox first: holding the player; the file has %d audio, %d subtitle(s) (audio %d chosen)\n",
-         na, nl, audioAtual);
-  fflush(stdout);
-  tbPedir(k, porque);
-  return 1;
-}
-// The hold ends without TorBox: the original opens the usual way.
-static void tbSoltar(const char *porque) {
-  if (!tb.pre) return;
-  tb.pre = 0;
-  printf("[tbburn] TorBox first: opening the original after %u ms (%s)\n", (unsigned)(SDL_GetTicks() - tb.preDesde), porque);
-  fflush(stdout);
-  if (!tbPreUrl[0] && hostUrl[0]) {
-    /* Never hand the host an empty URL (log 6). abrirHost copies its argument
-     * into hostUrl, so pass copies, not hostUrl itself. */
-    static char u[sizeof hostUrl], c[sizeof hostCab];
-    snprintf(u, sizeof u, "%s", hostUrl); snprintf(c, sizeof c, "%s", hostCab);
-    printf("[tbburn] the held URL was empty: opening the last URL given to the player instead\n");
-    fflush(stdout);
-    abrirHost(u, c);
-    return;
-  }
-  abrirHost(tbPreUrl, tbPreCab);
-}
-// Every frame while the player is held for the header (tbSegurarAntes): the
-// header arrived -> TorBox first decides as usual; nothing would burn, no
-// prefetch is reading it, or TB_CAB_ESPERA_MS passed -> the original opens.
-static void tbCabEsperar(void) {
-  Uint32 t = SDL_GetTicks() - tb.cabDesde;
-  const char *porque = NULL;
-  int fase;
-  TbFaixa m;
-  if (!ativo || parado) { tb.cabEspera = 0; return; }
-  if (mkvEstado == 1) tbCabecalhoJa();
-  if (mkvEstado == 3) {
-    tb.cabEspera = 0;
-    printf("[tbburn] TorBox first: the file's header arrived %u ms into the hold\n", (unsigned)t);
-    fflush(stdout);
-    abrirHost(tbPreUrl, tbPreCab);   // tbSegurarAntes decides now
-    return;
-  }
-  fase = mkvass_prebusca_fase();
-  if (tbburn_memoria(&m) == 1) porque = "Off is remembered for this show";
-  else if (tbburn_hdr_da_fonte() && !tbburn_hdr_permitido()) porque = "HDR source: Off unless turned On for this show";
-  else if (mkvEstado != 1) porque = "the header is being read by the player's own probe";
-  else if (fase != 1) porque = fase == 2 ? "the header prefetch ended without it" : "no header prefetch for this source";
-  else if (t >= TB_CAB_ESPERA_MS) porque = "time is up";
-  if (!porque) return;
-  tb.cabEspera = 0; tb.preFeito = 1; tb.cabDesistiuEm = SDL_GetTicks() | 1u;
-  printf("[tbburn] TorBox first: no header after %u ms (%s); the original opens first\n", (unsigned)t, porque);
-  fflush(stdout);
-  abrirHost(tbPreUrl, tbPreCab);
-}
 static const char *const TBA_NOME[TBA_MODOS] = { "Passthrough", "TorBox audio" };
 static const char *const TBA_ROTULO[TBA_MODOS] = { "Passthrough", "Áudio do TorBox" };
 // TorBox's burned stream is ready (`m`): what the TV player opens. Settings >
@@ -1438,18 +1312,16 @@ static int tbcAcumular(const void *d, size_t n, void *u) {
   if (k) { memcpy(a->b + a->n, d, k); a->n += k; }
   return a->n < a->max;   // 0 stops the transfer at the cap
 }
-/* GET into memory, capped at `max` (the transfer stops there: what arrived
- * counts). Owner 23/11/2026 (log 15): never a Range header. A segment head is
- * the whole segment asked for and cut at the cap, as a browser's HLS player
- * asks: TorBox's encoder left a Range on a segment still being encoded
- * unanswered. `prazoMs` 0 = 15 s. */
-static unsigned char *tbcBaixar(const char *url, size_t max, unsigned prazoMs, size_t *n, char *final, size_t fn, int *st) {
+static unsigned char *tbcBaixar(const char *url, size_t max, int cabeca, size_t *n, char *final, size_t fn, int *st) {
   RedePedido p; RedeResposta r; TbcAcum a;
+  char faixa[64];
+  const char *cabs[2] = { NULL, NULL };
   memset(&p, 0, sizeof p); memset(&r, 0, sizeof r);
   a.b = malloc(max + 1); a.n = 0; a.max = max;
   if (!a.b) return NULL;
-  p.url = url; p.prazo_ms = prazoMs ? prazoMs : 15000; p.seguir = 1; p.rebaixar_midia = 1;
+  p.url = url; p.prazo_ms = 15000; p.seguir = 1; p.rebaixar_midia = 1;
   p.max_bytes = REDE_CORPO_MAXIMO;   // the cap is tbcAcumular's
+  if (cabeca) { snprintf(faixa, sizeof faixa, "Range: bytes=0-%zu", max - 1); cabs[0] = faixa; p.cabecalhos = cabs; }
   p.receber_corpo = tbcAcumular; p.corpo_usuario = &a;
   rede_pedir(&p, &r);
   *st = r.status;
@@ -1511,11 +1383,11 @@ static void *tbcFio(void *u) {
     if (tbcPlGer == g && seg >= 0 && seg < tbcPl.nseg) uri = strdup(tbcPl.seg[seg].uri);
     pthread_mutex_unlock(&tbcTrava);
     if (!uri) break;
-    h = tbcBaixar(uri, 256u * 1024u, 0, &n, NULL, 0, &st);
+    h = tbcBaixar(uri, 256u * 1024u, 1, &n, NULL, 0, &st);
     free(uri);
     if (!h || !tba_ts_primeiro_pts(h, n, &pts)) { free(h); tbcFalhou("a segment head gave no video PTS", st, 0); break; }
     free(h);
-    printf("[tbburn] subtitle clock: segment %d head read (TorBox audio; whole segment asked, no Range): first PTS %.3f s, %zu bytes in %u ms\n",
+    printf("[tbburn] subtitle clock: segment %d head read (TorBox audio): first PTS %.3f s, %zu bytes in %u ms\n",
            seg, pts, n, (unsigned)(SDL_GetTicks() - t0));
     fflush(stdout);
     tbr_pts(g, seg, pts);
@@ -1565,6 +1437,7 @@ static void tbUrlPlayer(const char *m) {
     memset(&cv, 0, sizeof cv); cv.buscarMs = -1;
   }
   tba_sockets_vigiar(m, urlAtual, NULL, NULL);
+  tbLentoFim("a new burned stream");
   tb.esperaDesde = SDL_GetTicks();
   if (modo != TBA_TORBOX && tba_disponivel() &&
       tba_abrir(m, urlAtual, cabecalhos, aud, modo, loc, sizeof loc)) {
@@ -1587,13 +1460,6 @@ static void tbBombear(void) {
   // A re-added file registering: its last two asks count from when the
   // original plays (owner 23/11/2026).
   if (tb.registrando && pronto && !emTrailer) tbburn_registro_tocando();
-  if (tb.cabEspera) { tbCabEsperar(); return; }
-  if (tb.cabDesistiuEm && mkvEstado == 1) tbCabecalhoJa();   // a late header: noticed now, not at sondaMkv's next look
-  if (tb.cabDesistiuEm && mkvEstado == 3) {
-    printf("[tbburn] the file's header arrived %u ms after the hold gave up\n", (unsigned)(SDL_GetTicks() - tb.cabDesistiuEm));
-    fflush(stdout);
-    tb.cabDesistiuEm = 0;
-  }
   tbcBombear();
   // Subtitle reader: 2 connections while burned, 1 while sync's reference is
   // on the network (it closes its own after): never more than 4 on TorBox
@@ -1619,11 +1485,10 @@ static void tbBombear(void) {
      * asks twice more, 2 s and 8 s into playback (owner 23/11/2026). */
     if (e == TBB_ESPERANDO && tb.pend) {
       printf("[tbburn] TorBox is registering the re-added file: %s; Nuvio draws the subtitles meanwhile, "
-             "and switches to TorBox's stream by itself when it is ready\n", tb.pre ? "opening the original now" : "the original keeps playing");
+             "and switches to TorBox's stream by itself when it is ready\n", "the original keeps playing");
       fflush(stdout);
       tb.pend = 0; tb.registrando = 1; tb.voltar = 2;
       tb.aviso = 2;   // log 12 (owner 23/11/2026): say it's on its way, not "not in your TorBox"
-      if (tb.pre) tbSoltar("TorBox is registering the re-added file");
       return;
     }
     if (tb.registrando) {
@@ -1648,37 +1513,10 @@ static void tbBombear(void) {
       fflush(stdout);
       return;
     }
-    if (e == TBB_PRONTO && tb.pre) {
-      // TorBox first: the burned stream is the first open, at the saved point
-      // when there is one (hostAbrir: X-Nuvio-Start; owner 18/11).
-      tb.pend = 0; tb.pre = 0;
-      tb.ativo = 1; tb.abriuEm = SDL_GetTicks(); tb.alvo = hostPontoMs() / 1000.0; tb.tocouLog = 0; tb.logEm = SDL_GetTicks();
-      tb.durOrig = 0;
-      printf("[tbburn] TorBox first: opening TorBox's burned stream %u ms after the hold began\n",
-             (unsigned)(SDL_GetTicks() - tb.preDesde));
-      if (tb.alvo > 0) printf("[tbburn] TorBox first: the burned stream starts at %.1f s (saved point; no segment 0 first)\n", tb.alvo);
-      fflush(stdout);
-      tbUrlPlayer(m);
-      tb.tirarMain = 1;   // owner 22/11/2026: Nuvio stops drawing the track TorBox burns
-      abrirHost(tb.url, "");
-      return;
-    }
-    if (tb.pre && e != TBB_PRONTO && e != TBB_FALHOU && SDL_GetTicks() - tb.pediuEm > 15000u) {
-      tb.pend = 0; tb.desistiu = 1; tb.voltar = 1;
-      tbburn_cancelar();
-      tbSoltar("TorBox gave no stream in 15 s; Nuvio draws the subtitles");
-      return;
-    }
-    if (e == TBB_FALHOU && tb.pre) {
-      tb.pend = 0; tb.desistiu = 1; tb.voltar = 1;
-      tbburn_cancelar();
-      tbSoltar(motivo[0] ? motivo : "TorBox failed");
-      return;
-    }
     if (e == TBB_PRONTO) {
       tb.pend = 0;
       tbUrlPlayer(m);
-      tb.ativo = 1; tb.abriuEm = SDL_GetTicks(); tb.alvo = posBruta(); tb.tocouLog = 0; tb.logEm = SDL_GetTicks();
+      tb.ativo = 1; tb.abriuEm = SDL_GetTicks(); tb.alvo = video_pos(); tb.tocouLog = 0; tb.logEm = SDL_GetTicks();
       printf("[tbburn] opening TorBox's burned stream at %.1f s (%u ms after the request)\n", tb.alvo,
              (unsigned)(SDL_GetTicks() - tb.pediuEm));
       fflush(stdout);
@@ -1695,7 +1533,7 @@ static void tbBombear(void) {
   if (tb.ativo && !tb.tocouLog && pronto && tocando && !cv.reabrindo) {
     tb.tocouLog = 1;
     printf("[tbburn] burned stream playing %u ms after opening | timeline check: asked %.1f s, player at %.1f s; "
-           "duration TorBox %.1f s vs file %.1f s\n", (unsigned)(SDL_GetTicks() - tb.abriuEm), tb.alvo, posBruta(),
+           "duration TorBox %.1f s vs file %.1f s\n", (unsigned)(SDL_GetTicks() - tb.abriuEm), tb.alvo, video_pos(),
            durMs / 1000.0, tb.durOrig);
     fflush(stdout);
   }
@@ -1708,8 +1546,22 @@ static void tbBombear(void) {
                   socks, meus, por[0], por[1], meus >= 0 ? socks - meus : -1);
     printf("[tbburn] 10s: playing %s at %.1f s | Nuvio's requests to TorBox in flight now %d, most %d | %s | "
            "subtitle reader cap %d%s\n", tb.tba ? "Nuvio's stream (TorBox picture + original audio)" : "TorBox's stream",
-           posBruta(), agora, pico, so, legref_em_rede() > 0 ? 1 : 2, legref_em_rede() > 0 ? " (sync reading)" : "");
+           video_pos(), agora, pico, so, legref_em_rede() > 0 ? 1 : 2, legref_em_rede() > 0 ? " (sync reading)" : "");
     fflush(stdout);
+    /* Who reads the original file besides the audio (owner 24/11/2026, burn-in
+     * sound after seeks): the subtitle reader and sync's reference reader, MiB
+     * in these 10 s and requests in flight now. The audio reader's own line is
+     * tba_log's "10s file reader"; the TV's sockets are above. */
+    { static long long mkAnt, lgAnt; static Uint32 tAnt;
+      long long mk = 0, lg = legref_rede_bytes();
+      int mkVoo = 0, mkPed = 0;
+      double dt = tAnt ? (SDL_GetTicks() - tAnt) / 1000.0 : 10.0;
+      mkvass_rede_uso(&mk, &mkVoo, &mkPed);
+      printf("[tbburn] 10s readers of the original file: subtitle reader %.2f MiB (%.1f Mbit/s), %d request(s) in flight, %d so far | "
+             "sync reference %.2f MiB, %d in flight\n",
+             (mk - mkAnt) / 1048576.0, dt > 0 ? (mk - mkAnt) * 8.0 / 1e6 / dt : 0.0, mkVoo, mkPed,
+             (lg - lgAnt) / 1048576.0, legref_em_rede());
+      mkAnt = mk; lgAnt = lg; tAnt = SDL_GetTicks(); }
     if (tb.tba) { tba_log(); if (hEscolher) hEscolher(6, 2); }
   }
   if (tb.ativo && tb.tba && hEscolher) {
@@ -2335,7 +2187,7 @@ static int faixasDaTv(void) {
 }
 static void convSondar(int modo, const char *motivo) {
   if (parado || cv.ativo || cv.sondando || !convPossivel() || strstr(urlAtual, ".m3u8")) return;
-  if (!convAbrirSessao(-1, modo, posBruta(), cv.url, sizeof cv.url)) return;
+  if (!convAbrirSessao(-1, modo, video_pos(), cv.url, sizeof cv.url)) return;
   cv.sondando = 1; cv.modo = modo;
   printf("[dts-tpk] %s, %s: o conversor procura DTS/TrueHD na fonte (modo %s); o original segue tocando\n",
          semCabecalho() ? "MP4" : "MKV", motivo, nomeModo(modo));
@@ -2347,7 +2199,7 @@ static void convSondar(int modo, const char *motivo) {
 static void convDesistir(const char *motivo) {
   // Antes do primeiro quadro o player ainda nao tem posicao: vale onde o
   // convertido abriu (ou o seek pedido no meio).
-  double pos = cv.jaTocou ? posBruta() : cv.seekPend ? cv.seekAlvo : cv.inicio;
+  double pos = cv.jaTocou ? video_pos() : cv.seekPend ? cv.seekAlvo : cv.inicio;
   printf("[dts-tpk] desisti da conversao: %s; voltando a fonte original (sem som) em %.1f s\n", motivo, pos);
   fflush(stdout);
   dts_tpk_fechar();
@@ -2360,7 +2212,7 @@ static void convDesistir(const char *motivo) {
 // A pessoa escolheu uma faixa que a TV toca: volta ao original na posicao e,
 // quando as faixas chegarem, escolhe a de mesmo rotulo (cv.rotuloVolta).
 static void convVoltar(void) {
-  double pos = posBruta();
+  double pos = video_pos();
   printf("[dts-tpk] voltando ao audio da TV (%s) em %.1f s\n", cv.rotuloVolta, pos);
   fflush(stdout);
   dts_tpk_fechar();
@@ -2403,7 +2255,7 @@ static void avaliarAudioTv(void) {
   fflush(stdout);
   if (nRec == nArq && nTv == 0) {
     int t = convPossivel() ? trilhaParaConverter(0) : 0;
-    if (t > 0 && convIniciar(t, posBruta(), i18n("a TV nao listou audio e o arquivo so tem DTS/TrueHD"))) return;
+    if (t > 0 && convIniciar(t, video_pos(), i18n("a TV nao listou audio e o arquivo so tem DTS/TrueHD"))) return;
     if (!cv.offLogado && ajustes_dts_tpk_modo() == DTSTPK_DESLIGADO) {
       cv.offLogado = 1;
       printf("[dts-tpk] teste Desligado: tocando o original (sem som), como o master\n");
@@ -2560,7 +2412,7 @@ static void escolhasPendentes(void) {
     // The position is the frame evidence and this logs it: on a RESUMED episode
     // the seek target can read >= LEG_QUADRO_S before any frame is decoded, and
     // the log would show "first frame" at 2730.12s one tick into the session.
-    printf("[video] tpk: first frame at %.2fs\n", posBruta());
+    printf("[video] tpk: first frame at %.2fs\n", video_pos());
     if (cv.ativo && !cv.tocou)
       printf("[dts-tpk] primeiro quadro do convertido %u ms depois de abrir (modo %s, %s)\n",
              (unsigned)(agora - cv.abriuEm), nomeModo(cv.modo),
@@ -2649,7 +2501,7 @@ static void convBombear(void) {
       if (!cv.sondando) audioNaoSup = 1;
     } else {
       int t = convPossivel() ? trilhaParaConverter(0) : 0;
-      if (t > 0 && convIniciar(t, posBruta(), "a TV acusou NotSupportedAudioCodec")) return;
+      if (t > 0 && convIniciar(t, video_pos(), "a TV acusou NotSupportedAudioCodec")) return;
       if (t <= 0 && mkvN == 0 && convPossivel()) {
         // A sonda do cabecalho nao trouxe faixa nenhuma (host em pausa para
         // leitura lateral, rede): o conversor le o arquivo ele mesmo e decide.
@@ -2684,7 +2536,7 @@ static void convBombear(void) {
     } else if (e == DTSTPK_PRONTO && ((pronto && faixasLidas && (int)(agora - faixasEm) >= 2500) || (cv.naoSup && resgateAte))) {
       // 2,5 s depois da lista: a releitura do audio do host (#165) ja veio.
       char url[256];
-      double pos = posBruta();
+      double pos = video_pos();
       snprintf(url, sizeof url, "%s", cv.url);
       if (modoProg(cv.modo)) dts_tpk_url_em(pos, url, sizeof url);
       printf("[dts-tpk] convertendo o audio da fonte sem cabecalho MKV (%s) a partir de %.1f s, modo %s, saida %s; motivo: %s\n",
@@ -3165,7 +3017,7 @@ void video_bombear(void) {
   // pausa; o watchdog e a reconexao de sempre ficam de fora ate ela terminar.
   int emRet = retVigiar();
   if (retDesistiu) return;
-  double pos = posBruta();
+  double pos = video_pos();
   int preso = atomic_exchange(&playerPreso, -2);
   // Ao vivo (sem reconexao) a tecla recusada so e ignorada, como antes do #412.
   if (!emRet && preso >= -1 && ativo && reconPermitida && !recon.pendente && !falhou) recuperarPlayer(preso);
@@ -3222,35 +3074,36 @@ void video_bombear(void) {
   // A burned stream the TV player never prepares and never reports an error
   // for (Opus, 16/11: stuck at 0.3 s for minutes after the retry): after 30 s
   // it counts as a player error, so the retry / the original file follow.
-  if (tb.ativo && pronto) tb.esperaDesde = 0;
-  /* Owner 22/11/2026 (log 1, Married Couple CRUCiBLE): TorBox gave the
-   * playlist but no video. Nuvio's stream failed already (tba_sem_video,
-   * 10 s): the original opens now (no 30 s wait, no retry in the same mode).
-   * Owner 23/11/2026 (logs 15-18): no re-add and no background asking after
-   * that ("we shouldn't spam TorBox and the TV"); Burn in asks again. */
-  if (tb.ativo && tb.tba && tb.esperaDesde && !pronto && !reconErroPend && !retomando && tba_sem_video())
-    tbSemVideo("Nuvio's stream got no segment 0 from TorBox");
+  if (tb.ativo && pronto) { tb.esperaDesde = 0; tbLentoFim("it started"); }
+  /* Owner 24/11/2026: 10 s after the switch with no picture yet, a notice
+   * offers to go back (OK -> the original at the point the burned stream was
+   * opened at). Without OK the 16/11 waits below go on. */
+  if (tb.ativo && tb.esperaDesde && !pronto && !parado && !retomando && !tb.lento &&
+      SDL_GetTicks() - tb.esperaDesde >= TB_LENTO_MS) {
+    tb.lento = 1; tb.aviso = 3;
+    printf("[tbburn] %s has no picture %u ms after the switch: notice up (OK goes back to the original at %.1f s)\n",
+           tb.tba ? "Nuvio's Passthrough stream" : "TorBox's burned stream", (unsigned)(SDL_GetTicks() - tb.esperaDesde), tb.alvo);
+    fflush(stdout);
+  }
   if (tb.ativo && tb.esperaDesde && !pronto && !parado && !reconErroPend && !retomando && SDL_GetTicks() - tb.esperaDesde > 30000u) {
     printf("[tbburn] %s did not start in 30 s (no error from the TV player): treated as a player error\n",
            tb.tba ? "Nuvio's Passthrough stream" : "TorBox's burned stream");
     fflush(stdout);
-    if (!tb.tba && !tb.tocouLog) tbSemVideo("TorBox's burned stream did not start in 30 s");   // log 21
-    else { tb.esperaDesde = 0; reconErroCod = NV_RECON_TPK_CONNECTION_FAILED; reconErroPend = 1; }
+    tb.esperaDesde = 0; reconErroCod = NV_RECON_TPK_CONNECTION_FAILED; reconErroPend = 1;
   }
-  /* Log 21 (owner 24/11/2026, Married Couple): TorBox's segment 0 never came,
-   * the session failed, and the TV player's error on the master arrived in
-   * the same tick, so the retry ran instead of the stuck-item path. A player
-   * error on a burned stream that never played, whose TorBox item is still in
-   * the account, is that same case: Passthrough's session got no video, or
-   * TorBox's own stream (TorBox audio) never started. */
-  if (reconErroPend && tb.ativo && !parado && !retomando && !tb.tocouLog &&
-      ((tb.tba && tba_sem_video()) || (!tb.tba && tb.esperaDesde))) {
+  /* A burned stream that never played (30 s no start, or a player error before
+   * its first picture) whose TorBox item is still in the account: the item is
+   * stuck (logs 19-21). Back to the original + remove and re-add, once per file
+   * per playback (tbburn.c), instead of the same-mode retry. Not known in the
+   * account: the 16/11 path below (one retry, then the original). */
+  if (reconErroPend && tb.ativo && !parado && !retomando && !tb.tocouLog && tbburn_item_na_conta(urlAtual) > 0) {
     printf("[tbburn] player error 0x%x on %s before it played\n", (unsigned)reconErroCod,
-           tb.tba ? "Nuvio's Passthrough stream (TorBox sent no video)" : "TorBox's burned stream");
+           tb.tba ? "Nuvio's Passthrough stream" : "TorBox's burned stream");
     fflush(stdout);
     reconErroPend = 0; reconLinhaRede = 0;
     nv_recon_zerar(&recon);
-    tbSemVideo(tb.tba ? "Nuvio's stream got no segment 0 from TorBox" : "TorBox's burned stream never started");
+    tbLentoFim("back to the original");
+    tbSemVideo(tb.tba ? "Nuvio's stream never started" : "TorBox's burned stream never started");
   }
   if (reconErroPend && tb.ativo && !parado && !retomando) {   // reopening after Home: retVigiar decides
     char mt[160] = "";
@@ -3264,7 +3117,7 @@ void video_bombear(void) {
     // the same position (at most once a minute) before burn-in turns off.
     if (tb.tba && tb.urlTb[0] && (!tb.retentouEm || SDL_GetTicks() - tb.retentouEm > 60000u)) {
       char m[sizeof tb.urlTb];
-      double pos = posBruta();
+      double pos = video_pos();
       tb.retentouEm = SDL_GetTicks();
       snprintf(m, sizeof m, "%s", tb.urlTb);
       printf("[tbaudio] retrying Nuvio's stream once at %.1f s (%s)\n", pos, TBA_NOME[ajustes_tb_audio_modo()]);
@@ -3403,21 +3256,7 @@ int video_pausa_confirmada(void) {
          !retDesistiu && !falhou && !terminou;
 }
 void video_volume(int pct) { if (hVolume) hVolume(pct); }
-static void buscarBruto(double s);
-/* A seek asked in picture time (video_pos). On TorBox's burned stream it goes
- * to the playlist time whose landing puts the picture there (tbrelogio.h). */
 void video_buscar(double s) {
-  if (tb.ativo && !terminou) {
-    double p = tbr_para_playlist(s);
-    if (fabs(p - s) >= 0.001) {
-      printf("[tbburn] seek: picture %.3f s -> TorBox's playlist %.3f s\n", s, p);
-      fflush(stdout);
-    }
-    s = p;
-  }
-  buscarBruto(s);
-}
-static void buscarBruto(double s) {
   mf.buscaAlvo = s; mf.buscaEm = SDL_GetTicks() | 1u;
   if (suspenso || retDesistiu) { retAlvo = s; retDe = "seek while suspended"; return; }
   if (retomando) {
@@ -3439,7 +3278,7 @@ static void buscarBruto(double s) {
     recon.alvo = s;
     if (recon.pendente || reconErroPend || !pronto || reconBuscarMs >= 0) { reconBuscarMs = (int)(s * 1000.0); return; }
   }
-  progressoEm = SDL_GetTicks(); progressoPos = posBruta(); vigiaAtiva = 1;
+  progressoEm = SDL_GetTicks(); progressoPos = video_pos(); vigiaAtiva = 1;
   atomic_store(&pausaAck, 0);   // o host reconfirma ao pousar pausado
   buscaAlvoMs = (int)(s * 1000.0);
   legEsperaSeekEm = 0;
@@ -3729,7 +3568,7 @@ static double posReal(void) {
   return (hPos && pronto) ? hPos() / 1000.0 : 0;
 }
 // SEEK IN FLIGHT (player.c, owner 20/10): the host's position cache (posMs)
-// only moves when SetPlayPositionAsync finishes, so until then posBruta() is
+// only moves when SetPlayPositionAsync finishes, so until then video_pos() is
 // the OLD position. The player keeps its target while this says 1.
 int video_busca_em_voo(void) {
   return atomic_load(&buscaAlvoMs) >= 0 || reconBuscarMs >= 0 || cv.reabrindo ||
@@ -3778,28 +3617,13 @@ int video_pos_incerta(void) {
   if (SDL_GetTicks() - atomic_load(&incertaTick) > 1500u) { atomic_store(&posIncerta, 0); return 0; }
   return 1;
 }
-static double posBruta(void) {
+double video_pos(void) {
   if (suspenso || retDesistiu) return retAlvo;
   // Opening at the saved point: the host is still seeking in Ready (no Start yet).
   if (ini.enviado && ini.estado == 0 && !tocando) return ini.ms / 1000.0;
   if (terminou && video_duracao() > 0) return video_duracao();
   return cv.reabrindo ? cv.posMantida : posReal();
 }
-/* TorBox burn-in (owner 24/11/2026, log 19): the app works in the burned
- * PICTURE's time. The player's clock runs on TorBox's playlist (5.000 s per
- * segment, which TorBox's segments are not); tbrelogio.h knows the real
- * starts of the segments the player fetched. Inside this file positions stay
- * the player's own (posBruta): host seeks, reopens, burn-in on/off. */
-double video_pos(void) {
-  double p = posBruta(), d;
-  if (!tb.ativo || terminou) return p;
-  p += tbr_correcao();
-  d = video_duracao();
-  if (d > 0 && p > d) p = d;
-  return p < 0 ? 0 : p;
-}
-// The player's own clock (the subtitle clock adds tbr_correcao itself).
-double video_pos_bruta(void) { return posBruta(); }
 double video_duracao(void) {
   // Progressivo: o player ve um fluxo sem fim; a duracao e a da fonte.
   if (cv.ativo && cv.prog) return dts_tpk_duracao();
@@ -3807,14 +3631,13 @@ double video_duracao(void) {
   if (durMs <= 0 && (suspenso || retomando || retDesistiu) && retDurMs > 0) return retDurMs / 1000.0;
   {
     double d = durMs / 1000.0, f = mkvDurArq;
-    // TorBox's burned stream: the playlist's last segment counts a full 5 s,
-    // and TorBox's segments are 5.005 s where it counted 120 frames as 5 s
-    // (log 19, Horimiya: 1430 s for a 1425.01 s file, which Passthrough's
-    // last-segment fix could not absorb). The file's own Duration wins.
-    if (tb.ativo && f > 0 && d > f && d - f < 10.0) {
+    // TorBox's burned stream with TorBox's audio: the playlist's last segment
+    // counts a full 5 s, so the player overstates the length by up to 5 s.
+    // The file's own Duration wins when it is that much shorter.
+    if (tb.ativo && !tb.tba && f > 0 && d > f && d - f < 5.5) {
       if (!mkvDurAviso) {
         mkvDurAviso = 1;
-        printf("[tbburn] length: the player says %.2f s, the file %.2f s (TorBox's playlist lengths): using the file's\n", d, f);
+        printf("[tbburn] length: the player says %.2f s, the file %.2f s (TorBox's last segment is padded): using the file's\n", d, f);
         fflush(stdout);
       }
       return f;
@@ -3947,8 +3770,6 @@ int  video_audio_atual(void) { return audioAtual; }
 int  video_legenda_atual(void) { return legAtual; }
 void video_escolher_audio(int i) {
   if (i < 0 || i >= nAudio) return;
-  // TorBox first, still holding and nothing asked yet: just the choice.
-  if (tb.pre && !tb.pend) { audioAtual = i; return; }
   // Original audio with burn-in: only Nuvio's generator changes, TorBox is not
   // asked again. The player switches renditions itself when it lists them
   // all; otherwise the stream reopens at the same position (logged why).
@@ -3971,7 +3792,7 @@ void video_escolher_audio(int i) {
     // Why it reopens (owner 14/11: log it). Expected after a mode change:
     // the player lists only what it opened with until the stream is new.
     printf("[tbaudio] audio %d (%s): reopening at %.1f s; why: %s (player lists %d audio, Nuvio offers %d renditions, "
-           "audio started %s, in-place switch %s, mode %s)\n", ord, faixaAudio[i].rotulo, posBruta(),
+           "audio started %s, in-place switch %s, mode %s)\n", ord, faixaAudio[i].rotulo, video_pos(),
            !hEscolher ? "this host cannot pick a track in place" :
            !audioComecou ? "the audio has not started yet" :
            tb.hostA < 0 ? "the player has not listed its tracks yet" :
@@ -3979,7 +3800,7 @@ void video_escolher_audio(int i) {
            tb.hostA, tba_n_rendicoes(), audioComecou ? "yes" : "no", hEscolher ? "available" : "unavailable",
            TBA_NOME[tba_modo() >= 0 && tba_modo() < TBA_MODOS ? tba_modo() : 0]);
     fflush(stdout);
-    tbReabrir(posBruta());
+    tbReabrir(video_pos());
     return;
   }
   // TorBox burn-in: another audio = another burned stream from TorBox.
@@ -3999,7 +3820,7 @@ void video_escolher_audio(int i) {
     const MkvFaixa *m = mkvTrack(faixaAudio[i].stream_id);
     if (m && faixaRecusada(m)) {
       if (cv.ativo && cv.track == faixaAudio[i].stream_id) { audioAtual = i; return; }
-      if (convPossivel()) { audioAtual = i; convIniciar(faixaAudio[i].stream_id, posBruta(), "faixa escolhida no menu"); }
+      if (convPossivel()) { audioAtual = i; convIniciar(faixaAudio[i].stream_id, video_pos(), "faixa escolhida no menu"); }
       return;
     }
     // Convertendo, uma faixa que a TV toca: volta ao original e escolhe ela.
@@ -4130,7 +3951,7 @@ void video_tpk_tba_ok(int k) {
   printf("[tbaudio] Audio menu: original audio %s (OK; saved in Settings)\n", TBA_NOME[v]);
   fflush(stdout);
   if (tb.ativo && tb.urlTb[0]) {
-    double pos = posBruta();
+    double pos = video_pos();
     char m[sizeof tb.urlTb];
     snprintf(m, sizeof m, "%s", tb.urlTb);
     tbUrlPlayer(m);

@@ -4517,6 +4517,7 @@
   T("Quatro coisas que você sente sem procurar: o Guia de TV deixa de esperar a rede, a arte não some quando um servidor cai, o MP4 vem primeiro na LG, e na Samsung as imagens param de pesar.", "Keturi dalykai, kuriuos pastebite nežiūrėdami: TV vadovas nebelaukia tinklo, vaizdai nedingsta, kai serveris neveikia, LG pirmiausia rodomas MP4, o Samsung vaizdai nebeapsunkina televizoriaus."),
   T("Quatro estilos: Dinâmica, estilizada, gradiente e imersiva.", "Keturi stiliai: suderinama spalva, styled, gradient ir immersive."),
   T("Que parte da volta do cartaz a borda iluminada percorre.", "Kiek plakato kontūro nukeliauja apšviestas kraštas."),
+  T("Queima lenta: aperte OK para voltar ao original", "Burn-in is slow to start. Press OK to go back to the original."),
   T("Queimar ASS pelo TorBox", "Įrašyti ASS per TorBox"),
   T("Queimar na imagem", "Įrašyti į vaizdą"),
   T("Quem assiste e curte o mesmo que você", "Žmonės, kurie žiūri ir mėgsta tą patį kaip jūs"),

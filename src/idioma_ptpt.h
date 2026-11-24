@@ -4517,6 +4517,7 @@
   T("Quatro coisas que você sente sem procurar: o Guia de TV deixa de esperar a rede, a arte não some quando um servidor cai, o MP4 vem primeiro na LG, e na Samsung as imagens param de pesar.", "Quatro coisas que sentes sem procurar: o Guia de TV deixa de esperar pela rede, a imagem não desaparece quando um servidor falha, o MP4 vem primeiro na LG, e na Samsung as imagens deixam de pesar."),
   T("Quatro estilos: Dinâmica, estilizada, gradiente e imersiva.", "Quatro estilos: Dinâmica, estilizada, gradiente e imersiva."),
   T("Que parte da volta do cartaz a borda iluminada percorre.", "Que parte do contorno do cartaz a borda iluminada percorre."),
+  T("Queima lenta: aperte OK para voltar ao original", "Burn-in is slow to start. Press OK to go back to the original."),
   T("Queimar ASS pelo TorBox", "Gravar ASS pelo TorBox"),
   T("Queimar na imagem", "Gravar na imagem"),
   T("Quem assiste e curte o mesmo que você", "Quem vê e gosta do mesmo que tu"),

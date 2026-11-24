@@ -1606,7 +1606,12 @@ void faixas_atualizar(float dt, Uint32 agora) {
     if (v == 1) player_toast_ex(i18n("Legenda queimada pronta: aperte OK para trocar"), 20000, "pl_captions", 0);
     /* The file is being registered in TorBox after a re-add (log 12): Nuvio
      * draws meanwhile and switches (with the notice) when it's ready. */
-    if (v == 2) player_toast_ex(i18n("Preparando no TorBox…"), 6000, "pl_captions", 0); }
+    if (v == 2) player_toast_ex(i18n("Preparando no TorBox…"), 6000, "pl_captions", 0);
+    /* The switched-to burned stream has no picture after 10 s (owner
+     * 24/11/2026): OK goes back to the original (player.c -> tardio_ok). The
+     * notice goes when the stream starts or playback goes back (4). */
+    if (v == 3) player_toast_ex(i18n("Queima lenta: aperte OK para voltar ao original"), 25000, "pl_captions", 1);
+    if (v == 4) player_toast_apagar_se(i18n("Queima lenta: aperte OK para voltar ao original")); }
   /* The burned picture is on (owner 22/11/2026): Nuvio stops drawing Main
    * whenever it is an embedded ASS track (burned or not); the automatic
    * pick then runs over the non-ASS tracks. */

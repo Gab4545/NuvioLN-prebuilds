@@ -4517,6 +4517,7 @@
   T("Quatro coisas que você sente sem procurar: o Guia de TV deixa de esperar a rede, a arte não some quando um servidor cai, o MP4 vem primeiro na LG, e na Samsung as imagens param de pesar.", "Vier dingen die je merkt zonder te kijken: de tv-gids wacht niet meer op het netwerk, artwork verdwijnt niet als een server uitvalt, MP4 komt eerst op LG, en op Samsung belasten afbeeldingen de tv niet meer."),
   T("Quatro estilos: Dinâmica, estilizada, gradiente e imersiva.", "Vier stijlen: bijpassende kleur, stijlvol, verloop en meeslepend."),
   T("Que parte da volta do cartaz a borda iluminada percorre.", "Hoeveel van de omtrek van de poster de verlichte rand aflegt."),
+  T("Queima lenta: aperte OK para voltar ao original", "Burn-in is slow to start. Press OK to go back to the original."),
   T("Queimar ASS pelo TorBox", "ASS inbranden met TorBox"),
   T("Queimar na imagem", "In het beeld branden"),
   T("Quem assiste e curte o mesmo que você", "Mensen die hetzelfde kijken en leuk vinden als jij"),

@@ -140,6 +140,16 @@
 static long pausasCdn;   // quantas pausas de CDN o modulo ja fez (testes)
 // #385: os fios do mkvass sao leitura LATERAL ao video (rede_lateral). Fraca:
 // os testes que trocam rede.c por um transporte local nao precisam defini-la.
+/* Network use of the subtitle reader (owner 24/11/2026, burn-in sound after
+ * seeks): bytes received and Range requests in flight, for the burn-in 10 s
+ * line (video_tpk.c). Diagnostic only. */
+static atomic_llong mkvRedeBytes;
+static atomic_int mkvRedeVoo, mkvRedePedidos;
+void mkvass_rede_uso(long long *bytes, int *emVoo, int *pedidos) {
+  if (bytes) *bytes = atomic_load(&mkvRedeBytes);
+  if (emVoo) *emVoo = atomic_load(&mkvRedeVoo);
+  if (pedidos) *pedidos = atomic_load(&mkvRedePedidos);
+}
 __attribute__((weak)) void rede_lateral(int sim) { (void)sim; }
 // Conexao que nem abriu (curl 6, 7, 35): o no do CDN recusou, sumiu ou
 // derrubou o aperto de mao. Mesma familia do "CDN pediu calma" do #308.
@@ -789,8 +799,11 @@ static void *poolFio(void *u) {
     if (!j->semTeto) esperarVez();
     t = agoraMs();
     j->tam = 0; j->st = j->erro = 0;
+    atomic_fetch_add(&mkvRedeVoo, 1); atomic_fetch_add(&mkvRedePedidos, 1);
     j->r = (unsigned char *)rede_baixar_trecho_st(j->url, prazoDe(j->n), j->ini, j->ini + j->n - 1,
                                                   &j->tam, &j->st, &j->erro, NULL, 0);
+    atomic_fetch_sub(&mkvRedeVoo, 1);
+    if (j->r) atomic_fetch_add(&mkvRedeBytes, (long long)j->tam);
     j->resto = j->r ? 0 : rede_resto_recusado();
     j->ms = agoraMs() - t;
     // Contado AQUI, quando o servidor respondeu, e nao quando o fio consome:
@@ -1034,8 +1047,11 @@ static unsigned char *range(Fio *f, Off ini, long n, long *tam) {
   if (!foraDoTeto(f)) esperarVez();
   *tam = 0;
   t = agoraMs();
+  atomic_fetch_add(&mkvRedeVoo, 1); atomic_fetch_add(&mkvRedePedidos, 1);
   r = rede_baixar_trecho_st(f->url, prazoDe(n), ini, ini + n - 1, tam, &st, &erro,
                             pedirFinal ? fin : NULL, sizeof fin);
+  atomic_fetch_sub(&mkvRedeVoo, 1);
+  if (r) atomic_fetch_add(&mkvRedeBytes, (long long)*tam);
   contarRede(f, agoraMs() - t);
   pthread_mutex_lock(&estadoDoFio(f)->trava);
   atual = f->g == estadoDoFio(f)->geracao && !estadoDoFio(f)->parar;

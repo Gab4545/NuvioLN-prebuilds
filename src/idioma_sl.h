@@ -4517,6 +4517,7 @@
   T("Quatro coisas que você sente sem procurar: o Guia de TV deixa de esperar a rede, a arte não some quando um servidor cai, o MP4 vem primeiro na LG, e na Samsung as imagens param de pesar.", "Štiri stvari, ki jih opazite, ne da bi gledali: TV-vodnik ne čaka več na omrežje, ilustracije ne izginejo, ko strežnik odpove, MP4 je na LG prvi, na Samsungu pa slike ne obremenjujejo več televizorja."),
   T("Quatro estilos: Dinâmica, estilizada, gradiente e imersiva.", "Štirje slogi: Ujemajoča barva, stilizirana, preliv in poglobljena."),
   T("Que parte da volta do cartaz a borda iluminada percorre.", "Kolikšen del obrisa plakata preide osvetljen rob."),
+  T("Queima lenta: aperte OK para voltar ao original", "Burn-in is slow to start. Press OK to go back to the original."),
   T("Queimar ASS pelo TorBox", "Vžgi ASS s TorBox"),
   T("Queimar na imagem", "Vžgi v sliko"),
   T("Quem assiste e curte o mesmo que você", "Ljudje, ki gledajo in imajo radi isto kot vi"),

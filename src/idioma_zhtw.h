@@ -4517,6 +4517,7 @@
   T("Quatro coisas que você sente sem procurar: o Guia de TV deixa de esperar a rede, a arte não some quando um servidor cai, o MP4 vem primeiro na LG, e na Samsung as imagens param de pesar.", "不用刻意找也能感受到的四點變化：電視指南不再等待網路，伺服器當機時圖片不會消失，在 LG 上 MP4 優先，在三星上圖片不再拖累電視。"),
   T("Quatro estilos: Dinâmica, estilizada, gradiente e imersiva.", "四種樣式：跟隨作品配色、風格化、漸層和沉浸式。"),
   T("Que parte da volta do cartaz a borda iluminada percorre.", "發亮的邊緣沿海報輪廓延伸多遠。"),
+  T("Queima lenta: aperte OK para voltar ao original", "Burn-in is slow to start. Press OK to go back to the original."),
   T("Queimar ASS pelo TorBox", "用 TorBox 燒錄 ASS"),
   T("Queimar na imagem", "燒錄到畫面"),
   T("Quem assiste e curte o mesmo que você", "觀看和喜歡的內容與你相同的人"),

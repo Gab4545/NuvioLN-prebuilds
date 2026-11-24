@@ -4517,6 +4517,7 @@
   T("Quatro coisas que você sente sem procurar: o Guia de TV deixa de esperar a rede, a arte não some quando um servidor cai, o MP4 vem primeiro na LG, e na Samsung as imagens param de pesar.", "探さなくても実感できる 4 つの変化: テレビガイドがネットワークを待たなくなり、サーバーが落ちてもアートワークが消えず、LG では MP4 が最優先になり、Samsung では画像がテレビの負担にならなくなりました。"),
   T("Quatro estilos: Dinâmica, estilizada, gradiente e imersiva.", "4 つのスタイル: 作品連動カラー、スタイル付き、グラデーション、没入型。"),
   T("Que parte da volta do cartaz a borda iluminada percorre.", "光る縁がポスターの輪郭をどこまで囲むかを設定します。"),
+  T("Queima lenta: aperte OK para voltar ao original", "Burn-in is slow to start. Press OK to go back to the original."),
   T("Queimar ASS pelo TorBox", "TorBoxでASSを焼き付け"),
   T("Queimar na imagem", "映像に焼き付け"),
   T("Quem assiste e curte o mesmo que você", "あなたと同じものを観て好きな人"),

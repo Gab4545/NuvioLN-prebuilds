@@ -527,12 +527,12 @@ int  tba_ativo(void) { return 0; }
 int  tba_modo(void) { return -1; }
 int  tba_falhou(char *m, size_t n) { if (m && n) m[0] = 0; return 0; }
 int  tba_pronto(void) { return 0; }
-int  tba_sem_video(void) { return 0; }
 int  tba_n_rendicoes(void) { return 0; }
 int  tba_rendicao_de(int o) { (void)o; return -1; }
 void tba_definir_audio(int o) { (void)o; }
 int  tba_audio(void) { return -1; }
 void tba_log(void) {}
+void tba_marcar_busca(void) {}
 #else
 
 #include "dts_engine.h"
@@ -565,9 +565,6 @@ void tba_log(void) {}
 #define TBA_CONEXOES   24            // the player may open every rendition at once
 #define ESPERA_PREP_MS 30000
 #define TB_CABECA      (256 * 1024)      // head of TorBox segment 0: its first PTS
-#ifndef TB_SEG0_PRAZO_MS
-#define TB_SEG0_PRAZO_MS 10000u          // segment 0 (and the fMP4 init): TorBox sends no video after this
-#endif
 #define TB_SEG_MAX     (30u * 1024u * 1024u)
 #define FILA_MAX       512
 #define AUD_SEG_S      2.0               // audio segments: a seek reads ~2 s, not 5 (like DTS)
@@ -590,8 +587,6 @@ typedef struct Sessao {
   pthread_mutex_t m;                   // state below
   pthread_cond_t c;
   int pronto, falhou, modo, audio;   // audio: index in fx[]
-  int semVideo;                        // TorBox sent no video (segment 0 never came): tba_sem_video
-  unsigned prazoMs;                    // baixarP: this request's deadline (0 = the usual 30 s)
   double abertoEm;                     // tba_abrir (agoraMs): log 15's "first segment through Nuvio" line
   atomic_int vidPrimeiro;              // video segments served so far (the first is logged)
   int opusLog;                         // Opus packet lines logged (first segments only)
@@ -719,19 +714,19 @@ static unsigned char *baixarP(Sessao *s, const char *url, size_t max, size_t *n,
                               int *status, double *ms, volatile int *mais) {
   RedePedido p; RedeResposta r; Acum a;
   Parar pp = { s, mais };
+  char faixa[64];
+  const char *cabs[2] = { NULL, NULL };
+  int cabeca = max <= TB_CABECA;
   double t0 = agoraMs();
   memset(&p, 0, sizeof p); memset(&r, 0, sizeof r);
   a.b = malloc(max + 1); a.n = 0; a.max = max;
   if (!a.b) return NULL;
-  p.url = url; p.prazo_ms = s->prazoMs ? (int)s->prazoMs : 30000; p.seguir = 1; p.rebaixar_midia = 1;
+  p.url = url; p.prazo_ms = 30000; p.seguir = 1; p.rebaixar_midia = 1;
   // rede refuses a body whose Content-Length passes max_bytes before reading
-  // it: the cap is ours (acumular), the transfer's is the largest allowed.
-  // Owner 23/11/2026 (log 15, Hajimete no Gal FLE, needs_transcoding:true):
-  // no Range header, ever. A short read (segment 0's head) asks for the whole
-  // segment, like a browser's HLS player does, and stops at the cap. TorBox's
-  // encoder left a 256 KB Range on a segment still being encoded unanswered
-  // (every try: HTTP 0 after 10 s), while the phone browser played it.
+  // it: the cap is ours (acumular), the transfer's is the largest allowed. A
+  // short read (segment 0's head) asks for that Range only.
   p.max_bytes = REDE_CORPO_MAXIMO;
+  if (cabeca) { snprintf(faixa, sizeof faixa, "Range: bytes=0-%zu", max - 1); cabs[0] = faixa; p.cabecalhos = cabs; }
   p.receber_corpo = acumular; p.corpo_usuario = &a;
   p.parar = pararSe; p.parar_usuario = &pp;
   int st;
@@ -818,42 +813,21 @@ static int prepTorbox(Sessao *s) {
          s->pl.nseg ? s->pl.seg[0].dur : 0, s->pl.alvo, s->tbMp4 ? "fMP4 (EXT-X-MAP)" : "MPEG-TS",
          s->pl.fim ? "VOD (ENDLIST)" : "no ENDLIST (still growing?)", s->pl.versao);
   // TorBox's first video PTS: the audio goes onto that timeline.
-  // Owner 22/11/2026 (log 1, Married Couple CRUCiBLE): TorBox listed the file
-  // and gave its playlist, but segment 0 never came (4 tries, 30 s each; the
-  // same session's Kaguya had it in 1.1 s). A file TorBox can't read: after
-  // TB_SEG0_PRAZO_MS the session fails as "no video" (tba_sem_video), and
-  // video_tpk.c opens the original at once (owner 23/11/2026: and stops
-  // there; Burn in asks again).
-  { unsigned char *h = NULL;
-    int semResposta = 0;
-    s->prazoMs = TB_SEG0_PRAZO_MS;
-    if (s->tbMp4) {
-      unsigned esc = 0; unsigned long long t = 0;
-      s->tbInit = baixar(s, s->pl.mapa, 4u * 1024u * 1024u, &s->tbInitN, NULL, 0, &st, &ms);
-      if (!s->tbInit) semResposta = 1;
-      else if (tba_mp4_escala(s->tbInit, s->tbInitN, &esc)) {
-        h = baixar(s, s->pl.seg[0].uri, TB_CABECA, &n, NULL, 0, &st, &ms);
-        if (!h) semResposta = 1;
-        else if (tba_mp4_tfdt(h, n, &t)) { s->tbOff = (double)t / esc; s->tbOffOk = 1; }
-      }
-    } else {
-      h = baixar(s, s->pl.seg[0].uri, TB_CABECA, &n, NULL, 0, &st, &ms);
-      if (h && tba_ts_primeiro_pts(h, n, &s->tbOff)) s->tbOffOk = 1;
-      if (!h) semResposta = 1;
+  if (s->tbMp4) {
+    unsigned esc = 0; unsigned long long t = 0;
+    s->tbInit = baixar(s, s->pl.mapa, 4u * 1024u * 1024u, &s->tbInitN, NULL, 0, &st, &ms);
+    if (s->tbInit && tba_mp4_escala(s->tbInit, s->tbInitN, &esc)) {
+      unsigned char *h = baixar(s, s->pl.seg[0].uri, TB_CABECA, &n, NULL, 0, &st, &ms);
+      if (h && tba_mp4_tfdt(h, n, &t)) { s->tbOff = (double)t / esc; s->tbOffOk = 1; }
+      if (!h) printf("[tbaudio] TorBox segment 0 head did not download (fMP4, HTTP %d, %.0f ms): logged only, the session goes on\n", st, ms);
+      free(h);
     }
-    s->prazoMs = 0;
-    if (h) printf("[tbaudio] TorBox segment 0 head: whole segment asked (no Range), HTTP %d, %zu bytes in %.0f ms%s\n",
-                  st, n, ms, n >= TB_CABECA ? " (stopped at 256 KB)" : "");
+  } else {
+    unsigned char *h = baixar(s, s->pl.seg[0].uri, TB_CABECA, &n, NULL, 0, &st, &ms);
+    if (h && tba_ts_primeiro_pts(h, n, &s->tbOff)) s->tbOffOk = 1;
+    if (!h) printf("[tbaudio] TorBox segment 0 head did not download (HTTP %d, %.0f ms): logged only, the session goes on\n", st, ms);
+    if (h) printf("[tbaudio] TorBox segment 0 head: %zu bytes in %.0f ms (Range 0-%d)\n", n, ms, TB_CABECA - 1);
     free(h);
-    if (semResposta) {
-      if (s->cancel) return 0;
-      printf("[tbaudio] TorBox segment 0 did not download (whole segment asked, no Range; HTTP %d, %.0f ms; deadline %u s): %s\n",
-             st, ms, TB_SEG0_PRAZO_MS / 1000u,
-             st >= 400 ? "TorBox answered with an error" : st ? "an unexpected answer" : "no answer (TorBox's encoder may still be starting)");
-      pthread_mutex_lock(&s->m); s->semVideo = 1; pthread_mutex_unlock(&s->m);
-      falhar(s, "TorBox sent no video (segment 0 did not download)");
-      return 0;
-    }
   }
   printf("[tbaudio] TorBox's first video PTS: %s%.3f s\n", s->tbOffOk ? "" : "UNKNOWN, using ", s->tbOffOk ? s->tbOff : 0.0);
   if (s->tbOffOk) tbr_origem(s->tbrGer, s->tbOff);
@@ -1553,6 +1527,15 @@ static int entregar(int so, Sessao *s, const char *nome, int e, Resp *r, const c
   return responder(so, 200, r->tipo, r->b, r->n, manter, head, s);
 }
 // One request. Returns 0 to close the connection.
+/* The TV's requests right after a seek (owner 24/11/2026, burn-in sound gone
+ * a few seconds after each seek): the first 16, with the time since the seek,
+ * so the log shows the order the TV asks audio/video and whether it waits. */
+static atomic_uint buscaMarcaMs;
+static atomic_int pedidosAposBusca;
+void tba_marcar_busca(void) {
+  atomic_store(&buscaMarcaMs, (unsigned)agoraMs() | 1u);
+  atomic_store(&pedidosAposBusca, 16);
+}
 static int atender(int so, const char *metodo, const char *caminho, int manter) {
   Sessao *s = pegar();
   char nome[128], err[160] = "";
@@ -1566,6 +1549,10 @@ static int atender(int so, const char *metodo, const char *caminho, int manter) 
     return responder(so, 404, NULL, "", 0, 0, head, NULL) && 0;
   }
   snprintf(nome, sizeof nome, "%s", caminho + 2 + lt);
+  if (atomic_load(&pedidosAposBusca) > 0 && atomic_fetch_sub(&pedidosAposBusca, 1) > 0) {
+    printf("[tbaudio] after seek +%u ms: the TV asks %s\n", (unsigned)agoraMs() - atomic_load(&buscaMarcaMs), nome);
+    fflush(stdout);
+  }
   if (!esperarPronto(s)) {
     printf("[tbaudio] request %s: the session is not ready (%s)\n", nome, s->motivo[0] ? s->motivo : "timeout");
     fflush(stdout);
@@ -1754,13 +1741,6 @@ int tba_falhou(char *m, size_t n) {
   int v = 0;
   if (m && n) m[0] = 0;
   if (s) { pthread_mutex_lock(&s->m); v = s->falhou; if (v && m && n) snprintf(m, n, "%s", s->motivo); pthread_mutex_unlock(&s->m); }
-  soltar(s);
-  return v;
-}
-int tba_sem_video(void) {
-  Sessao *s = pegar();
-  int v = 0;
-  if (s) { pthread_mutex_lock(&s->m); v = s->falhou && s->semVideo; pthread_mutex_unlock(&s->m); }
   soltar(s);
   return v;
 }

@@ -86,3 +86,13 @@ void queda_fio_iniciar(void) {}
 void queda_fio_fim(void) {}
 void queda_passo(const char *passo, long long a, long long b) { (void)passo; (void)a; (void)b; }
 void queda_vigiar_fio(void) {}
+// Re-add / stuck item (tbburn.h, 19-24/11/2026): nothing in the account here.
+__attribute__((weak)) int  tbburn_item_na_conta(const char *u) { (void)u; return 0; }
+__attribute__((weak)) void tbburn_readicionar(const char *u, int s, int a) { (void)u; (void)s; (void)a; }
+__attribute__((weak)) void tbburn_registro_tocando(void) {}
+// The ASS mode by Tizen version (assperf.h): no libass engine here.
+__attribute__((weak)) void assperf_tizen_definir(int maior) { (void)maior; }
+// Burn-in diagnostics (24/11/2026): readers of the original, the TV's requests after a seek.
+__attribute__((weak)) void mkvass_rede_uso(long long *b, int *v, int *p) { if (b) *b = 0; if (v) *v = 0; if (p) *p = 0; }
+__attribute__((weak)) long long legref_rede_bytes(void) { return 0; }
+__attribute__((weak)) void tba_marcar_busca(void) {}

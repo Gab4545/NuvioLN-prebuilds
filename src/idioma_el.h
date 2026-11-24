@@ -4517,6 +4517,7 @@
   T("Quatro coisas que você sente sem procurar: o Guia de TV deixa de esperar a rede, a arte não some quando um servidor cai, o MP4 vem primeiro na LG, e na Samsung as imagens param de pesar.", "Τέσσερα πράγματα που προσέχεις χωρίς να κοιτάξεις: ο Τηλεοπτικός Οδηγός σταματά να περιμένει το δίκτυο, τα εικαστικά δεν εξαφανίζονται όταν πέσει ένας διακομιστής, το MP4 έρχεται πρώτο στην LG και στη Samsung οι εικόνες σταματούν να βαραίνουν την τηλεόραση."),
   T("Quatro estilos: Dinâmica, estilizada, gradiente e imersiva.", "Τέσσερα στυλ: Ταιριαστό χρώμα, styled, gradient και immersive."),
   T("Que parte da volta do cartaz a borda iluminada percorre.", "Πόσο από το περίγραμμα της αφίσας διανύει η φωτισμένη άκρη."),
+  T("Queima lenta: aperte OK para voltar ao original", "Burn-in is slow to start. Press OK to go back to the original."),
   T("Queimar ASS pelo TorBox", "Ενσωμάτωση ASS μέσω TorBox"),
   T("Queimar na imagem", "Ενσωμάτωση στην εικόνα"),
   T("Quem assiste e curte o mesmo que você", "Άτομα που βλέπουν και αγαπούν ό,τι κι εσείς"),

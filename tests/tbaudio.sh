@@ -148,18 +148,18 @@ check "laced Opus: every packet 20 ms in the log" "grep -q 'Opus audio 0 seg 5: 
 fim
 
 
-# 3c. Log 15 (owner 23/11/2026): TorBox's encoder hangs on a Range for a
-#     segment but serves it whole. Segment 0's head is asked for whole, so the
-#     first PTS comes at once and the session gets ready.
+# 3c. Back to 16/11 (owner 24/11/2026): segment 0's head is a 256 KB Range
+#     read, and a head that never comes (an encoder that hangs on Range) is
+#     only logged: the session still gets ready (first PTS unknown) and the
+#     TV's own segment requests go through.
 : > "$work/origem.log"
 sessao tbhang/playlist.m3u8 0 0
-for _ in $(seq 100); do grep -q 'ready in\|session failed' "$work/s.log" && break; sleep 0.1; done
-check "encoder that hangs on Range: segment 0 asked whole, first PTS known" \
-  "grep -q 'TorBox segment 0 head: whole segment asked (no Range), HTTP 200' '$work/s.log' && grep -qE \"TorBox's first video PTS: [0-9]\" '$work/s.log'"
-check "encoder that hangs on Range: no Range sent to TorBox's segments, session ready" \
-  "! grep -q '^HANG' '$work/origem.log' && grep -q 'ready in' '$work/s.log' && ! grep -q 'session failed' '$work/s.log'"
+for _ in $(seq 400); do grep -q 'ready in\|session failed' "$work/s.log" && break; sleep 0.1; done
+check "segment 0 head asked with Range 0-262143" "grep -q '^HANG /tb/.*bytes=0-262143' '$work/origem.log'"
+check "segment 0 head missing: logged only, session ready, first PTS unknown" \
+  "grep -q 'TorBox segment 0 head did not download (HTTP 0, .*logged only, the session goes on' '$work/s.log' && grep -q 'ready in' '$work/s.log' && ! grep -q 'session failed' '$work/s.log' && grep -q \"TorBox's first video PTS: UNKNOWN\" '$work/s.log'"
 curl -s -o "$work/out/h1.ts" "$B/v_1.ts"
-check "encoder that hangs on Range: the first segment through Nuvio is logged" \
+check "segment 0 head missing: the TV's segment still comes through Nuvio" \
   "[ -s '$work/out/h1.ts' ] && grep -q 'first video segment the TV asked for: seg 1, came from TorBox' '$work/s.log'"
 fim
 

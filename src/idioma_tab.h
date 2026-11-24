@@ -4516,6 +4516,7 @@
   { "Quatro coisas que você sente sem procurar: o Guia de TV deixa de esperar a rede, a arte não some quando um servidor cai, o MP4 vem primeiro na LG, e na Samsung as imagens param de pesar.", "Four things you notice without looking: the TV Guide stops waiting for the network, artwork doesn't vanish when a server goes down, MP4 comes first on LG, and on Samsung images stop weighing the TV down." },
   { "Quatro estilos: Dinâmica, estilizada, gradiente e imersiva.", "Four styles: Matching color, styled, gradient and immersive." },
   { "Que parte da volta do cartaz a borda iluminada percorre.", "How much of the poster's outline the lit edge travels." },
+  { "Queima lenta: aperte OK para voltar ao original", "Burn-in is slow to start. Press OK to go back to the original." },
   { "Queimar ASS pelo TorBox", "Burn in ASS with TorBox" },
   { "Queimar na imagem", "Burn in" },
   { "Quem assiste e curte o mesmo que você", "People who watch and like what you do" },

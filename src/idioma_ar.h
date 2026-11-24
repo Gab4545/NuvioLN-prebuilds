@@ -4517,6 +4517,7 @@
   T("Quatro coisas que você sente sem procurar: o Guia de TV deixa de esperar a rede, a arte não some quando um servidor cai, o MP4 vem primeiro na LG, e na Samsung as imagens param de pesar.", "أربعة أشياء تلاحظها دون أن تنظر: دليل التلفاز لم يعد ينتظر الشبكة، والصور الفنية لا تختفي عند تعطل خادم، وMP4 يأتي أولًا على LG، وعلى Samsung لم تعد الصور تثقل التلفاز."),
   T("Quatro estilos: Dinâmica, estilizada, gradiente e imersiva.", "أربعة أنماط: لون متطابق، ومنسّق، ومتدرج وغامر."),
   T("Que parte da volta do cartaz a borda iluminada percorre.", "الجزء من محيط الملصق الذي تقطعه الحافة المضيئة."),
+  T("Queima lenta: aperte OK para voltar ao original", "Burn-in is slow to start. Press OK to go back to the original."),
   T("Queimar ASS pelo TorBox", "دمج ASS عبر TorBox"),
   T("Queimar na imagem", "دمج في الصورة"),
   T("Quem assiste e curte o mesmo que você", "أشخاص يشاهدون ويحبون ما تحبه"),

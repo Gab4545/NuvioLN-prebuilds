@@ -155,6 +155,8 @@ void mkvass_preparo_cancelar(MkvassPreparo **preparo);
 
 // 0 = nenhuma pre-busca; 1 = correndo; 2 = acabou (pronta, desistiu ou nao
 // havia faixa ASS a colher). Apenas diagnostico; nao segura o video.
+// Subtitle reader's network use so far (bytes, requests in flight, requests): diagnostics.
+void mkvass_rede_uso(long long *bytes, int *emVoo, int *pedidos);
 int  mkvass_prebusca_fase(void);
 // Copia do INICIO do arquivo que a pre-busca leu (o mesmo trecho em que a
 // sonda do cabecalho procura Tracks), para a sonda de video.c nao pedir de

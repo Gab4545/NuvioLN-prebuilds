@@ -462,6 +462,19 @@ void stream_vod_tocou(int indice) {
   atomic_fetch_add(&folhaRevisao, 1);
   if (indice >= 0 && indice < n) fontesmortas_limpar(&lista[indice]);
 }
+/* A source the open deadline called dead that then played (owner 24/11/2026,
+ * .tpk): it goes back to the automatic pick. */
+void stream_automatico_readmitir(int indice) {
+  int i;
+  pthread_mutex_lock(&autoExclTrava);
+  for (i = 0; i < nAutomaticasExcluidas; i++)
+    if (automaticasExcluidas[i] == indice) {
+      automaticasExcluidas[i] = automaticasExcluidas[--nAutomaticasExcluidas];
+      atomic_fetch_add(&folhaRevisao, 1);
+      break;
+    }
+  pthread_mutex_unlock(&autoExclTrava);
+}
 int stream_automatico_excluir(int indice) {
   int resultado = 0;
   pthread_mutex_lock(&autoExclTrava);

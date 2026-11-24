@@ -4517,6 +4517,7 @@
   T("Quatro coisas que você sente sem procurar: o Guia de TV deixa de esperar a rede, a arte não some quando um servidor cai, o MP4 vem primeiro na LG, e na Samsung as imagens param de pesar.", "Bakmadan fark edeceğin dört şey: TV Rehberi artık ağı beklemiyor, bir sunucu çökünce görseller kaybolmuyor, LG'de önce MP4 geliyor ve Samsung'da görseller artık TV'yi yormuyor."),
   T("Quatro estilos: Dinâmica, estilizada, gradiente e imersiva.", "Dört stil: Uyumlu renk, stilli, gradyan ve sürükleyici."),
   T("Que parte da volta do cartaz a borda iluminada percorre.", "Işıklı kenarın afişin çevresinin ne kadarını kat ettiği."),
+  T("Queima lenta: aperte OK para voltar ao original", "Burn-in is slow to start. Press OK to go back to the original."),
   T("Queimar ASS pelo TorBox", "ASS'yi TorBox ile göm"),
   T("Queimar na imagem", "Görüntüye göm"),
   T("Quem assiste e curte o mesmo que você", "Senin gibi izleyen ve beğenen kişiler"),

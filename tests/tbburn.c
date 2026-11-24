@@ -26,6 +26,7 @@ static int sumido500, criacoes;   // createstream: item 500 is gone (log 12)
 static int planoRecusa;           // createstream: TorBox refuses the plan
 static int pronto900;             // createstream for the re-added item 900 gives a playlist
 static int sumido900;             // ...or ITEM_NOT_FOUND while TorBox registers it
+static int falha950;              // createstream for item 950 fails this many times (not playable)
 char *debrid_tb_api_get(const char *r, int p, int *st) {
   (void)p; snprintf(ultRota, sizeof ultRota, "%s", r ? r : ""); if (st) *st = 0;
   if (r && strstr(r, "createstream")) criacoes++;
@@ -40,6 +41,11 @@ char *debrid_tb_api_get(const char *r, int p, int *st) {
   if (sumido900 && !pronto900 && r && strstr(r, "createstream?id=900&")) {
     if (st) *st = 404;
     return strdup("{\"success\":false,\"error\":\"ITEM_NOT_FOUND\",\"detail\":\"Item not found.\",\"data\":null}");
+  }
+  if (r && strstr(r, "createstream?id=950&")) {
+    if (falha950 > 0) { falha950--; if (st) *st = 500; return strdup("{\"success\":false,\"error\":\"UNKNOWN_ERROR\"}"); }
+    if (st) *st = 200;
+    return strdup("{\"success\":true,\"data\":{\"hls_url\":\"https://h.tb-cdn.io/s/950/playlist.m3u8\"}}");
   }
   if (pronto900 && r && strstr(r, "createstream?id=900&")) {
     if (st) *st = 200;
@@ -104,6 +110,46 @@ int partes_achar_exato_fresco(const char *u, const char *h, const char *a, uint6
   if (f) *f = 7;
   if (c && n) snprintf(c, n, "filename");
   return 1;
+}
+/* Owner 24/11/2026 (log 24): pegarIds and the looks after an add go through
+ * partes_achar_exato_x. semPrimeiro / semFresco: the hash's torrent is listed
+ * without the playing file (item id). Every fresh look after an add must come
+ * right after partes_listas_renovar (a list from before the add is never
+ * reused): listaVelha counts the ones that didn't. */
+static int semPrimeiro, semFresco, renovou, listaVelha;
+static struct timespec frescoEm;
+void partes_listas_renovar(void) { renovou = 1; }
+int partes_achar_exato_x(const char *u, const char *h, const char *a, uint64_t b, int fresco, int *i, int *f, int *un, char *c,
+                         unsigned n, char *hi, int *sem) {
+  if (sem) *sem = 0;
+  if (!fresco) {
+    int v = partes_achar_exato(u, h, a, b, i, f, un, c, n, hi);
+    if (!v && sem) *sem = semPrimeiro;
+    return v;
+  }
+  if (!renovou) listaVelha++;
+  renovou = 0;
+  clock_gettime(CLOCK_MONOTONIC, &frescoEm);
+  if (hi) hi[0] = 0;
+  { int v = partes_achar_exato_fresco(u, h, a, b, i, f, un, c, n);
+    if (!v && sem) *sem = semFresco;
+    return v; }
+}
+int partes_hashes_texto(const char *s, char saida[][41], int max) {
+  int k = 0;
+  for (const char *p = s; p && *p && k < max; p++) {
+    int L = 0;
+    while (L < 40 && ((p[L] >= '0' && p[L] <= '9') || (p[L] >= 'a' && p[L] <= 'f'))) L++;
+    if (L == 40 && !((p[40] >= '0' && p[40] <= '9') || (p[40] >= 'a' && p[40] <= 'f')) &&
+        (p == s || !((p[-1] >= '0' && p[-1] <= '9') || (p[-1] >= 'a' && p[-1] <= 'f')))) {
+      memcpy(saida[k], p, 40); saida[k][40] = 0; k++; p += 39;
+    }
+  }
+  return k;
+}
+static unsigned msDesde(const struct timespec *t0) {
+  struct timespec t; clock_gettime(CLOCK_MONOTONIC, &t);
+  return (unsigned)((t.tv_sec - t0->tv_sec) * 1000 + (t.tv_nsec - t0->tv_nsec) / 1000000);
 }
 static void dormir(int ms) { struct timespec t = {ms / 1000, (long)(ms % 1000) * 1000000L}; nanosleep(&t, NULL); }
 // Waits for the burn-in request to end (no playlist in these stubs: TBB_FALHOU).
@@ -216,8 +262,7 @@ int main(void) {
   tbburn_fonte("https://a/nao.mkv", "", "nao.mkv", 2);
   tbburn_arquivo_tem_ass(1);
   tbburn_pedir("https://a/nao.mkv", 0, 0);
-  for (int k = 0; k < 300 && tbburn_resultado(NULL, 0, NULL, 0) == TBB_BUSCANDO; k++) { struct timespec t = {0, 10000000L}; nanosleep(&t, NULL); }
-  CHECA(tbburn_resultado(NULL, 0, NULL, 0) == TBB_FALHOU && tbburn_linha_visivel());
+  CHECA(fimPedido() == TBB_FALHOU && tbburn_linha_visivel());   // no hash: one more look 7 s into playback, then FALHOU
 
   // 7) Reuse last link: the player opens the saved URL with no add-on details;
   // the saved record fills them (owner's log 12/11, file=- size=0).
@@ -226,8 +271,7 @@ int main(void) {
   tbburn_arquivo_tem_ass(1);
   CHECA(tbburn_linha_visivel());
   tbburn_pedir("https://x/saved.mkv", 0, 1);
-  for (int k = 0; k < 200 && tbburn_resultado(NULL, 0, NULL, 0) == TBB_BUSCANDO; k++) { struct timespec t = {0, 10000000}; nanosleep(&t, NULL); }
-  CHECA(tbburn_resultado(NULL, 0, NULL, 0) == TBB_FALHOU);
+  CHECA(fimPedido() == TBB_FALHOU);
   CHECA(!strcmp(viuArquivo, "S01E08.mkv") && viuBytes == 7074247003ULL);
   // A different URL does not take the saved record.
   tbburn_fonte("https://x/other.mkv", "", "", 0);
@@ -422,21 +466,28 @@ int main(void) {
     frescoItem = 0; frescoAPartir = 0; frescoN = criacoes = adicoes = 0; adicionarDa = 900; pronto900 = 0; sumido900 = 1;
     tbburn_fonte("https://s/12t", "", "B.S01E13.mkv", 2013);
     tbburn_pedir("https://s/12t", 1, 1);
-    // Owner 23/11/2026: four asks at most (now, 2 s, then 2 s and 8 s into
-    // playback): createstream for item 500 once + 4 for torrent 900.
-    CHECA(fimPedido() == TBB_FALHOU && viuEsperando && adicoes == 1 && frescoN == 1 && criacoes == 5);
-    // s2) The original opens only after the 2nd ask: TBB_ESPERANDO comes with
-    //     item 500's createstream + 2 asks done; TorBox ready later -> PRONTO.
-    { int c0;
+    // Owner 24/11/2026 (log 24): two looks (3.5 s after the add, 7 s into
+    // playback) with a remove + add between: createstream for item 500 once
+    // + 2 for torrent 900; added twice, removed once.
+    apagou = 0;
+    CHECA(fimPedido() == TBB_FALHOU && viuEsperando && adicoes == 2 && apagou == 1 && apagouItem == 900 &&
+          frescoN == 1 && criacoes == 3);
+    // s2) TBB_ESPERANDO comes after the look 3.5 s after the add (item 500's
+    //     createstream + 1 look); TorBox ready by the look 7 s into the
+    //     original's playback -> PRONTO, not before that moment.
+    { int c0; struct timespec t0;
       frescoN = criacoes = adicoes = 0; sumido900 = 1; pronto900 = 0;
       tbburn_fonte("https://s/12t2", "", "B.S01E13.mkv", 2013);
       tbburn_pedir("https://s/12t2", 1, 1);
       for (int k = 0; k < 400 && tbburn_resultado(NULL, 0, NULL, 0) != TBB_ESPERANDO; k++) dormir(1);
       c0 = criacoes;
-      CHECA(tbburn_resultado(NULL, 0, NULL, 0) == TBB_ESPERANDO && c0 == 3);
+      CHECA(tbburn_resultado(NULL, 0, NULL, 0) == TBB_ESPERANDO && c0 == 2);
+      dormir(5);   // the remove + add right after
       pronto900 = 1;
-      tbburn_registro_tocando();
-      CHECA(fimPedido() == TBB_PRONTO && criacoes == 4 && adicoes == 1); }
+      tbburn_original_tocando("https://s/12t2");
+      clock_gettime(CLOCK_MONOTONIC, &t0);
+      CHECA(fimPedido() == TBB_PRONTO && criacoes == 3 && adicoes == 2);
+      CHECA(msDesde(&t0) >= 35); }   // 7 s (40 ms here) into playback, not sooner
     // s3) Log 17 (E03, owner 23/11/2026): ITEM_NOT_FOUND with the item's hash
     //     known from the lookup: re-added at once, no list download.
     { partesAchar = 1; snprintf(partesHashItem, sizeof partesHashItem, "%s", "3434343434343434343434343434343434343434");
@@ -462,12 +513,75 @@ int main(void) {
       tbburn_fonte("https://s/12v", "CDCDCDCDCDCDCDCDCDCDCDCDCDCDCDCDCDCDCDCD", "B.S01E15.mkv", 2015);
       tbburn_pedir("https://s/12v", 1, 1);
       CHECA(fimPedido() == TBB_PRONTO && adicoes == 1 && !strcmp(adicionouHash, "cdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd"));
-      // ...and without a hash from the add-on nothing is added.
-      adicoes = 0;
+      // ...and without a hash nothing is added (owner 24/11/2026, step 5): the
+      // original plays, one more (fresh) look 7 s into playback.
+      adicoes = 0; frescoItem = 0; frescoN = 0; listaVelha = 0;
       tbburn_fonte("https://s/12w", "", "B.S01E16.mkv", 2016);
       tbburn_pedir("https://s/12w", 1, 1);
-      CHECA(fimPedido() == TBB_FALHOU && adicoes == 0);
+      CHECA(fimPedido() == TBB_FALHOU && adicoes == 0 && viuEsperando && frescoN == 1 && listaVelha == 0);
+      // ...found at that look: switches.
+      frescoItem = 900; frescoAPartir = 1; frescoN = 0;
+      tbburn_fonte("https://s/12w2", "", "B.S01E16.mkv", 2016);
+      tbburn_pedir("https://s/12w2", 1, 1);
+      tbburn_original_tocando("https://s/12w2");
+      CHECA(fimPedido() == TBB_PRONTO && adicoes == 0 && viuEsperando && frescoN == 1);
+      // The link's own hash is a hash too (log 24: Married Couple, "by link hash").
+      frescoN = 0; frescoAPartir = 1;
+      tbburn_fonte("https://s/abcdefabcdefabcdefabcdefabcdefabcdefabcd/ep.mkv", "", "B.S01E22.mkv", 2022);
+      tbburn_pedir("https://s/abcdefabcdefabcdefabcdefabcdefabcdefabcd/ep.mkv", 1, 1);
+      CHECA(fimPedido() == TBB_PRONTO && adicoes == 1 && !strcmp(adicionouHash, "abcdefabcdefabcdefabcdefabcdefabcdefabcd"));
       pronto900 = 0; frescoItem = 0; }
+    // u2) Owner 24/11/2026: not listed 3.5 s after the add -> the original
+    //     plays (TBB_ESPERANDO), the torrent is removed and the hash added
+    //     again; found 7 s into playback -> PRONTO. Fresh lists every look.
+    { adicoes = apagou = 0; frescoItem = 900; frescoAPartir = 2; frescoN = 0; adicionarDa = 900; pronto900 = 1; listaVelha = 0;
+      tbburn_fonte("https://s/14a", "CDCDCDCDCDCDCDCDCDCDCDCDCDCDCDCDCDCDCDCD", "D.S01E01.mkv", 4001);
+      tbburn_pedir("https://s/14a", 1, 1);
+      tbburn_original_tocando("https://s/14a");
+      CHECA(fimPedido() == TBB_PRONTO && viuEsperando && adicoes == 2 && apagou == 1 && apagouItem == 900 &&
+            frescoN == 2 && listaVelha == 0);
+      // Remove + add once per file per playback: a new request for it that
+      // misses again doesn't remove again.
+      adicoes = apagou = 0; frescoItem = 0; frescoN = 0;
+      tbburn_pedir("https://s/14a", 1, 1);   // known now (item 900): straight to createstream
+      (void)fimPedido();
+      tbburn_fonte("https://s/14a2", "CDCDCDCDCDCDCDCDCDCDCDCDCDCDCDCDCDCDCDCD", "D.S01E05.mkv", 4005);
+      apagou = adicoes = 0;
+      tbburn_pedir("https://s/14a2", 1, 1);
+      CHECA(fimPedido() == TBB_FALHOU && apagou == 1 && adicoes == 2);   // a different file: once for it
+      apagou = adicoes = 0;
+      tbburn_pedir("https://s/14a2", 1, 1);
+      CHECA(fimPedido() == TBB_FALHOU && apagou == 0 && adicoes == 1);   // the same file again: not again
+      tbburn_sessao_nova();
+      apagou = adicoes = 0;
+      tbburn_pedir("https://s/14a2", 1, 1);
+      CHECA(fimPedido() == TBB_FALHOU && apagou == 1 && adicoes == 2);   // a new playback may
+      pronto900 = 0; frescoAPartir = 0; }
+    // u3) Listed 3.5 s after the add but not playable (createstream fails):
+    //     the original, remove that item + add; playable 7 s into playback.
+    { adicoes = apagou = 0; frescoItem = 950; frescoAPartir = 1; frescoN = 0; adicionarDa = 900; falha950 = 1;
+      tbburn_fonte("https://s/14c", "CDCDCDCDCDCDCDCDCDCDCDCDCDCDCDCDCDCDCDCD", "D.S01E02.mkv", 4002);
+      tbburn_pedir("https://s/14c", 1, 1);
+      tbburn_original_tocando("https://s/14c");
+      CHECA(fimPedido() == TBB_PRONTO && viuEsperando && apagou == 1 && apagouItem == 950 && adicoes == 2 && frescoN == 2);
+      frescoItem = 0; frescoAPartir = 0; falha950 = 0; }
+    // u4) Owner OK 24/11/2026: the added torrent is listed without the playing
+    //     file (the link's hash was another torrent): deleted again, stop, no
+    //     remove + add loop.
+    { char mt[96];
+      adicoes = apagou = 0; frescoItem = 0; frescoN = 0; adicionarDa = 900; semFresco = 900;
+      tbburn_fonte("https://s/14d", "CDCDCDCDCDCDCDCDCDCDCDCDCDCDCDCDCDCDCDCD", "D.S01E03.mkv", 4003);
+      tbburn_pedir("https://s/14d", 1, 1);
+      CHECA(fimPedido() == TBB_FALHOU && !viuEsperando && adicoes == 1 && apagou == 1 && apagouItem == 900 && frescoN == 1);
+      CHECA(tbburn_resultado(NULL, 0, mt, sizeof mt) == TBB_FALHOU && strstr(mt, "another torrent") != NULL);
+      semFresco = 0;
+      // ...and a hash whose torrent was already listed without the file at the
+      // first look is not added at all (never deletes what was already there).
+      adicoes = apagou = 0; semPrimeiro = 777; frescoN = 0;
+      tbburn_fonte("https://s/14e", "CDCDCDCDCDCDCDCDCDCDCDCDCDCDCDCDCDCDCDCD", "D.S01E04.mkv", 4004);
+      tbburn_pedir("https://s/14e", 1, 1);
+      CHECA(fimPedido() == TBB_FALHOU && adicoes == 0 && apagou == 0 && viuEsperando && frescoN == 1);
+      semPrimeiro = 0; }
     // v) A plan refusal no longer hides burn-in (owner 19/11/2026: never goes on Pro).
     { partesAchar = 1; planoRecusa = 1;
       tbburn_fonte("https://s/12x", "", "B.S01E17.mkv", 2017);
@@ -533,13 +647,15 @@ int main(void) {
     tbburn_fonte("https://s/13a", "", "C.S01E08.mkv", 3008);
     tbburn_pedir("https://s/13a", 1, 1);
     for (int k = 0; k < 200 && tbburn_resultado(NULL, 0, NULL, 0) != TBB_ESPERANDO; k++) dormir(5);
-    CHECA(tbburn_resultado(NULL, 0, NULL, 0) == TBB_ESPERANDO && adicoes == 1);
+    CHECA(tbburn_resultado(NULL, 0, NULL, 0) == TBB_ESPERANDO);
+    dormir(5);   // the remove + add after the look 3.5 s after the add
+    CHECA(adicoes == 2);
     n0 = partesN; f0 = frescoN;
     tbburn_pedir("https://s/13a", 2, 1);   // the press: another track, while registering
     dormir(15);
-    CHECA(tbburn_resultado(NULL, 0, NULL, 0) == TBB_ESPERANDO);   // still waiting, not FALHOU
+    { int e = tbburn_resultado(NULL, 0, NULL, 0); CHECA(e == TBB_ESPERANDO || e == TBB_BUSCANDO); }   // still waiting, not FALHOU
     pronto900 = 1;   // TorBox registered it
-    CHECA(fimPedido() == TBB_PRONTO && adicoes == 1 && partesN == n0 && frescoN == f0 &&
+    CHECA(fimPedido() == TBB_PRONTO && adicoes == 2 && partesN == n0 && frescoN == f0 &&
           strstr(ultRota, "createstream?id=900&file_id=7") != NULL && strstr(ultRota, "chosen_subtitle_index=2") != NULL);
     CHECA(tbburn_resultado(m, sizeof m, NULL, 0) == TBB_PRONTO && strstr(m, "/s/900/playlist.m3u8") != NULL);
     sumido500 = sumido900 = pronto900 = 0; }

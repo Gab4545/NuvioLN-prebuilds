@@ -89,7 +89,9 @@ void queda_vigiar_fio(void) {}
 // Re-add / stuck item (tbburn.h, 19-24/11/2026): nothing in the account here.
 __attribute__((weak)) int  tbburn_item_na_conta(const char *u) { (void)u; return 0; }
 __attribute__((weak)) void tbburn_readicionar(const char *u, int s, int a) { (void)u; (void)s; (void)a; }
-__attribute__((weak)) void tbburn_registro_tocando(void) {}
+// The original's playback for the "7 s into playback" look (24/11/2026).
+__attribute__((weak)) void tbburn_original_tocando(const char *u) { (void)u; }
+__attribute__((weak)) void tbburn_original_parou(void) {}
 // The ASS mode by Tizen version (assperf.h): no libass engine here.
 __attribute__((weak)) void assperf_tizen_definir(int maior) { (void)maior; }
 // Burn-in diagnostics (24/11/2026): readers of the original, the TV's requests after a seek.

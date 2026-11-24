@@ -136,6 +136,8 @@ int video_tpk_queimar_voltou(void);
 int video_tpk_queimar_aviso(void);
 int video_tpk_queimar_tardio_ok(void);
 int video_tpk_queimar_abrindo(void);
+double video_tpk_mf_alvo(int reabrindo, double posMantida, int reconMs, unsigned buscaIdadeMs, double buscaAlvo,
+                         double agora, const char **de);
 static int itemConta, readicoes;
 int  tbburn_item_na_conta(const char *u) { (void)u; return itemConta; }
 void tbburn_readicionar(const char *u, int s, int a) { (void)u; (void)s; (void)a; readicoes++; }
@@ -349,6 +351,19 @@ int main(void) {
   sairEVoltar(400000, -1.0);
   bombearPor(RET_PRAZO_MS + 200);
   ok("no picture: TorBox asked for a fresh stream instead of closing", pedidos == 1 && video_tpk_retomada_evento() == 0);
+
+  // 10. Log 24 (owner 24/11/2026): the local-fix reopen right after a switch
+  //     (the probe found ASS tracks before the switch's seek landed) goes to
+  //     the switch's point, not the burned stream's 0.0 s.
+  { const char *de = NULL;
+    double a = video_tpk_mf_alvo(1, 27.1, 27100, 0xFFFFFFFFu, 0, 0.0, &de);
+    ok("local-fix reopen during a switch: at the switch's point", fabs(a - 27.1) < 0.01 && de && strstr(de, "reopen in progress"));
+    a = video_tpk_mf_alvo(0, 0, 27100, 0xFFFFFFFFu, 0, 0.3, &de);
+    ok("local-fix reopen: a pending seek wins over the clock", fabs(a - 27.1) < 0.01 && de && strstr(de, "pending seek"));
+    a = video_tpk_mf_alvo(0, 0, -1, 4000u, 600.0, 0.2, &de);
+    ok("local-fix reopen: the seek asked in the last 10 s", fabs(a - 600.0) < 0.01 && de);
+    a = video_tpk_mf_alvo(0, 0, -1, 12000u, 600.0, 42.0, &de);
+    ok("local-fix reopen: otherwise the TV's clock", fabs(a - 42.0) < 0.01 && !de); }
 
   printf("tpk-tbqueima: %s\n", falhas ? "FALHOU" : "ok");
   return falhas ? 1 : 0;

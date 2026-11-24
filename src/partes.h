@@ -183,6 +183,16 @@ int  partes_achar_exato(const char *url, const char *hash, const char *arquivo, 
 // still had an item that createstream answered ITEM_NOT_FOUND for).
 int  partes_achar_exato_fresco(const char *url, const char *hash, const char *arquivo, uint64_t bytes,
                                int *item, int *arquivoId, int *usenet, char *como, unsigned n);
+// All of the above in one (burn-in, owner 24/11/2026): soFresco = fresh lists
+// only. *semArquivo (NULL = not wanted): the item id when the torrent of the
+// hash is listed but the playing file is not in it (0 otherwise).
+int  partes_achar_exato_x(const char *url, const char *hash, const char *arquivo, uint64_t bytes, int soFresco,
+                          int *item, int *arquivoId, int *usenet, char *como, unsigned n, char *hashItem,
+                          int *semArquivo);
+// Burn-in after adding a torrent (owner 24/11/2026, log 24): every list asked
+// for before this call is dropped from the memory; the next lookup asks
+// TorBox again (a 10 s "fresh" copy from before the add can't have it).
+void partes_listas_renovar(void);
 // The same as partes_achar_exato (cached lists first), also giving the found
 // torrent's info hash (lower case; "" for usenet or none). Burn-in (owner
 // 19/11): TorBox's list still showed an item createstream calls gone; its

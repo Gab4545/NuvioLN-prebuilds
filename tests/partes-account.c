@@ -5,7 +5,7 @@
 #include "../src/partes.c"
 
 static unsigned account = 1;
-static int requests, switchDuringRequest, paginated, lastFresh, usenetMode, usenetRequests;
+static int requests, switchDuringRequest, paginated, lastFresh, usenetMode, usenetRequests, packMode;
 #define REQUESTED_HASH "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
 unsigned debrid_tb_geracao(void) { return account; }
 int debrid_tb_disponivel(void) { return 1; }
@@ -13,6 +13,12 @@ char *debrid_tb_mylist(int u, int id, int p, int f, int *st) {
   (void)u; (void)id; (void)p; (void)f;
   requests++; lastFresh = f; *st = 200;
   if (switchDuringRequest) account++;
+  if (packMode) {   // a pack torrent (hash eeee...) with episodes 1-2
+    if (u) return strdup("{\"data\":[]}");
+    return strdup("{\"data\":[{\"id\":8,\"hash\":\"eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee\",\"files\":["
+                  "{\"id\":1,\"name\":\"Show/Show.S01E01.mkv\",\"short_name\":\"Show.S01E01.mkv\",\"size\":2001},"
+                  "{\"id\":2,\"name\":\"Show/Show.S01E02.mkv\",\"short_name\":\"Show.S01E02.mkv\",\"size\":2002}]}]}");
+  }
   if (usenetMode) {   // burn-in lookup: the file is a usenet download, not a torrent
     if (u) { usenetRequests++; return strdup("{\"data\":[{\"id\":777,\"name\":\"Show\",\"files\":[{\"id\":3,\"name\":\"Show/Show.S01E01.mkv\",\"short_name\":\"Show.S01E01.mkv\",\"size\":6909147632}]}]}"); }
     return strdup("{\"data\":[{\"id\":5,\"hash\":\"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\",\"files\":[{\"id\":1,\"name\":\"Other/Other.S01E01.mkv\",\"short_name\":\"Other.S01E01.mkv\",\"size\":1234567}]}]}");
@@ -124,6 +130,28 @@ int main(void) {
     // ...but the add-on's own hash still wins: a wrong one is not overridden by the name.
     assert(!partes_achar_exato("https://addon.test/z", "dddddddddddddddddddddddddddddddddddddddd",
                                "Other.S01E01.mkv", 1234567ULL, &item, &arq, &un, como, sizeof como, NULL));
-    puts("PASS an untrusted link hash falls back to name/size; the add-on's hash does not"); }
+    puts("PASS an untrusted link hash falls back to name/size; the add-on's hash does not");
+    // Log 24 (owner 24/11/2026): the torrent of the hash is listed (item 5)
+    // but the playing file is not in it: reported, not found.
+    { int sem = -1;
+      usenetMode = 0; packMode = 1; listaEsquecer();
+      assert(!partes_achar_exato_x("https://addon.test/z", "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee", "Show.S01E09.mkv",
+                                   999ULL, 1, &item, &arq, &un, como, sizeof como, NULL, &sem));
+      assert(sem == 8);
+      assert(partes_achar_exato_x("https://addon.test/z", "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee", "Show.S01E02.mkv",
+                                  2002ULL, 1, &item, &arq, &un, como, sizeof como, NULL, &sem));
+      assert(sem == 0 && item == 8 && arq == 2);
+      packMode = 0;
+      puts("PASS the hash's torrent listed without the playing file is reported (item id)"); } }
+  // Log 24: after partes_listas_renovar no list asked for before it is reused,
+  // not even a "fresh" one from the last 10 s.
+  { listaEsquecer();
+    int b0 = requests;
+    r = listaConta(0, 0, 1, &st, NULL); assert(r && requests == b0 + 1); free(r);
+    r = listaConta(0, 0, 1, &st, NULL); assert(r && requests == b0 + 1); free(r);   // fresh copy reused (10 s)
+    partes_listas_renovar();
+    r = listaConta(0, 0, 1, &st, NULL); assert(r && requests == b0 + 2); free(r);   // asked again after the add
+    r = listaConta(0, 0, 0, &st, NULL); assert(r && requests == b0 + 2); free(r);   // the new one is reused
+    puts("PASS a list from before the add is never reused after partes_listas_renovar"); }
   return 0;
 }

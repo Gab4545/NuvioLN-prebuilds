@@ -292,6 +292,7 @@ static struct {
   // "slow to start" notice is up and OK goes back to the original (24/11/2026).
   int lento;
   int tirarMain;   // the burned picture just opened: Main leaves the burned ASS track (faixas.c, 22/11/2026)
+  int origMarcado; // tbburn_original_tocando was called for the original playing now (24/11/2026)
   Uint32 tardioAte;
   char urlTardio[4096];
 } tb;
@@ -1457,9 +1458,12 @@ static void tbBombear(void) {
   int e;
   tbburn_arquivo_tem_ass(mkvN > 0 && mkvTemAss());
   tbburn_cedo_bombear();   // the early TorBox lookup of the source just opened (owner 18/11)
-  // A re-added file registering: its last two asks count from when the
-  // original plays (owner 23/11/2026).
-  if (tb.registrando && pronto && !emTrailer) tbburn_registro_tocando();
+  /* The original's playback (owner 24/11/2026, log 24): the look "7 s into
+   * playback" counts from its first frame, or the first after a failed
+   * switch. The burned stream playing, or the player leaving, ends it. */
+  { int orig = ativo && pronto && tocando && !tb.ativo && !cv.reabrindo && !emTrailer && urlAtual[0];
+    if (orig && !tb.origMarcado) { tb.origMarcado = 1; tbburn_original_tocando(urlAtual); }
+    else if (tb.origMarcado && (tb.ativo || !ativo)) { tb.origMarcado = 0; tbburn_original_parou(); } }
   tbcBombear();
   // Subtitle reader: 2 connections while burned, 1 while sync's reference is
   // on the network (it closes its own after): never more than 4 on TorBox
@@ -1604,6 +1608,20 @@ static int mfEsperarAntes(const char *url, const char *cab) {
 // A sessao atual toca pelo servidor com as legendas de texto escondidas da TV.
 static int legOcultas(void) { return mf.ativo && mkvfix_ocultas() > 0; }
 
+/* Where the local-fix reopen goes (log 24, owner 24/11/2026): after a burn-in
+ * switch it came while the switch's own reopen (27.1 s) was still landing, at
+ * posReal() 0.0 s, and the switch's seek was lost. The reopen stays (opens at
+ * 0, seeks after ready); its point, in order: a reopen still landing, a
+ * pending seek, a seek asked in the last 10 s (the resume point), the TV's
+ * clock. *de says which (NULL = the clock). Pure. */
+double video_tpk_mf_alvo(int reabrindo, double posMantida, int reconMs, unsigned buscaIdadeMs, double buscaAlvo,
+                         double agora, const char **de) {
+  if (de) *de = NULL;
+  if (reabrindo) { if (de) *de = "the reopen in progress was going there"; return posMantida; }
+  if (reconMs >= 0) { if (de) *de = "the pending seek"; return reconMs / 1000.0; }
+  if (buscaIdadeMs < 10000u) { if (de) *de = "the seek asked just before"; return buscaAlvo; }
+  return agora;
+}
 static void mfBombear(void) {
   int e;
   if (mf.esperando) {
@@ -1639,14 +1657,14 @@ static void mfBombear(void) {
   // Cabecalho sem ASS conhecido antes de abrir: a sonda de depois do pronto
   // achou legenda a esconder. Reabre cedo, uma vez, no ponto atual.
   if (mkvfix_ocultas() > 0 && !mf.ativo && !mf.reabriuLeg && !cv.ativo && ativo && !parado && pronto) {
-    double alvo = posReal();
+    double agoraPos = posReal(), alvo;
+    const char *de = NULL;
     mf.reabriuLeg = 1;
-    /* A seek asked in the last 10 s that hasn't landed (the resume point):
-     * the reopen goes there, not to where the TV still is. */
-    if (mf.buscaEm && SDL_GetTicks() - mf.buscaEm < 10000u && fabs(alvo - mf.buscaAlvo) > 2.0) {
-      printf("[mkvfix] reopening at %.1f s (the pending seek, not the current %.1f s)\n", mf.buscaAlvo, alvo);
+    alvo = video_tpk_mf_alvo(cv.reabrindo, cv.posMantida, reconBuscarMs,
+                             mf.buscaEm ? SDL_GetTicks() - mf.buscaEm : 0xFFFFFFFFu, mf.buscaAlvo, agoraPos, &de);
+    if (de && fabs(alvo - agoraPos) > 2.0) {
+      printf("[mkvfix] reopening at %.1f s (%s, not the current %.1f s)\n", alvo, de, agoraPos);
       fflush(stdout);
-      alvo = mf.buscaAlvo;
     }
     mfLigar(alvo, "subtitle tracks hidden from the TV player (it hangs on some ASS drawings)");
     return;
@@ -1784,6 +1802,7 @@ int video_tocar(const char *u) {
   if (tb.pend || tb.registrando) tbburn_cancelar();   // a re-add still waiting stops asking too
   if (tb.tba) tba_fechar();
   tbr_encerrar();
+  if (tb.origMarcado) tbburn_original_parou();
   memset(&tb, 0, sizeof tb);
   // As listas do titulo anterior nao passam para o convertido (que as mantem
   // em abrirSessao); no caminho de sempre abrirSessao ja as zerava.
@@ -3206,6 +3225,7 @@ void video_parar(void) {
   if (tb.pend || tb.registrando) tbburn_cancelar();   // a re-add still waiting stops asking too
   if (tb.tba) tba_fechar();
   tbr_encerrar();
+  if (tb.origMarcado) tbburn_original_parou();
   memset(&tb, 0, sizeof tb);
   emTrailer = emCartao = 0;
   cartaoSemCover = 0;

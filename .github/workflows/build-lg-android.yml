@@ -8,9 +8,10 @@ name: Build LG and Android
 # button builds any branch.)
 #
 # Optional repository secrets (Settings > Secrets and variables > Actions):
-#   NUVIO_LOCAL_PROPERTIES     the whole local.properties (Supabase, Trakt, Simkl,
-#                              TMDB...). Without it the app builds with those
-#                              integrations unconfigured, as the TPK workflow does.
+#   LOCAL_PROPERTIES           the whole local.properties (Supabase, Trakt, Simkl,
+#                              TMDB...), the name build-tpk.yml uses;
+#                              NUVIO_LOCAL_PROPERTIES is read only if it is empty.
+#                              Neither set: those integrations unconfigured.
 #   NUVIO_ANDROID_KEYSTORE_B64 base64 of the release keystore, plus
 #   NUVIO_KEYSTORE_PASS, NUVIO_KEY_ALIAS, NUVIO_KEY_PASS
 #                              -> also the signed release APKs (full + lite).
@@ -61,9 +62,15 @@ jobs:
 
       - name: local.properties (optional secret)
         env:
-          PROPS: ${{ secrets.NUVIO_LOCAL_PROPERTIES }}
+          PROPS: ${{ secrets.LOCAL_PROPERTIES || secrets.NUVIO_LOCAL_PROPERTIES }}
         run: |
-          if [ -n "$PROPS" ]; then printf '%s\n' "$PROPS" > local.properties; echo "local.properties from secret"; else echo "no NUVIO_LOCAL_PROPERTIES secret: integrations unconfigured"; fi
+          if [ -n "$PROPS" ]; then
+            printf '%s\n' "$PROPS" > local.properties
+            echo "local.properties from the secret ($(grep -c '=' local.properties) keys)"
+            grep -q '^NUVIO_SUPABASE_URL=.' local.properties || echo "::warning::the secret has no NUVIO_SUPABASE_URL: login stays off"
+          else
+            echo "::warning::no LOCAL_PROPERTIES secret: the build has no server keys (test build only)"
+          fi
 
       # tools/Dockerfile: webOS cross SDK + libass + FFmpeg (DTS) + Rust. Layers
       # are cached in the GitHub Actions cache, so only the first run is slow.
@@ -159,9 +166,15 @@ jobs:
 
       - name: local.properties (optional secret)
         env:
-          PROPS: ${{ secrets.NUVIO_LOCAL_PROPERTIES }}
+          PROPS: ${{ secrets.LOCAL_PROPERTIES || secrets.NUVIO_LOCAL_PROPERTIES }}
         run: |
-          if [ -n "$PROPS" ]; then printf '%s\n' "$PROPS" > local.properties; echo "local.properties from secret"; else echo "no NUVIO_LOCAL_PROPERTIES secret: integrations unconfigured"; fi
+          if [ -n "$PROPS" ]; then
+            printf '%s\n' "$PROPS" > local.properties
+            echo "local.properties from the secret ($(grep -c '=' local.properties) keys)"
+            grep -q '^NUVIO_SUPABASE_URL=.' local.properties || echo "::warning::the secret has no NUVIO_SUPABASE_URL: login stays off"
+          else
+            echo "::warning::no LOCAL_PROPERTIES secret: the build has no server keys (test build only)"
+          fi
 
       - uses: actions/setup-java@v4
         with:

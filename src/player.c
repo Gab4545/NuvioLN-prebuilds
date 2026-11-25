@@ -5132,9 +5132,10 @@ void player_atualizar(float dt, Uint32 agora) {
       } }
     // A legenda interpola na velocidade MEDIDA (relogio.h).
     relogio_taxa(&relLeg, velMed.efetiva / 100.0);
-#ifdef NV_TPK
+#if defined(NV_TPK) || (defined(NV_WEBOS) && ASS_NOVO)
     /* Leitura carimbada pelo host (video.h, video_pos_amostra): a hora em que
-     * a TV leu a posicao, nao a hora em que a resposta chegou aqui. */
+     * a TV leu a posicao, nao a hora em que a resposta chegou aqui. webOS
+     * (new engine, 25/11/2026): the moment uMS's currentTime event arrived. */
     { double ap, ac, ai; unsigned sq; static unsigned sqAnt;
       if (video_pos_amostra(&ap, &ac, &ai, &sq) && sq != sqAnt) {
         sqAnt = sq;

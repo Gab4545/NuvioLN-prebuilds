@@ -130,9 +130,9 @@ char *assrender_marcar_tailandes(const char *txt) {
 #include "bidi.h"
 #include "assperf.h"
 #include "assfios.h"
+#include "memlog.h"   // memlog_livre_mb: the 100 MB low-memory guard
 #ifdef NV_TPK
 #include "video.h"    // video_tpk_leituras ("[ass] 10s tv")
-#include "memlog.h"
 #include "mkvfix.h"   // mkvfix_medidas ("[mkvfix] 10s")
 #endif
 #if !defined(__EMSCRIPTEN__)
@@ -1036,6 +1036,57 @@ static void ass_rigid_clear(void) {
   memset(assRigidBanned, 0, sizeof assRigidBanned);
   memset(assRigidRetry, 0, sizeof assRigidRetry);
   pthread_mutex_unlock(&assRigidTrava);
+}
+
+/* LOW MEMORY (owner 25/11/2026: "don't make RAM too restrictive, start low
+ * RAM measures at 100 MB of free RAM"). Above 100 MB MemAvailable the 22/11
+ * caps stand (libass 96/64 MB, rigid layers 96 MB, textures 64 MB). Below it,
+ * checked once a second on the worker between frames:
+ *   - the rigid layer cache is emptied (again at most every 10 s while low),
+ *   - the GL thread drops the subtitle textures (assTexResetar, after the
+ *     worker lets go of assTrava: no lock nesting),
+ *   - the libass bitmap caches go back to the pre-22/11 32/24 MB (libass
+ *     trims them on the next render).
+ * Above 150 MB again (MEMLOG_PISO_MB, the app's own warning) the full caps
+ * come back. Unknown memory (-1) never counts as low. */
+#define ASS_POUCA_MEM_MB 100
+static int assPoucaMem;               // worker only (under assTrava)
+static int assPoucaMemTex;            // set under assTrava, taken (atomic) after unlocking it
+static long long assPoucaMemVisto = LLONG_MIN, assPoucaMemSolto = LLONG_MIN;
+static void ass_pouca_memoria_ver_locked(const struct timespec *agora, int forcar) {
+  long long ms = (long long)agora->tv_sec * 1000LL + agora->tv_nsec / 1000000LL;
+  long livre;
+  if (!forcar && assPoucaMemVisto != LLONG_MIN && ms - assPoucaMemVisto < 1000) return;
+  assPoucaMemVisto = ms;
+  livre = memlog_livre_mb();
+  if (livre >= 0 && livre < ASS_POUCA_MEM_MB) {
+    size_t rigido;
+    if (!assPoucaMem || assPoucaMemSolto == LLONG_MIN || ms - assPoucaMemSolto >= 10000) {
+      pthread_mutex_lock(&assRigidTrava); rigido = assRigidBytes; pthread_mutex_unlock(&assRigidTrava);
+      ass_rigid_clear();
+      __atomic_store_n(&assPoucaMemTex, 1, __ATOMIC_RELEASE);
+      assPoucaMemSolto = ms;
+      printf("[ass] low memory: %ld MB free (< %d): layer cache %.1f MB freed, subtitle textures dropped, "
+             "libass caches 32/24 MB%s\n", livre, ASS_POUCA_MEM_MB, rigido / 1048576.0, assPoucaMem ? " (still low)" : "");
+      fflush(stdout);
+    }
+    if (assRenderer) ass_set_cache_limits(assRenderer, 0, 32);
+    if (assRendererB) ass_set_cache_limits(assRendererB, 0, 24);
+    assPoucaMem = 1;
+  } else if (assPoucaMem && livre >= MEMLOG_PISO_MB) {
+    if (assRenderer) ass_set_cache_limits(assRenderer, 0, 96);
+    if (assRendererB) ass_set_cache_limits(assRendererB, 0, 64);
+    assPoucaMem = 0;
+    printf("[ass] memory back: %ld MB free, full subtitle caches\n", livre);
+    fflush(stdout);
+  }
+}
+/* After the worker unlocks assTrava. */
+static void ass_pouca_memoria_texturas(void) {
+  if (!__atomic_exchange_n(&assPoucaMemTex, 0, __ATOMIC_ACQ_REL)) return;
+  pthread_mutex_lock(&assFilaTrava);
+  assTexResetar = 1;
+  pthread_mutex_unlock(&assFilaTrava);
 }
 
 static int ass_rigid_should_cache(uint64_t sig, long long nowMs) {
@@ -2640,6 +2691,7 @@ static void *ass_worker_loop(void *unused) {
     clock_gettime(CLOCK_MONOTONIC, &a);
     pthread_mutex_lock(&assTrava);
     clock_gettime(CLOCK_MONOTONIC, &c0);
+    ass_pouca_memoria_ver_locked(&c0, 0);
     if (generation == __atomic_load_n(&assGeracao, __ATOMIC_ACQUIRE) &&
         generation == assTrackGeracao &&
         assTrack && assRenderer) {
@@ -2911,6 +2963,7 @@ static void *ass_worker_loop(void *unused) {
       if (ASS_NOVO && pronto && assperf_pesado()) ass_diag_tiras(images, imagesB, t, resol, dividir ? resolB : 0.0, baseH * k, k);
     }
     pthread_mutex_unlock(&assTrava);
+    ass_pouca_memoria_texturas();
 #if ASS_NOVO
     /* Read atomically: the GL thread writes these when the viewer picks a color. */
     int flatR = -1, imgsAntes = 0;
@@ -4123,9 +4176,15 @@ void assrender_limpar_fontes(void) {
 // refeito, o que tambem encerra o loop de fallback). Custa uma releitura
 // da pasta de fontes; aceitavel porque so roda no aviso.
 void assrender_aliviar(void) {
+  struct timespec agora;
+  clock_gettime(CLOCK_MONOTONIC, &agora);
   pthread_mutex_lock(&assTrava);
   if (assRenderer) ass_aplicar_fontes_locked();
+  /* The OS warning / the app's 150 MB warning: the 100 MB rule right away
+   * (not only at the worker's next once-a-second look). */
+  ass_pouca_memoria_ver_locked(&agora, 1);
   pthread_mutex_unlock(&assTrava);
+  ass_pouca_memoria_texturas();
 }
 
 int assrender_adicionar_fonte(const char *nome, const void *dados, size_t tamanho) {

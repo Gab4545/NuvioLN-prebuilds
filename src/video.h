@@ -218,7 +218,8 @@ void     video_ass_leituras(int *n, int *fora, long *somaMs, int *maxMs);
 // that takes 50-600 ms and stamps the MIDDLE of it (CLOCK_MONOTONIC, s); half
 // the duration is the uncertainty. 1 = there is a reading; *seq changes with
 // every new one. Same transform as video_pos (converted stream offset).
-// webOS (video.c): the arrival of each currentTime event, uncertainty 0.
+// webOS (video.c): the arrival of each currentTime event, uncertainty 0; 0
+// while a seek is in flight. player.c feeds it to relogio_amostra there.
 int      video_pos_amostra(double *pos, double *carimbo, double *incerteza, unsigned *seq);
 int    video_tocando(void);
 // Pausa comprovada pelo backend da sessao atual, nao a intencao local de

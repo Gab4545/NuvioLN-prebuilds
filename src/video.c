@@ -1070,6 +1070,7 @@ static void amZerar(void) {
 int video_pos_amostra(double *pos, double *carimbo, double *incerteza, unsigned *seq) {
   unsigned sq;
   if (!pronto || fundoRet || fundoSusp || dtsSessao) return 0;
+  if (seekEm || seekEnvEm || seekRetryEm) return 0;   // uMS still reports the old place
   pthread_mutex_lock(&amTrava);
   sq = am.seq; *pos = am.pos; *carimbo = am.carimbo;
   pthread_mutex_unlock(&amTrava);

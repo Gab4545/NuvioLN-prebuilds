@@ -11,7 +11,7 @@ name: Build APK
 # Without signing secrets the APK is the debug build (signed with a throwaway
 # debug key): install it on a TV that has no other Nuvio APK, or uninstall the
 # old one first. With the four NUVIO_KEYSTORE_* secrets the signed release
-# APK is built too. Without the NUVIO_LOCAL_PROPERTIES secret (the contents of
+# APK is built too. Without the LOCAL_PROPERTIES secret (the contents of
 # local.properties) the build has no server keys, like the TPK workflow.
 # libass (the .tpk's hybrid subtitle engine) is on by default; Run workflow
 # can turn it off. No P2P engine on CI.
@@ -107,9 +107,15 @@ jobs:
 
       - name: Server keys (optional)
         env:
-          PROPS: ${{ secrets.NUVIO_LOCAL_PROPERTIES }}
+          PROPS: ${{ secrets.LOCAL_PROPERTIES || secrets.NUVIO_LOCAL_PROPERTIES }}
         run: |
-          if [ -n "$PROPS" ]; then printf '%s\n' "$PROPS" > local.properties; echo "local.properties written"; else echo "no NUVIO_LOCAL_PROPERTIES secret: building without server keys"; fi
+          if [ -n "$PROPS" ]; then
+            printf '%s\n' "$PROPS" > local.properties
+            echo "local.properties from the secret ($(grep -c '=' local.properties) keys)"
+            grep -q '^NUVIO_SUPABASE_URL=.' local.properties || echo "::warning::the secret has no NUVIO_SUPABASE_URL: login stays off"
+          else
+            echo "::warning::no LOCAL_PROPERTIES secret: the APK has no server keys (test build only)"
+          fi
 
       - name: Release signing key (optional)
         env:

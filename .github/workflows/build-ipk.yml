@@ -69,15 +69,22 @@ jobs:
           sudo apt-get update -qq && sudo apt-get install -y -qq qemu-user-static
 
       # Server keys (Supabase login, Trakt, TMDB...): tools/env.sh reads them
-      # from local.properties. Without the NUVIO_LOCAL_PROPERTIES secret (the
-      # file's whole text) the .ipk builds with them empty: a test build where
-      # login and those services are off, not a release.
+      # from local.properties. The repository keeps the file's whole text in
+      # the LOCAL_PROPERTIES secret (the name build-tpk.yml uses);
+      # NUVIO_LOCAL_PROPERTIES is the name some Android/LG workflows used,
+      # read only if the first is empty. Neither set: a test .ipk with login
+      # and those services off, and a warning on the run.
       - name: Server keys
         env:
-          PROPS: ${{ secrets.NUVIO_LOCAL_PROPERTIES }}
+          PROPS: ${{ secrets.LOCAL_PROPERTIES || secrets.NUVIO_LOCAL_PROPERTIES }}
         run: |
-          if [ -n "$PROPS" ]; then printf '%s\n' "$PROPS" > local.properties; echo "local.properties from the secret"
-          else echo "::warning::NUVIO_LOCAL_PROPERTIES secret not set: the .ipk has no server keys (test build only)"; fi
+          if [ -n "$PROPS" ]; then
+            printf '%s\n' "$PROPS" > local.properties
+            echo "local.properties from the secret ($(grep -c '=' local.properties) keys)"
+            grep -q '^NUVIO_SUPABASE_URL=.' local.properties || echo "::warning::the secret has no NUVIO_SUPABASE_URL: login stays off"
+          else
+            echo "::warning::no LOCAL_PROPERTIES secret: the .ipk has no server keys (test build only)"
+          fi
 
       - name: Verify libass on armv7
         run: bash tools/verify-ass-arm.sh 2>&1 | tee verify.log

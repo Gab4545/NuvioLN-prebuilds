@@ -42,6 +42,7 @@
 #include "dados.h"
 #include "memlog.h"
 #include "passo.h"
+#include "tpk45.h"
 #include "cdnlink.h"
 #include "debrid.h"
 #include "mkvfix.h"
@@ -473,7 +474,11 @@ static struct {
   // quando o cabecalho ja mostrou ASS/SSA; senao, uma reabertura cedo.
   int esperando; Uint32 esperaDesde;
   int reabriuLeg;
+  Uint32 ligouEm;        // ultima reabertura pelo servidor local (mfLigar)
 } mf;
+// A reconexao em curso comecou com a sonda do mkvfix no ar (ou logo depois de
+// reabrir pelo servidor local): nao e rede, e o arquivo sendo preparado.
+static int reconPreparo;
 static char mfEspUrl[sizeof urlAtual], mfEspCab[sizeof cabecalhos];
 static int mfEsperarAntes(const char *url, const char *cab);
 static atomic_int mfRecusas;   // EV_BUSCA_FALHOU (fio do host)
@@ -777,7 +782,7 @@ static volatile int cartaoSemCover = 0;
 static void mfLigar(double alvo, const char *porque) {
   printf("[mkvfix] %s at %.1f s: reopening through the local fix\n", porque, alvo);
   fflush(stdout);
-  mf.ativo = 1; mf.pend = 0;
+  mf.ativo = 1; mf.pend = 0; mf.ligouEm = SDL_GetTicks() | 1u;
   reconAudio = audioAtual; reconLeg = legAtual; reconFaixasPend = 1;
   reconBuscarMs = alvo > 1.0 ? (int)(alvo * 1000.0) : -1;
   cv.reabrindo = 1; cv.posMantida = alvo; cv.reabriuEm = SDL_GetTicks(); cv.reabTocandoEm = 0;
@@ -801,6 +806,7 @@ static void mfSondar(void) {
 // centenas de ms) e o player ja nasce no servidor local; sem resposta em
 // MF_ESPERA_MS, abre o link como sempre e a reabertura cedo cobre depois.
 #define MF_ESPERA_MS 4000u
+#define MF_SEGURA_MS 3000u   // um seek espera a sonda no maximo isto (a sonda leva 0,2-0,4 s)
 static int mkvTemAss(void) {
   for (int i = 0; i < mkvN; i++)
     if (mkvFx[i].tipo == 17 && (!strcmp(mkvFx[i].codec, "S_TEXT/ASS") || !strcmp(mkvFx[i].codec, "S_TEXT/SSA") ||
@@ -858,11 +864,40 @@ static void mfBombear(void) {
   if (pronto && !mf.sondou) mfSondar();
   if (!mf.sondou) return;
   e = mkvfix_estado();
-  if (e == MKVFIX_SONDANDO) return;
+  // SEEK SEGURADO (video_buscar): a TV nao recebe o seek enquanto a sonda
+  // corre — num arquivo de indice escondido ela falha e vira "conexao caiu"
+  // (log da TV, 23/10: o seek do Retomar saia ~300 ms antes do fim da sonda).
+  // Sonda sem resposta em MF_SEGURA_MS: o seek vai cru, como antes.
+  if (e == MKVFIX_SONDANDO) {
+    if (mf.pend && SDL_GetTicks() - mf.pendEm >= MF_SEGURA_MS) {
+      mf.pend = 0;
+      printf("[mkvfix] no answer from the check in %u ms: seek to %.1f s goes to the TV as is\n",
+             MF_SEGURA_MS, mf.pendAlvo);
+      fflush(stdout);
+      if (ativo && !parado && hBuscar) hBuscar((int)(mf.pendAlvo * 1000.0));
+    }
+    return;
+  }
   if (mf.pend) {
+    Uint32 esperou = SDL_GetTicks() - mf.pendEm;
     mf.pend = 0;
-    if (e == MKVFIX_PRECISA && !mf.ativo && !cv.ativo && ativo && !parado && SDL_GetTicks() - mf.pendEm < 20000u)
+    if (e == MKVFIX_PRECISA && !mf.ativo && !cv.ativo && ativo && !parado && esperou < 20000u) {
+      printf("[mkvfix] seek to %.1f s held %u ms for the check\n", mf.pendAlvo, (unsigned)esperou);
       mfLigar(mf.pendAlvo, "seek asked during the check (the TV can't seek this file as served)");
+    } else if (mkvfix_ocultas() > 0 && !mf.ativo && !mf.reabriuLeg && !cv.ativo && ativo && !parado && pronto) {
+      // A reabertura que esconde as legendas vem logo abaixo e usaria a
+      // posicao de AGORA (o seek recem-mandado ainda nao chegou: 0 s). Log da
+      // TV, 23/10: o Retomar em 459 s voltava ao inicio. Reabre ja no alvo.
+      mf.reabriuLeg = 1;
+      printf("[mkvfix] seek to %.1f s held %u ms for the check\n", mf.pendAlvo, (unsigned)esperou);
+      mfLigar(mf.pendAlvo, "subtitle tracks hidden from the TV player (it hangs on some ASS drawings)");
+      return;
+    } else if (ativo && !parado && hBuscar) {
+      printf("[mkvfix] seek to %.1f s held %u ms for the check: the TV seeks it directly\n",
+             mf.pendAlvo, (unsigned)esperou);
+      fflush(stdout);
+      hBuscar((int)(mf.pendAlvo * 1000.0));
+    }
   }
   // Cabecalho sem ASS conhecido antes de abrir: a sonda de depois do pronto
   // achou legenda a esconder. Reabre cedo, uma vez, no ponto atual.
@@ -1016,6 +1051,8 @@ int  video_recarregar(void) { return 0; }
 int  video_reconectando(void) {
   return nv_recon_ativa(&recon) && (recon.pendente || !pronto) ? recon.tentativa : 0;
 }
+int  video_tpk_reconexao_preparo(void) { return video_reconectando() && reconPreparo; }
+unsigned video_tpk_seek_segurado_ms(void) { return mf.pend ? (SDL_GetTicks() - mf.pendEm) | 1u : 0u; }
 
 typedef struct { char url[sizeof urlAtual]; unsigned geracao; } PedidoMkv;
 
@@ -1129,9 +1166,10 @@ static const MkvFaixa *mkvTrack(int numero) {
   return NULL;
 }
 
-// "Dolby Digital 5.1" / "2.0" / "AAC 2.0": o que sai para a TV.
+// "Dolby Digital 5.1" / "2.0": o que sai para a TV. "Estereo" tambem e Dolby
+// Digital (AC3 2.0) desde 11/2026; antes era AAC 2.0 (dts_remux.h).
 static const char *saidaRotulo(int canais) {
-  if (!ajustes_dts_ac3()) return "AAC 2.0";
+  if (!ajustes_dts_ac3()) return "Dolby Digital 2.0";
   return canais == 1 ? "Dolby Digital 1.0" : canais == 2 ? "Dolby Digital 2.0" : "Dolby Digital 5.1";
 }
 
@@ -1271,6 +1309,44 @@ static int convAbrirSessao(int ordinal, int modo, double pos, char *url, size_t 
 }
 
 static int modoProg(int modo) { return modo == DTSTPK_PROG_TS; }
+
+// O video do arquivo (codec do MKV, "?" sem cabecalho): a recusa do HLS e
+// lembrada por ele.
+static const char *codecVideoMkv(void) {
+  for (int i = 0; i < mkvN; i++) if (mkvFx[i].tipo == 1) return mkvFx[i].codec;
+  return "?";
+}
+// Codecs de video cujo HLS o player recusou nesta execucao (Tizen 4/5, entrega
+// Auto). POR CODEC desde o log 1 do testador (11/2026): uma recusa de HEVC
+// mandava todo H.264 seguinte para o TS continuo (1o quadro 21.8 s, cada seek
+// um fluxo novo), e H.264 tocava bem em HLS.
+#define HLS_RECUSAS 4
+static char hlsRecusou[HLS_RECUSAS][32];
+static int hlsRecusadoNeste(void) {
+  const char *c = codecVideoMkv();
+  for (int i = 0; i < HLS_RECUSAS; i++) if (hlsRecusou[i][0] && !strcmp(hlsRecusou[i], c)) return 1;
+  return 0;
+}
+static void hlsMarcarRecusa(void) {
+  const char *c = codecVideoMkv();
+  if (hlsRecusadoNeste()) return;
+  for (int i = 0; i < HLS_RECUSAS; i++)
+    if (!hlsRecusou[i][0]) { snprintf(hlsRecusou[i], sizeof hlsRecusou[i], "%s", c); return; }
+  memmove(hlsRecusou[0], hlsRecusou[1], sizeof hlsRecusou[0] * (HLS_RECUSAS - 1));   // cheio: sai o mais velho
+  snprintf(hlsRecusou[HLS_RECUSAS - 1], sizeof hlsRecusou[0], "%s", c);
+}
+// Modo em que uma conversao NOVA abre. Nos hosts 6+ e o do ajuste (HLS). No
+// Tizen 4/5 (tpk45.h) a entrega escolhe: so HLS, so TS continuo, ou Auto = HLS
+// ate o player recusar o HLS para este codec de video nesta execucao do app.
+static int modoDeAbrir(void) {
+  int m = ajustes_dts_tpk_modo();
+  if (m == DTSTPK_DESLIGADO || !tpk45_ativo()) return m;
+  switch (tpk45_entrega()) {
+    case TPK45_ENTREGA_CONTINUO: return DTSTPK_PROG_TS;
+    case TPK45_ENTREGA_HLS: return DTSTPK_HLS;
+    default: return hlsRecusadoNeste() ? DTSTPK_PROG_TS : DTSTPK_HLS;
+  }
+}
 
 // Outro player no meio de uma fonte que ja tocou: o app ve um seek ate o
 // convertido mostrar quadro de novo (convBombear solta).
@@ -1799,7 +1875,7 @@ static void doadorBombear(void) {
 
 static int convIniciar(int track, double pos, const char *motivo) {
   char url[256];
-  int modo = ajustes_dts_tpk_modo();
+  int modo = modoDeAbrir();
   const MkvFaixa *m = mkvTrack(track);
   // Parado (Voltar, cartao de erro): a lista de faixas do arquivo que parou
   // nao reabre nada; so video_tocar comeca outra fonte.
@@ -1808,6 +1884,9 @@ static int convIniciar(int track, double pos, const char *motivo) {
   printf("[dts-tpk] convertendo a faixa %d do MKV (audio %d; %s %d canais%s%s) a partir de %.1f s, modo %s, saida %s; motivo: %s\n",
          track, ordinalAudio(track), m ? m->codec : "?", m ? m->canais : 0, m && m->idioma[0] ? ", " : "", m ? m->idioma : "", pos,
          nomeModo(modo), saidaRotulo(m ? m->canais : 6), motivo);
+  if (tpk45_ativo())
+    printf("[dts-tpk] 4/5: video of the file %s; opening as %s (%s%s)\n", codecVideoMkv(), nomeModo(modo), tpk45_marca(),
+           hlsRecusadoNeste() ? "; the player refused HLS for this video codec earlier in this run" : "");
   fflush(stdout);
   convTrocar(track, modo, pos, url);
   return 1;
@@ -1816,12 +1895,13 @@ static int convIniciar(int track, double pos, const char *motivo) {
 // HLS precisa do indice de quadros-chave inteiro (a playlist sai dele). MKV sem
 // Cues nao tem: o mesmo audio sai pelo TS continuo, que busca por tempo. Uma vez
 // por fonte; o 404/503 da playlist que o player ja pediu nao conta contra ele.
-static void convRefazerProg(void) {
+// `porque` NULL: o motivo e o erro do conversor (sem indice). Senao, o do player.
+static void convRefazerProgPor(const char *porque) {
   char url[256];
   double pos = cv.inicio;
   int track = cv.track;
   printf("[dts-tpk] HLS nao serve para esta fonte (%s): refazendo no modo %s a partir de %.1f s\n",
-         dts_tpk_erro(), nomeModo(DTSTPK_PROG_TS), pos);
+         porque ? porque : dts_tpk_erro(), nomeModo(DTSTPK_PROG_TS), pos);
   fflush(stdout);
   convFechar();
   cv.refezProg = 1;
@@ -1833,6 +1913,28 @@ static void convRefazerProg(void) {
   }
   reconErroPend = 0;
   convTrocar(track, DTSTPK_PROG_TS, pos, url);
+}
+static void convRefazerProg(void) { convRefazerProgPor(NULL); }
+
+// Tizen 4/5, entrega Auto: o player recusou o HLS antes de tocar (erro no
+// Prepare, ou nao preparou). Uma vez por fonte, o mesmo audio sai pelo TS
+// continuo, e as proximas conversoes desta execucao ja abrem nele.
+// So com a sessao do conversor PRONTA (playlist servida): enquanto ele ainda le
+// a fonte, a demora ou o erro nao dizem nada sobre o player aceitar HLS.
+static int hlsPodeRecuar(void) {
+  return tpk45_ativo() && tpk45_entrega() == TPK45_ENTREGA_AUTO && cv.modo == DTSTPK_HLS && !cv.prog && !cv.refezProg &&
+         dts_tpk_estado() == DTSTPK_PRONTO;
+}
+static int hlsRecuar(const char *porque) {
+  if (!hlsPodeRecuar()) return 0;
+  hlsMarcarRecusa();
+  printf("[dts-tpk] 4/5: the player did not take the HLS stream (%s; video of the file %s; picture %dx%d; what it asked the "
+         "server is in the session summary below): one retry as continuous TS, and the next conversions of this run with "
+         "this video codec open in it\n",
+         porque, codecVideoMkv(), largura, altura);
+  fflush(stdout);
+  convRefazerProgPor(porque);
+  return 1;
 }
 
 // SEM CABECALHO DE FAIXAS (MP4): quem sabe se ha
@@ -2040,6 +2142,11 @@ static void escolhasPendentes(void) {
       printf("[dts-tpk] primeiro quadro do convertido %u ms depois de abrir (modo %s, %s)\n",
              (unsigned)(agora - cv.abriuEm), nomeModo(cv.modo),
              !strncmp(cv.url, "http://127.0.0.1:", 17) ? "127.0.0.1" : "IP da rede");
+    // Tizen 4/5: o tamanho que o player informa. 0x0 com som e posicao andando
+    // = o player tomou o fluxo sem o video (o caso "HEVC dentro de HLS").
+    if (cv.ativo && !cv.tocou && tpk45_ativo())
+      printf("[dts-tpk] 4/5: converted stream playing as %s; the player reports a %dx%d picture, video of the file %s (%s)\n",
+             nomeModo(cv.modo), largura, altura, codecVideoMkv(), tpk45_marca());
     if (cv.ativo) cv.tocou = cv.jaTocou = 1;
     fflush(stdout);
   }
@@ -2120,7 +2227,7 @@ static void convBombear(void) {
     naoSupPend = 0;
     if (semCabecalho()) {
       cv.naoSup = 1;
-      convSondar(ajustes_dts_tpk_modo(), "a TV acusou NotSupportedAudioCodec");
+      convSondar(modoDeAbrir(), "a TV acusou NotSupportedAudioCodec");
       if (!cv.sondando) audioNaoSup = 1;
     } else {
       int t = convPossivel() ? trilhaParaConverter(0) : 0;
@@ -2129,7 +2236,7 @@ static void convBombear(void) {
         // A sonda do cabecalho nao trouxe faixa nenhuma (host em pausa para
         // leitura lateral, rede): o conversor le o arquivo ele mesmo e decide.
         cv.naoSup = 1;
-        convSondar(ajustes_dts_tpk_modo(), "cabecalho do MKV nao lido; a TV acusou NotSupportedAudioCodec");
+        convSondar(modoDeAbrir(), "cabecalho do MKV nao lido; a TV acusou NotSupportedAudioCodec");
         if (cv.sondando) return;
       }
       printf("[dts-tpk] rescue: nothing converted (track to convert %d, header tracks %d, converter %s)\n",
@@ -2139,7 +2246,7 @@ static void convBombear(void) {
     }
   }
   if (!cv.ativo && !cv.sondando && semCabecalho() && pronto && faixasLidas && !faixasDaTv() && convPossivel())
-    convSondar(ajustes_dts_tpk_modo(), i18n("a TV nao listou audio"));
+    convSondar(modoDeAbrir(), i18n("a TV nao listou audio"));
   if (cv.sondando) {
     int e = dts_tpk_estado(), nTv = faixasDaTv();
     if (nTv > 0) {
@@ -2189,7 +2296,8 @@ static void convBombear(void) {
       char m[64];
       snprintf(m, sizeof m, i18n("o player recusou o fluxo convertido (erro 0x%08x)"), (unsigned)reconErroCod);
       reconErroPend = 0;
-      if (dv.ativo) doadorSemComecar(m); else convDesistir(m);
+      if (dv.ativo) doadorSemComecar(m);
+      else { if (hlsRecuar(m)) return; convDesistir(m); }
       return;
     }
     // AUDIO FROM ANOTHER SOURCE (owner 17/11, Fight Club 4K remux with every
@@ -2219,6 +2327,15 @@ static void convBombear(void) {
       doadorSemComecar(m);
       return;
     }
+    // Tizen 4/5, entrega Auto: 25 s com a playlist PRONTA e o player sem
+    // preparar ja valem a troca para o TS continuo (os 45 s de baixo ficam para
+    // ele e para os hosts 6+). O relogio parte de quando o conversor ficou
+    // pronto nesta abertura, nao de quando abriu: fonte lenta nao e recusa.
+    { static Uint32 prontaEm, daAbertura;
+      if (daAbertura != cv.abriuEm) { daAbertura = cv.abriuEm; prontaEm = 0; }
+      if (!prontaEm && dts_tpk_estado() == DTSTPK_PRONTO) prontaEm = agora ? agora : 1u;
+      if (!pronto && prontaEm && (int)(agora - prontaEm) > 25000 &&
+          hlsRecuar("the playlist was ready for 25 s and the player did not prepare")) return; }
     // Com sinal: `agora` e lido no topo, e um convertido aberto neste mesmo
     // quadro (sonda, NotSupportedAudioCodec) tem abriuEm DEPOIS dele — sem
     // sinal a conta dava 4 bilhoes e desistia na hora (S95C, 16/10: "nao
@@ -2295,6 +2412,27 @@ static void reabrindoVigiar(void) {
   cv.reabrindo = 0;
 }
 
+// Tizen 4/5 (tpk45.h): a linha de 10 s, e a mudanca feita nas linhas de teste
+// do menu de audio. Com uma conversao tocando, ela reabre no mesmo ponto com os
+// valores novos (o caminho de trocar de faixa DTS no menu); sem conversao, os
+// valores valem para a proxima.
+static void tpk45Vigiar(void) {
+  if (!tpk45_ativo() || !ativo) return;
+  tpk45_tick(cv.ativo, cv.ativo ? nomeModo(cv.modo) : NULL);
+  if (!tpk45_mudanca_assentou()) return;
+  memset(hlsRecusou, 0, sizeof hlsRecusou);   // entrega mexida: o Auto tenta o HLS de novo,
+  cv.refezProg = 0;  // tambem nesta fonte (sem indice, o conversor volta sozinho ao TS continuo)
+  if (cv.ativo && cv.track > 0 && cv.jaTocou && !cv.reabrindo && !parado && convPossivel()) {
+    printf("[dts-tpk] 4/5: test menu changed (%s): reopening this conversion at %.1f s\n", tpk45_marca(), posReal());
+    fflush(stdout);
+    convIniciar(cv.track, posReal(), "test menu: profile or delivery changed");
+  } else {
+    printf("[dts-tpk] 4/5: test menu changed (%s): used by the next conversion%s\n", tpk45_marca(),
+           cv.ativo ? " (this one is still opening, or has no track number: open the title again)" : "");
+    fflush(stdout);
+  }
+}
+
 void video_bombear(void) {
   NV_PASSO("video_bombear");
   // EOS wins over late polling errors and pending network retries.
@@ -2327,6 +2465,7 @@ void video_bombear(void) {
   }
   if (!dv.ativo && audioext_dopasuj_ativo()) audioext_dopasuj_resultado(0, NULL);
   doadorBombear();
+  tpk45Vigiar();
   reabrindoVigiar();
   escolhasPendentes();
   legendaVigiarSilencio(SDL_GetTicks());
@@ -2421,11 +2560,22 @@ void video_bombear(void) {
     if (reconPermitida && urlAtual[0] && (reconIniciou || recon.tentativa) &&
         nv_recon_erro(&recon, rede, SDL_GetTicks(), alvoMs >= 0 ? alvoMs / 1000.0 : pos)) {
       if (alvoMs >= 0) recon.alvo = alvoMs / 1000.0;
-      if (!antes) { reconAudio = audioAtual; reconLeg = legAtual; }
+      if (!antes) {
+        reconAudio = audioAtual; reconLeg = legAtual;
+        // A sonda do mkvfix no ar, um seek segurado por ela, ou a reabertura
+        // pelo servidor local ha pouco: e o arquivo sendo preparado, nao rede.
+        reconPreparo = mf.pend || (mf.sondou && mkvfix_estado() == MKVFIX_SONDANDO) ||
+                       (mf.ligouEm && SDL_GetTicks() - mf.ligouEm < 8000u);
+      }
       if (recon.tentativa != antes) {
-        printf("[video] conexao caiu (0x%x): tentativa %d/%d, espera %us\n",
-               (unsigned)reconErroCod, recon.tentativa, NV_RECON_MAX,
-               nv_recon_espera_ms(recon.tentativa) / 1000u);
+        if (reconPreparo)
+          printf("[video] seek failed during the mkvfix check (0x%x): retry %d/%d in %us\n",
+                 (unsigned)reconErroCod, recon.tentativa, NV_RECON_MAX,
+                 nv_recon_espera_ms(recon.tentativa) / 1000u);
+        else
+          printf("[video] conexao caiu (0x%x): tentativa %d/%d, espera %us\n",
+                 (unsigned)reconErroCod, recon.tentativa, NV_RECON_MAX,
+                 nv_recon_espera_ms(recon.tentativa) / 1000u);
         fflush(stdout);
       }
       bufferando = 0;
@@ -2531,7 +2681,13 @@ void video_buscar(double s) {
     if (mf.sondou) {
       int e = mkvfix_estado();
       if (e == MKVFIX_PRECISA) { mfLigar(s, "seek (the TV can't seek this file as served)"); terminou = 0; return; }
-      if (e == MKVFIX_SONDANDO) { mf.pend = 1; mf.pendAlvo = s; mf.pendEm = SDL_GetTicks(); }
+      if (e == MKVFIX_SONDANDO) {
+        // Segura ate a sonda responder (mfBombear); o seek mais novo vence.
+        if (!mf.pend) mf.pendEm = SDL_GetTicks();
+        mf.pend = 1; mf.pendAlvo = s;
+        terminou = 0;
+        return;
+      }
     }
   }
   if (hBuscar) hBuscar((int)(s * 1000.0));

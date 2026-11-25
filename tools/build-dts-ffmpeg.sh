@@ -2,7 +2,7 @@
 export TMPDIR="${TMPDIR:-/tmp}"
 TMPDIR="${TMPDIR%/}"
 # Minimal static LGPL FFmpeg: DTS decode, stereo AAC and AC3 5.1 encode (no GPL/nonfree). No FFmpeg
-# network/TLS protocols or software video decoders enter the TV executable.
+# network/TLS protocols enter the TV executable. Software video decoders only on the .tpk (below).
 #
 # NUVIO_DTS_TARGET picks the build:
 #   webos (default) cross build with the LG SDK (tools/Dockerfile); output unchanged.
@@ -10,7 +10,11 @@ TMPDIR="${TMPDIR%/}"
 #                   container, from the source tree tpk.sh already downloaded and checked on the
 #                   host (NUVIO_DTS_SRC; the container has no curl). Adds what the Samsung loopback
 #                   converter needs: TrueHD/MLP
-#                   decoders, mpegts/matroska/mp4 muxers, mlp/ac3 parsers, truehd_core.
+#                   decoders, mpegts/matroska/mp4 muxers, mlp/ac3 parsers, truehd_core; and for the
+#                   seek-bar thumbnails made on the TV (src/miniatura*.c): h264/hevc decoders
+#                   (keyframes only, decoded one at a time), the mjpeg encoder (320x180 tiles) and
+#                   the mpegts demuxer (.m2ts / .ts remuxes). The webOS target gets the same
+#                   thumbnail components.
 #                   Audio from another source (src/dts/doador_tpk.c) adds the decoders
 #                   of the audio a donor carries (AC3, E-AC3, AAC, Opus, FLAC, Vorbis,
 #                   MP3/MP2) and their parsers: the automatic match decodes both
@@ -25,6 +29,7 @@ TARGET=${NUVIO_DTS_TARGET:-webos}
 DECODERS=dca,dvdsub,pgssub,ass,ssa,subrip,movtext,webvtt
 ENCODERS=aac,ac3
 MUXERS=
+DEMUXERS=matroska,mov
 PARSERS=dca,h264,hevc,aac
 BSFS=h264_mp4toannexb,hevc_mp4toannexb,dca_core
 ZLIB=
@@ -32,7 +37,7 @@ mkdir -p "$BUILD" "$PREFIX"
 if [ "$TARGET" = tpk ]; then
   SRC=${NUVIO_DTS_SRC:?tools/tpk.sh passes the extracted ffmpeg-$VERSION source}
   CC=${CC:-gcc}
-  DECODERS=$DECODERS,truehd,mlp,ac3,eac3,aac,opus,flac,vorbis,mp3float,mp2float
+  DECODERS=$DECODERS,truehd,mlp,ac3,eac3,aac,opus,flac,vorbis,mp3float,mp2float,h264,hevc
   # PCM (Matroska A_PCM/INT, MP4 lpcm/sowt/twos): the donor server serves a
   # file's PCM track as lossless FLAC in fMP4 (owner 17/11; PCM has no normal
   # HLS carrier) and the audio match can read it.
@@ -40,8 +45,10 @@ if [ "$TARGET" = tpk ]; then
   # eac3: the donor server pads a copied E-AC3 rendition with E-AC3 silence
   # where the donor's audio has not started yet (owner 18/11: an empty first
   # segment kept the TV player from starting).
-  ENCODERS=$ENCODERS,flac,eac3
+  ENCODERS=$ENCODERS,flac,eac3,mjpeg
   MUXERS=mpegts,matroska,mp4
+  # mpegts demuxer: thumbnails for Blu-ray remuxes kept as .m2ts / .ts (miniatura_motor.c).
+  DEMUXERS=$DEMUXERS,mpegts
   PARSERS=$PARSERS,mlp,ac3,opus,flac,vorbis,mpegaudio
   BSFS=$BSFS,truehd_core
   # zlib: Matroska tracks stored zlib-compressed (ContentCompression) and MP4
@@ -58,6 +65,12 @@ if [ "$TARGET" = tpk ]; then
       --cross-prefix=arm-linux-gnueabi-
   fi
 else
+  # LG webOS: seek-bar thumbnails made on the TV (src/miniatura*.c), like the
+  # .tpk: h264/hevc decoders (keyframes only), the mjpeg encoder (320x180
+  # tiles) and the mpegts demuxer (.m2ts / .ts remuxes).
+  DECODERS=$DECODERS,h264,hevc
+  ENCODERS=$ENCODERS,mjpeg
+  DEMUXERS=$DEMUXERS,mpegts
   CC=${CC:-arm-webos-linux-gnueabi-gcc}
   archive="$BUILD/ffmpeg-$VERSION.tar.xz"
   [ -f "$archive" ] || curl -fsSL "https://ffmpeg.org/releases/ffmpeg-$VERSION.tar.xz" -o "$archive"
@@ -82,7 +95,7 @@ fi
   --disable-avdevice --disable-avfilter --disable-swscale --disable-postproc \
   --enable-avcodec --enable-avformat --enable-avutil --enable-swresample \
   --enable-decoder="$DECODERS" --enable-encoder="$ENCODERS" \
-  --enable-demuxer=matroska,mov --enable-parser="$PARSERS" \
+  --enable-demuxer="$DEMUXERS" --enable-parser="$PARSERS" \
   --enable-bsf="$BSFS" \
   --extra-cflags="${CFLAGS:--O2}"
 make -j"${NUVIO_DTS_JOBS:-2}"

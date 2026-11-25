@@ -27,11 +27,14 @@
 // for all of them, the least recently watched deleted first; none with under
 // 200 MB free. Written when the title stops and every 120 new tiles.
 //
-// SPEED TIERS (from stremio-origin/tizen, for older TVs): after 3 tiles the
-// mean cost per tile decides how much is made beside the film: over 1.5 s
-// only the scrub point and the chapter starts; over 0.6 s also +-1 min around
-// the playhead and one every 5 min; else the whole order. And never while the
-// player's buffer is short (under 8 s ahead, where the player says).
+// SLOW TVs (idea from stremio-origin/tizen; rules owner 25/11): one limit
+// only. When the last 8 tiles timed WITHOUT the DTS converter running average
+// over 1.5 s, the TV makes the scrub point, the chapter starts, +-1 min around
+// the playhead and one every 5 min, and stops there; every other TV makes the
+// whole film. Tiles made while DTS converts are never timed (a fast TV that is
+// busy converting is not slow), and the limit lifts by itself when recent
+// tiles get faster. Never while the player's buffer is short (under 8 s
+// ahead, where the player says).
 //
 // Logs `[miniatura]`, never URLs or keys.
 #include "seekr.h"
@@ -328,12 +331,11 @@ static const Etapa ORDEM_10[] = {
   { E_TODO, MINUTO_SLOTS }, { E_TODO, DEZ } };
 
 // Next slot to make (-1 = none left). *classe = the step (1-based). Caller holds mu.
-static int nivel;   // speed tier (top of the file): 0 everything, 1 up to every 5 min, 2 scrub + chapters
+static int nivel;   // 0 the whole film; 1 slow TV: scrub, chapters, +-1 min, every 5 min (top of the file)
 static int proximo(const Job *j, long phMs, int *classe) {
   const Etapa *o = ORDEM_10;
   int no = (int)(sizeof ORDEM_10 / sizeof *ORDEM_10);
-  if (nivel == 2 && no > 2) no = 2;        // the first four stages are SCRUB, CAP, PERTO, every 5 min
-  else if (nivel == 1 && no > 4) no = 4;
+  if (nivel && no > 4) no = 4;             // the first four stages: SCRUB, CAP, PERTO, every 5 min
   int ph = (int)((phMs + BASE_MS / 2) / BASE_MS), fatia = (int)(j->dur * FATIA / BASE_MS) + 1;
   int scrub = alvoScrub >= 0 && (Sint32)(SDL_GetTicks() - alvoTick) < 4000;
   int k0 = (int)((alvoScrub + BASE_MS / 2) / BASE_MS);
@@ -423,6 +425,7 @@ static void *trabalhar(void *u) {
   const int threads = 1;
   int seguidas = 0, feitosAqui = 0;
   unsigned long somaMs = 0;
+  unsigned janela[8]; int nJanela = 0, iJanela = 0;   // last tiles timed without DTS
   long medidas[MEDIDAS] = {0}; int nMedidas = 0;
   Uint32 ultimaPausaLog = 0; int pausasCaladas = 0;
   if (!l) goto fim;
@@ -504,12 +507,14 @@ static void *trabalhar(void *u) {
     ultimaPausaLog = 0; pausasCaladas = 0;
 
     // Speed tier from what tiles cost here (top of the file).
-    if (feitosAqui >= 3) {
-      unsigned long med = somaMs / (unsigned long)feitosAqui;
-      int nv = med > 1500 ? 2 : med > 600 ? 1 : 0;
+    if (nJanela >= 3) {
+      unsigned long med = 0;
+      for (int q = 0; q < nJanela; q++) med += janela[q];
+      med /= (unsigned long)nJanela;
+      int nv = med > 1500;
       if (nv != nivel) {
-        printf("[miniatura] %lu ms a tile: %s\n", med, nv == 2 ? "only the scrub point and the chapters"
-               : nv == 1 ? "scrub point, chapters, near the playhead, every 5 min" : "the whole film");
+        printf("[miniatura] %lu ms a tile (no DTS): %s\n", med,
+               nv ? "slow TV, scrub point, chapters, near the playhead, every 5 min" : "the whole film");
         fflush(stdout);
         pthread_mutex_lock(&mu); nivel = nv; pthread_mutex_unlock(&mu);
       }
@@ -592,6 +597,9 @@ static void *trabalhar(void *u) {
     pthread_mutex_unlock(&mu);
     free(jpg);
     feitosAqui++; somaMs += q.totalMs;
+    { int de = video_dts_estado();   // timed only when DTS is not converting
+      if (de != VIDEO_DTS_PREPARANDO && de != VIDEO_DTS_CONVERTIDO) {
+        janela[iJanela] = q.totalMs; iJanela = (iJanela + 1) % 8; if (nJanela < 8) nJanela++; } }
     // One line per tile while the first window fills, then one every 20.
     if (feitosAqui <= 20 || feitosAqui % 20 == 0) {
       printf("[miniatura] slot %ld s (step %d) frame %lds decode %ums total %ums, read %ld KB in %d request(s)",

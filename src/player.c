@@ -3891,9 +3891,20 @@ static void esconderControles(void) { barraFoco = 0; capFoco = 0; visivel = 0; u
 // Os capitulos do arquivo como o Nuvio TV os mostra (PlayerChapters.normalize):
 // em ordem, um por inicio, e so com dois ou mais — "Chapter 1" sozinho no 0 nao
 // tem para onde pular. Com o ajuste desligado, nenhum.
+// The setting is a set of kinds (owner 25/11): movies 1, shows 2, anime 4.
+// Anime is anime whether it is a show or a film (artehero_eh_anime).
+static int capitulosLigadosAqui(void) {
+  const CatItem *it = item();
+  int tipos = ajustes_capitulos(), bit;
+  if (!tipos) return 0;
+  if (it && artehero_eh_anime(it)) bit = 4;
+  else if ((it && !strcmp(it->tipo, "series")) || epE > 0) bit = 2;
+  else bit = 1;
+  return (tipos & bit) != 0;
+}
 static int capitulosDoArquivo(MkvCap *c, int max) {
   int n, i, j, k = 0;
-  if (!ajustes_capitulos() || ehCanal() || max <= 0) return 0;
+  if (!capitulosLigadosAqui() || ehCanal() || max <= 0) return 0;
   n = capmkv_lista(c, max);
   for (i = 1; i < n; i++)
     for (j = i; j > 0 && c[j].inicio < c[j - 1].inicio; j--) { MkvCap t = c[j]; c[j] = c[j - 1]; c[j - 1] = t; }
@@ -5662,17 +5673,19 @@ static void desenharFileiraCap(Uint32 agora, float yBarra, float a) {
     float d = (float)i - capPos, ad = fabsf(d), w, h, x, y, ca, na;
     GLuint t = 0;
     int k;
-    if (ad > 3.2f) continue;
+    if (ad > 3.6f) continue;
     for (k = 0; k < ni; k++) if (idx[k] == i) t = tex[k];
     w = capLarg(ad); h = w * 9.0f / 16.0f;
     x = capX(cx, d) + (ad > 1.5f ? (d < 0 ? -1.0f : 1.0f) * (1.0f - up) * 30.0f : 0.0f);
     y = top + CAP_MH * 0.5f + capCurva(d) * up;
-    // Opacity: centre 1, beside it .8, the outer ones .68 (owner 25/11:
-    // a little more opaque), then fading out past the edge.
-    ca = ad < 1.0f ? anim_mistura(1.0f, 0.8f, ad) : ad < 2.0f ? anim_mistura(0.8f, 0.68f, ad - 1.0f)
-       : fmaxf(0.0f, anim_mistura(0.68f, 0.0f, (ad - 2.0f) / 1.2f));
-    na = ad < 1.0f ? anim_mistura(1.0f, 0.75f, ad) : ad < 2.0f ? anim_mistura(0.75f, 0.6f, ad - 1.0f)
-       : fmaxf(0.0f, anim_mistura(0.6f, 0.0f, (ad - 2.0f) / 0.4f));
+    // Opacity: centre 1, beside it .8, then .5 (as approved); the last ones
+    // stay at .45 instead of vanishing (owner 25/11), fading only as they leave.
+    ca = ad < 1.0f ? anim_mistura(1.0f, 0.8f, ad) : ad < 2.0f ? anim_mistura(0.8f, 0.5f, ad - 1.0f)
+       : ad < 3.0f ? anim_mistura(0.5f, 0.45f, ad - 2.0f)
+       : fmaxf(0.0f, anim_mistura(0.45f, 0.0f, (ad - 3.0f) / 0.6f));
+    na = ad < 1.0f ? anim_mistura(1.0f, 0.75f, ad) : ad < 2.0f ? anim_mistura(0.75f, 0.45f, ad - 1.0f)
+       : ad < 3.0f ? anim_mistura(0.45f, 0.4f, ad - 2.0f)
+       : fmaxf(0.0f, anim_mistura(0.4f, 0.0f, (ad - 3.0f) / 0.4f));
     { GfxRect q = { x - w * 0.5f, y - h * 0.5f, w, h };
       capCartao(q, t, a * ca * up);
       // The frame you were scrubbing, over the centre card until let go.

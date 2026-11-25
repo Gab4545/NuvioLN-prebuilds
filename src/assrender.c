@@ -1273,12 +1273,18 @@ static void ass_aplicar_assperf_locked(void) {
        * "[ass] 10s" lines are read against its cores and memory. */
       printf("[ass] tv: cores=%ld online of %ld (usable=%d) | RAM=%ldMB total, %ldMB free | "
              "bitmap engine=%s, blur threads=%d | render ahead=%dms, lines dropped after=%lds, "
-             "attached fonts up to=%luMB, relay park=%ldMB\n",
+             "attached fonts up to=%luMB, relay park=%ldMB | libass=%s\n",
              sysconf(_SC_NPROCESSORS_ONLN), sysconf(_SC_NPROCESSORS_CONF), usable,
              memlog_total_mb(), memlog_livre_mb(),
              ass_nv_get_engine(assRenderer) ? "NEON" : "C", ass_nv_get_threads(),
              (int)ASSPERF_ADIANTE_MS, (long)(ASSPERF_PODA_MS / 1000L),
-             (unsigned long)(ASSPERF_FONTES_TETO >> 20), (long)(ASSPERF_PARQUE >> 20));
+             (unsigned long)(ASSPERF_FONTES_TETO >> 20), (long)(ASSPERF_PARQUE >> 20),
+#ifdef ASS_NV_HYBRID
+             ASS_NV_HYBRID   /* libass-hybrid-test */
+#else
+             "0.17.5 + libass-nv"
+#endif
+             );
       fflush(stdout);
     } }
   /* Dialogue opacity (Subtitles > Style): only lines without \pos, \move,

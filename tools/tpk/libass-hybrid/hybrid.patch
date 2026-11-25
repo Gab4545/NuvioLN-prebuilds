@@ -1672,3 +1672,58 @@ index 4d9e0ec..ee254be 100644
  } ASS_Event;
  
  /**
+diff --git a/libass/ass_utils.c b/libass/ass_utils.c
+index 7b09f5b..cabd780 100644
+--- a/libass/ass_utils.c
++++ b/libass/ass_utils.c
+@@ -115,11 +115,29 @@ void *ass_try_realloc_array(void *ptr, size_t nmemb, size_t size)
+ }
+ 
+ #ifdef ASS_EVENT_THREADS
+-#ifdef _MSC_VER
+-static __declspec(thread) ASS_MsgBuffer *worker_msg_buffer;
+-#else
+-static __thread ASS_MsgBuffer *worker_msg_buffer;
+-#endif
++/* Nuvio hybrid: a pthread key instead of __thread. The Tizen 4/5 .tpk library
++ * (libnuvio-tpk40.so) is loaded by our own ELF loader, which refuses PT_TLS
++ * and TLS relocations (tools/tpk.sh checks it); one libass.a serves both. */
++#include <pthread.h>
++static pthread_key_t worker_msg_key;
++static pthread_once_t worker_msg_once = PTHREAD_ONCE_INIT;
++static int worker_msg_key_ok;
++static void worker_msg_key_init(void)
++{
++    worker_msg_key_ok = pthread_key_create(&worker_msg_key, NULL) == 0;
++}
++static ASS_MsgBuffer *worker_msg_get(void)
++{
++    pthread_once(&worker_msg_once, worker_msg_key_init);
++    return worker_msg_key_ok ? pthread_getspecific(worker_msg_key) : NULL;
++}
++static void worker_msg_set(ASS_MsgBuffer *b)
++{
++    pthread_once(&worker_msg_once, worker_msg_key_init);
++    if (worker_msg_key_ok)
++        pthread_setspecific(worker_msg_key, b);
++}
++#define worker_msg_buffer (worker_msg_get())
+ 
+ void ass_msg_buffer_begin(ASS_MsgBuffer *buffer, ASS_Library *library)
+ {
+@@ -127,13 +145,13 @@ void ass_msg_buffer_begin(ASS_MsgBuffer *buffer, ASS_Library *library)
+            !buffer->truncated && buffer != worker_msg_buffer);
+     buffer->library = library;
+     buffer->previous = worker_msg_buffer;
+-    worker_msg_buffer = buffer;
++    worker_msg_set(buffer);
+ }
+ 
+ void ass_msg_buffer_end(ASS_MsgBuffer *buffer)
+ {
+     assert(worker_msg_buffer == buffer);
+-    worker_msg_buffer = buffer->previous;
++    worker_msg_set(buffer->previous);
+     buffer->previous = NULL;
+ }
+ 

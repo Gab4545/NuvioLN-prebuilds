@@ -163,6 +163,22 @@ static int ass_usable_cpus(void) {
 }
 #endif
 
+/* mpvNova's event pool (libass hybrid, ASS_EVENT_THREADS) sizes itself from
+ * sysconf(_SC_NPROCESSORS_ONLN): in the 1-core Tizen 4/5 sandbox that is 4,
+ * so each of the two renderers started 3 workers on the one core the app
+ * has. LIBASS_RENDER_THREADS caps it; it is read when a renderer first
+ * renders events, so it is set once at startup, before any app thread, and a
+ * value set by hand (tests, diagnostics) is kept. */
+void assrender_fios_ambiente(void) {
+#if defined(NV_TPK) && defined(ASS_NV_HYBRID)
+  char v[8];
+  int n = ass_usable_cpus();
+  if (getenv("LIBASS_RENDER_THREADS")) return;
+  snprintf(v, sizeof v, "%d", n < 1 ? 1 : n > 4 ? 4 : n);
+  setenv("LIBASS_RENDER_THREADS", v, 0);
+#endif
+}
+
 #define ASS_TEX_INICIAL 64
 
 typedef struct {
@@ -1273,7 +1289,7 @@ static void ass_aplicar_assperf_locked(void) {
        * "[ass] 10s" lines are read against its cores and memory. */
       printf("[ass] tv: cores=%ld online of %ld (usable=%d) | RAM=%ldMB total, %ldMB free | "
              "bitmap engine=%s, blur threads=%d | render ahead=%dms, lines dropped after=%lds, "
-             "attached fonts up to=%luMB, relay park=%ldMB | libass=%s%s\n",
+             "attached fonts up to=%luMB, relay park=%ldMB | libass=%s%s, event threads=%s\n",
              sysconf(_SC_NPROCESSORS_ONLN), sysconf(_SC_NPROCESSORS_CONF), usable,
              memlog_total_mb(), memlog_livre_mb(),
              ass_nv_get_engine(assRenderer) ? "NEON" : "C", ass_nv_get_threads(),
@@ -1286,7 +1302,7 @@ static void ass_aplicar_assperf_locked(void) {
 #else
              "0.17.5 + libass-nv", ""
 #endif
-             );
+             , getenv("LIBASS_RENDER_THREADS") ? getenv("LIBASS_RENDER_THREADS") : "libass default");
       fflush(stdout);
     } }
   /* Dialogue opacity (Subtitles > Style): only lines without \pos, \move,
@@ -4812,6 +4828,7 @@ void assrender_definir_fps(double fps) { (void)fps; }
 void assrender_definir_cor_video(int matriz, int faixa, int hdr, int altura) { (void)matriz; (void)faixa; (void)hdr; (void)altura; }
 void assrender_limpar_fontes(void) {}
 void assrender_aliviar(void) {}
+void assrender_fios_ambiente(void) {}
 int assrender_adicionar_fonte(const char *nome, const void *dados, size_t tamanho) {
   (void)nome; (void)dados; (void)tamanho; return 0;
 }

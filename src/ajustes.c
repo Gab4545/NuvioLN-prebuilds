@@ -733,7 +733,7 @@ typedef enum {
   AJ_EXT_AUDIO_CACHE,
   AJ_EXT_AUDIO_PASSO,
   AJ_EXT_AUDIO_GRANDE,
-  AJ_EXT_AUDIO_MODO,  // download of the audio file: whole file (default) / audio only
+  AJ_EXT_AUDIO_MODO,  // download of the audio file: whole file / audio only (default)
   AJ_EXT_AUDIO_SERIE, // remember the chosen version for the next episodes: on
   AJ_EXT_AUDIO_SEGUIR, // another cut: follow it through the whole film: off
   AJ_EXT_AUDIO_AVISO,  // the "sync adjusted by itself" message: on

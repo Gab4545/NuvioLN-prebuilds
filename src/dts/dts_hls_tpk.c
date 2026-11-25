@@ -793,7 +793,9 @@ static void *atender(void *u) {
   // (nice 5, as stremio-origin/tizen's proxy threads), so the menus and the
   // subtitles keep their frame on 2018-2020 TVs. AC3 costs a few % of a core,
   // so the segments stay well ahead of the player.
+#ifdef SYS_gettid
   setpriority(PRIO_PROCESS, (id_t)syscall(SYS_gettid), 5);
+#endif
   size_t ja = c->n;
   char cab[CAB_MAX], resto[CAB_MAX];
   memcpy(cab, c->cab, ja + 1);

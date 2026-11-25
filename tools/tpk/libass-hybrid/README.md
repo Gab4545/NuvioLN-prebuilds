@@ -26,7 +26,7 @@ when the hybrid is inside.
 
 | Piece | Stock 0.17.5 | Ours (libass-nv) | mpvNova | Hybrid |
 |---|---|---|---|---|
-| armv7 bitmap engine | plain C | neon32 (0001), bit-exact | its own NEON intrinsics, bit-exact | ours by default; `ASS_NV_ARMV7=nova` picks theirs |
+| armv7 bitmap engine | plain C | neon32 (0001), bit-exact | its own NEON intrinsics, bit-exact | mpvNova's (`-DASS_NV_ARMV7_NOVA=1` in `cflags`: it was faster on the real ARM core); `ASS_NV_ARMV7=nv` picks ours |
 | Blur threads | no | 0002: stripes over 1-4 helpers (app: 3) | vertical blur passes split over its pool | both (our helpers back off when busy: trylock) |
 | Event threads (several lines at once) | no | no | up to 4 per renderer | yes |
 | Clip culling (crop a glyph to its `\clip`) | no | no | yes | yes, with the moving-clip guard |
@@ -69,5 +69,20 @@ when the hybrid is inside.
 | heavy (signs + clip + karaoke + dialogue) | 1045 | 1406 | 997 |
 | fx (karaoke template, ~200 events on screen) | 144 | 100 | 106 |
 
-Real ARM numbers come from `.github/workflows/libass-bench.yml` (arm64
-runner) and from the TV itself. qemu timings are not CPU timings.
+## Speed on a real ARM core (GitHub arm64 runner, Neoverse N2, 4 cores; armv7 code ran natively)
+
+`.github/workflows/libass-bench.yml`, run 45529408672. Whole-track ms, best of 3,
+armv7 build (what every .tpk runs). The TV's cores are slower; the ratios are
+what to look at.
+
+| Track | Stock | Ours today (3 blur threads) | mpvNova (default threads) | Hybrid, our engine | Hybrid, mpvNova engine |
+|---|---|---|---|---|---|
+| clipwipe | 355 | 405 | 693 | 380 | 333 |
+| signs | 1364 | 942 | 1207 | 986 | 689 |
+| heavy | 2645 | 1861 | 1991 | 1321 | 1327 |
+| fx (many events) | 253 | 224 | 71 | 87 | 72 |
+| all 8 tracks | 4930 | 3700 | 4138 | 2971 | **2598** |
+
+Hybrid with mpvNova's engine: 30 % less libass time than today's .tpk and
+47 % less than stock, with the same bytes. Performance mode (`EDGES=1`)
+would only save another 4 % and changes every frame, so it stays off.

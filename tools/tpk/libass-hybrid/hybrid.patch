@@ -1041,10 +1041,10 @@ index 0000000..fb245ee
 +#undef RESCALE_AB
 +#undef RESCALE_C
 diff --git a/libass/ass.h b/libass/ass.h
-index 851ca7c..7597169 100644
+index 851ca7c..4a5b4c6 100644
 --- a/libass/ass.h
 +++ b/libass/ass.h
-@@ -848,6 +848,69 @@ void *ass_malloc(size_t size);
+@@ -848,6 +848,71 @@ void *ass_malloc(size_t size);
   */
  void ass_free(void *ptr);
  
@@ -1055,6 +1055,8 @@ index 851ca7c..7597169 100644
 +/* libass-hybrid-test: this libass is Laskco/mpvNova-libass b620927 (event
 + * threads, clip culling with the moving-clip guard) + the libass-nv patches. */
 +#define ASS_NV_HYBRID "mpvNova-libass b620927 + libass-nv"
++/* The armv7 NEON engine in use: 1 = Nuvio's neon32, 2 = mpvNova's, 0 = not armv7. */
++int ass_nv_armv7_engine(void);
 +
 +/**
 + * \brief Select the bitmap engine: 1 = SIMD (NEON on armv7, the default
@@ -1115,7 +1117,7 @@ index 851ca7c..7597169 100644
  #undef ASS_DEPRECATED_ENUM
  
 diff --git a/libass/ass_bitmap_engine.c b/libass/ass_bitmap_engine.c
-index 0ad8f81..3fc4803 100644
+index 0ad8f81..41e7b1e 100644
 --- a/libass/ass_bitmap_engine.c
 +++ b/libass/ass_bitmap_engine.c
 @@ -20,10 +20,16 @@
@@ -1135,17 +1137,40 @@ index 0ad8f81..3fc4803 100644
  
  #define RASTERIZER_PROTOTYPES(tile_size, suffix) \
      FillSolidTileFunc     ass_fill_solid_tile     ## tile_size ## _ ## suffix; \
-@@ -196,6 +202,19 @@ BitmapEngine ass_bitmap_engine_init(unsigned mask)
+@@ -160,6 +166,21 @@ unsigned ass_get_cpu_flags(unsigned mask)
+     return flags & mask;
+ }
+ 
++#ifndef ASS_NV_ARMV7_NOVA
++#define ASS_NV_ARMV7_NOVA 0
++#endif
++int ass_nv_armv7_engine(void)
++{
++#if ASS_NV_NEON32
++    const char *pick = getenv("ASS_NV_ARMV7");
++    if (pick && !strcmp(pick, "nova")) return 2;
++    if (pick && !strcmp(pick, "nv")) return 1;
++    return ASS_NV_ARMV7_NOVA ? 2 : 1;
++#else
++    return 0;
++#endif
++}
++
+ BitmapEngine ass_bitmap_engine_init(unsigned mask)
+ {
+     ALL_PROTOTYPES(16, c)
+@@ -196,6 +217,20 @@ BitmapEngine ass_bitmap_engine_init(unsigned mask)
  #endif
  #endif
  
-+    /* ARMv7 NEON: two engines. Nuvio's neon32 (libass-nv 0001/0002: bit
-+     * exact, blur stripes split over helper threads) is the default;
-+     * ASS_NV_ARMV7=nova picks mpvNova's intrinsics engine instead (bench). */
++    /* ARMv7 NEON: two bit-exact engines. Nuvio's neon32 (libass-nv
++     * 0001/0002, blur stripes over helper threads) or mpvNova's intrinsics.
++     * Default: mpvNova's when built with -DASS_NV_ARMV7_NOVA=1 (faster on a
++     * real ARM core in tools/tpk/libass-hybrid/bench, 25/11/2026), else
++     * ours; ASS_NV_ARMV7=nova|nv overrides it. */
 +#if ASS_NV_NEON32
 +    if (ass_get_cpu_flags(mask) & ASS_CPU_FLAG_ARM_NEON) {
-+        const char *pick = getenv("ASS_NV_ARMV7");
-+        if (!pick || strcmp(pick, "nova")) {
++        if (ass_nv_armv7_engine() == 1) {
 +            ass_bitmap_engine_neon32(&engine, mask);
 +            return engine;
 +        }

@@ -49,6 +49,12 @@ jobs:
           java-version: "17"
 
       # tools/android.sh checks these exact SDK pieces.
+      # Gradle distribution + dependency cache (the wrapper's own download and
+      # Maven fetches are where CI gets rate-limited).
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          cache-read-only: false
+
       - name: Android SDK pieces
         run: |
           SDKM="$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager"

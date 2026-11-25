@@ -55,14 +55,14 @@ command -v autoreconf >/dev/null || { echo "libass.sh: autoreconf missing (autoc
 mkdir -p "$SRC"
 baixar() {  # baixar <file> <url> <dir>
   [ -d "$SRC/$3" ] && return 0
-  [ -f "$SRC/$1" ] || { echo ">> downloading $1"; curl -fL --retry 3 -o "$SRC/$1.part" "$2" && mv "$SRC/$1.part" "$SRC/$1"; }
+  [ -f "$SRC/$1" ] || { echo ">> downloading $1"; curl -fL --retry 6 --retry-delay 10 --retry-all-errors -o "$SRC/$1.part" "$2" && mv "$SRC/$1.part" "$SRC/$1"; }
   tar -xf "$SRC/$1" -C "$SRC"
   [ -d "$SRC/$3" ] || { echo "libass.sh: $3 not in $1" >&2; exit 1; }
 }
 baixar "fribidi-$FRIBIDI_V.tar.xz" "https://github.com/fribidi/fribidi/releases/download/v$FRIBIDI_V/fribidi-$FRIBIDI_V.tar.xz" "fribidi-$FRIBIDI_V"
 baixar "harfbuzz-$HB_V.tar.xz" "https://github.com/harfbuzz/harfbuzz/releases/download/$HB_V/harfbuzz-$HB_V.tar.xz" "harfbuzz-$HB_V"
 [ -f "$SRC/mpvNova-libass-$NOVA_REV.tar.gz" ] ||
-  { curl -fsSL "https://github.com/Laskco/mpvNova-libass/archive/$NOVA_REV.tar.gz" -o "$SRC/nova.part" &&
+  { curl -fsSL --retry 6 --retry-delay 10 --retry-all-errors "https://github.com/Laskco/mpvNova-libass/archive/$NOVA_REV.tar.gz" -o "$SRC/nova.part" &&
     mv "$SRC/nova.part" "$SRC/mpvNova-libass-$NOVA_REV.tar.gz"; }
 
 STAMP=$( { echo "$NOVA_REV $FRIBIDI_V $HB_V $NDKSIG"; cat tools/tpk/libass-hybrid/hybrid.patch tools/tpk/libass-hybrid/cflags "${BASH_SOURCE[0]}"; } |

@@ -3078,9 +3078,10 @@ static void vigiarPartes(void) {
 // per file per playback the source is held ("opening source") while
 // tbabrir.c removes the stuck item, adds the hash again and asks for a fresh
 // link; that link reopens at the same point. Anything else (not TorBox, no
-// hash and not in the account, TorBox refusing, 30 s without an answer) goes
+// hash and not in the account, TorBox refusing, 12 s without an answer) goes
 // back to the usual path: the automatic's next source, or the error card of a
 // manual pick.
+#define TB_REC_PRAZO_MS 12000u
 static void guardarPosicaoFonteFalha(void);
 static struct { int fase, manual; Uint32 desde; double pos; } tbRec;
 static char tbTentados[8][700];
@@ -3116,10 +3117,13 @@ static void vigiarTbRecuperar(void) {
   if (!tbRec.fase) return;
   if (player_quer_sair() || player_id_canal()[0]) { tbabrir_cancelar(); tbRec.fase = 0; return; }
   r = tbabrir_resultado(url, sizeof url, motivo, sizeof motivo);
-  if (r == 0 && SDL_GetTicks() - tbRec.desde < 30000u) return;
+  // 12 s (owner 25/11: the 30 s of burn-in was for TorBox's transcoder; a
+  // direct file needs none). Delete + add + the 3.5 s look + one fresh list
+  // read is ~6-8 s; an early lookup hit skips the first list read.
+  if (r == 0 && SDL_GetTicks() - tbRec.desde < TB_REC_PRAZO_MS) return;
   if (r == 0 || r == -2) {
     tbabrir_cancelar();
-    snprintf(motivo, sizeof motivo, "%s", r == 0 ? "no answer from TorBox in 30 s" : "the request was lost");
+    snprintf(motivo, sizeof motivo, "%s", r == 0 ? "no answer from TorBox in 12 s" : "the request was lost");
     r = -1;
   }
   manual = tbRec.manual;

@@ -257,8 +257,9 @@ static void esperarCedo(const char *chave) {
 // the playing file.
 static int olharDepoisDoAdd(Pedido *p, int *item, int *arq, int *us, int *semArquivo) {
   char como[72];
+  // 3.5 s, then 2 s more: both fit in the app's 12 s hold (TB_REC_PRAZO_MS).
   for (int vez = 0; vez < 2; vez++) {
-    if (!dormirVivo(p, TBA_REGISTRO_MS)) return 0;
+    if (!dormirVivo(p, vez ? TBA_REGISTRO_MS * 4 / 7 : TBA_REGISTRO_MS)) return 0;
     partes_listas_renovar();
     if (partes_achar_exato_x(p->url, p->hash, p->arquivo, p->bytes, 1, item, arq, us, como, sizeof como, NULL,
                              semArquivo)) {
@@ -345,7 +346,7 @@ static void *trabalhar(void *arg) {
       printf("[tbabrir] recovery: the added torrent (item %d) lacks the playing file; removed again: %s\n",
              semArquivo, ok ? "done" : "TorBox refused");
       publicar(p, -1, NULL, "the hash was another torrent");
-    } else publicar(p, -1, NULL, "TorBox does not list the file 7 s after the add");
+    } else publicar(p, -1, NULL, "TorBox does not list the file 5.5 s after the add");
     goto fim;
   }
   if (!vivo(p)) goto fim;

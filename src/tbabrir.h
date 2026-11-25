@@ -20,7 +20,8 @@
 // - torrent with a hash still cached on TorBox (checkcached first: a file no
 //   longer cached is never taken out of the account, it only gets a fresh
 //   link): deletes it, adds the hash again (cached only, never a real download), drops every account list asked for before the add, looks
-//   again 3.5 s later in fresh lists (and once more 3.5 s after that);
+//   again 3.5 s later in fresh lists (and once more 2 s after that); the app
+//   holds the source 12 s at most (direct files need no transcoder wait);
 // - not in the account but a hash is known: adds it, same looks;
 // - usenet download (no hash to add): only a fresh download link;
 // - found: a fresh download link (requestdl) for the app to reopen at the

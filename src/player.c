@@ -5667,10 +5667,12 @@ static void desenharFileiraCap(Uint32 agora, float yBarra, float a) {
     w = capLarg(ad); h = w * 9.0f / 16.0f;
     x = capX(cx, d) + (ad > 1.5f ? (d < 0 ? -1.0f : 1.0f) * (1.0f - up) * 30.0f : 0.0f);
     y = top + CAP_MH * 0.5f + capCurva(d) * up;
-    ca = ad < 1.0f ? anim_mistura(1.0f, 0.8f, ad) : ad < 2.0f ? anim_mistura(0.8f, 0.5f, ad - 1.0f)
-       : fmaxf(0.0f, anim_mistura(0.5f, 0.0f, (ad - 2.0f) / 1.2f));
-    na = ad < 1.0f ? anim_mistura(1.0f, 0.75f, ad) : ad < 2.0f ? anim_mistura(0.75f, 0.45f, ad - 1.0f)
-       : fmaxf(0.0f, anim_mistura(0.45f, 0.0f, (ad - 2.0f) / 0.4f));
+    // Opacity: centre 1, beside it .8, the outer ones .68 (owner 25/11:
+    // a little more opaque), then fading out past the edge.
+    ca = ad < 1.0f ? anim_mistura(1.0f, 0.8f, ad) : ad < 2.0f ? anim_mistura(0.8f, 0.68f, ad - 1.0f)
+       : fmaxf(0.0f, anim_mistura(0.68f, 0.0f, (ad - 2.0f) / 1.2f));
+    na = ad < 1.0f ? anim_mistura(1.0f, 0.75f, ad) : ad < 2.0f ? anim_mistura(0.75f, 0.6f, ad - 1.0f)
+       : fmaxf(0.0f, anim_mistura(0.6f, 0.0f, (ad - 2.0f) / 0.4f));
     { GfxRect q = { x - w * 0.5f, y - h * 0.5f, w, h };
       capCartao(q, t, a * ca * up);
       // The frame you were scrubbing, over the centre card until let go.

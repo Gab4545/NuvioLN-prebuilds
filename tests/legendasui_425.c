@@ -29,8 +29,19 @@ int faixas_estilo_topo(void) { return 0; }
 int video_n_legenda(void) { return nEmb; }
 const VideoFaixa *video_legenda(int i) { return i >= 0 && i < nEmb ? &emb[i] : NULL; }
 const char *player_id_canal(void) { return ""; }
+// The real list bumps a counter on every change; the tests edit add[] in
+// place, so the stub version is a fingerprint of what a copy would return.
+static int copias;
+unsigned addons_legendas_versao(void) {
+  const unsigned char *b = (const unsigned char *)add;
+  size_t k, n = (size_t)(nAdd > 0 ? nAdd : 0) * sizeof *add;
+  unsigned h = 2166136261u ^ (unsigned)nAdd;
+  for (k = 0; k < n; k++) h = (h ^ b[k]) * 16777619u;
+  return h;
+}
 int addons_legendas_copiar(Legenda *d, int max, unsigned *g, int *p) {
   int i, n = nAdd < max ? nAdd : max;
+  copias++;
   for (i = 0; i < n; i++) d[i] = add[i];
   if (g) *g = 1;
   if (p) *p = 1;
@@ -47,6 +58,7 @@ void faixas_escolher_externa(const Legenda *l) {
 }
 const char *faixas_legenda_marca(int i) { (void)i; return NULL; }
 const char *i18n(const char *s) { return s; }
+const char *legenda_idioma(const char *i, const char *a) { (void)a; return i ? i : ""; }
 static const char *tocando = "https://h.invalid/Show.S01E01.WEB.mkv";
 const char *video_url_atual(void) { return tocando; }
 uint64_t legsync_hash_url(const char *u) { uint64_t h = 1469598103934665603ull; while (*u) h = (h ^ (unsigned char)*u++) * 1099511628211ull; return h; }

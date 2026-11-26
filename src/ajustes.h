@@ -887,11 +887,10 @@ int  ajustes_definir_provedores_compartilhados(int compartilhados);
 void ajustes_provedores_abrir_sessao(void);
 int  ajustes_provedores_arquivo(char *dst, unsigned tam, const char *base);
 void ajustes_perfil_padrao(void);
+int ajustes_android_estereo(void); /* Android stereo PCM downmix */
 
 #ifdef NV_SHOT_HOOKS
 int ajustes_shot_valor(const char *chave, int v);   // capturas: opcao pela chave
 #endif
 
-int ajustes_miniatura_largura(void);
-int ajustes_android_estereo(void); /* Android stereo PCM downmix */
 #endif

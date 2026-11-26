@@ -171,12 +171,22 @@ jobs:
         run: |
           SANITIZE=1 bash tests/mp4_bd_engine.sh
           NV_TEST_P7_MAPPING=1 SANITIZE=1 bash tests/mp4_bd_engine.sh
-      - name: Restore application configuration from verified official release
+      # Server keys (Supabase login, Trakt, TMDB...): tools/env.sh reads them
+      # from local.properties. The repository keeps the file's whole text in
+      # the LOCAL_PROPERTIES secret (NUVIO_LOCAL_PROPERTIES read only if the
+      # first is empty). Neither set: a test .ipk with login and those
+      # services off, and a warning on the run.
+      - name: Server keys
+        env:
+          PROPS: ${{ secrets.LOCAL_PROPERTIES || secrets.NUVIO_LOCAL_PROPERTIES }}
         run: |
-          mkdir -p .build-private
-          curl -fsSL --retry 3 https://github.com/iqui27/nuvio-native-legacy/releases/download/v2.0.8/space.nuvio.native.legacy_2.0.8_arm.ipk -o .build-private/official.ipk
-          curl -fsSL --retry 3 https://github.com/iqui27/nuvio-native-legacy/releases/download/v2.0.8/SHA256SUMS -o .build-private/SHA256SUMS
-          python3 .github/build/release_config.py .build-private/official.ipk .build-private/SHA256SUMS local.properties
+          if [ -n "$PROPS" ]; then
+            printf '%s\n' "$PROPS" > local.properties
+            echo "local.properties from the secret ($(grep -c '=' local.properties) keys)"
+            grep -q '^NUVIO_SUPABASE_URL=.' local.properties || echo "::warning::the secret has no NUVIO_SUPABASE_URL: login stays off"
+          else
+            echo "::warning::no LOCAL_PROPERTIES secret: the .ipk has no server keys (test build only)"
+          fi
       - name: Restore SDK cache
         uses: actions/cache/restore@v4
         with:
@@ -273,4 +283,4 @@ jobs:
           compression-level: 0
       - name: Remove temporary configuration
         if: always()
-        run: rm -rf local.properties .build-private
+        run: rm -rf local.properties

@@ -13,6 +13,9 @@ trap 'rm -rf "$DIR"' EXIT
 # builds with the same define the package uses. A second binary without it must
 # still pass: that is the old ordering, untouched.
 # -lm: llround comes from tempoSrt/tempoAss.
+# -lz: mkvass.c inflates compressed subtitle blocks (inflarBloco). Every other
+# test that compiles mkvass.c links it; this one did not, so it never got past
+# the linker and none of its assertions had ever run.
 # -DNV_TPK -include src/tpk.h is what the real build does (tools/tpk.sh:207), and
 # it is not cosmetic: NV_TPK40 makes rede.c call nv_tpk40_etapa, and tpk.h only
 # declares it when both NV_TPK and NV_TPK40 are set. Setting NV_TPK40 alone leaves
@@ -22,7 +25,7 @@ cc -Isrc -I/usr/include/SDL2 -O1 -Wall -Wno-deprecated-declarations \
   tests/mkvass_boca_ordem.c src/fontefamilias.c src/imgsub.c src/pgs.c \
   src/legenda.c src/asssinais.c tests/mkvass_i18n.c src/assrender.c src/assperf.c \
   src/rede.c src/redeurl.c src/dados.c src/mkv.c \
-  -o "$DIR/test" -lpthread -lm
+  -o "$DIR/test" -lpthread -lm -lz
 mkdir "$DIR/dados"
 NUVIO_DADOS="$DIR/dados" "$DIR/test"
 

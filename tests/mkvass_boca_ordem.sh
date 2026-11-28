@@ -41,4 +41,15 @@ n6=$(cc -Isrc -DNV_TPK -include src/tpk.h -E src/mkvass.c 2>/dev/null | grep -c 
 printf "  gate: ordering present with NV_TPK40=%s, without=%s\n" "$n40" "$n6"
 [ "$n40" = 1 ] || { echo "mkvass_boca_ordem: FAILED - the ordering is missing from the 4/5 build"; exit 1; }
 [ "$n6" = 0 ] || { echo "mkvass_boca_ordem: FAILED - the ordering leaked into a non-4/5 build"; exit 1; }
+# THE SEAL MUST MOVE THE MARK AND FALL BACK IN THE SAME PASS. Without it the mouth
+# reopened on the next iteration, found -1 again and slept 250 ms, so the normal scan
+# never got a turn: measured 10 of 10 idle passes between 6.0 and 8.25 s with chunks
+# 21 to 99 unread. A preprocessor check is enough because varrerLaco needs a live
+# collector and a network; what must not regress is the shape of the three statements.
+nfb=$(cc -Isrc -DNV_TPK -DNV_TPK40 -include src/tpk.h -E src/mkvass.c 2>/dev/null | grep -c 'f->bocaPos = pos' || true)
+nsm=$(cc -Isrc -DNV_TPK -DNV_TPK40 -include src/tpk.h -E src/mkvass.c 2>/dev/null | grep -c 'i = proximoVarre(f, pos, 0)' || true)
+# Two sites move the mark: the successful scan (pre-existing) and the fallback (new).
+printf "  fallback: mark-move sites=%s, normal scan re-queried=%s\n" "$nfb" "$nsm"
+[ "$nfb" -ge 2 ] || { echo "mkvass_boca_ordem: FAILED - the fallback does not move the mark"; exit 1; }
+[ "$nsm" = 1 ] || { echo "mkvass_boca_ordem: FAILED - sealing does not fall back to the normal scan"; exit 1; }
 echo "mkvass_boca_ordem gate: ok"

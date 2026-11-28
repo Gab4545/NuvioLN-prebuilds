@@ -3406,8 +3406,18 @@ static int varrerLaco(Fio *f) {
       int boca = 0;
 #endif
       i = proximoVarre(f, pos, boca);
-      // Se nem o Cluster do instante estava pendente, nao ha boca a abrir.
-      if (boca && i < 0) f->bocaSelada = 1;
+      // Se nem o Cluster do instante estava pendente, nao ha boca a abrir. Mas
+      // fechar a boca NAO resolve sozinho: `bocaPos` ficava velho, a proxima
+      // volta reabria pelo mesmo BOCA_REABRE, achava -1 outra vez e dormia 250 ms
+      // — a varredura normal ficava sem vez ate o playhead passar do ultimo trecho
+      // lido. Medido: 10 de 10 voltas em ocioso entre 6.0 e 8.25 s com os trechos
+      // 21 a 99 por ler. Sela, move a marca para o playhead atual e cai na
+      // varredura normal NESTA volta.
+      if (boca && i < 0) {
+        f->bocaSelada = 1;
+        f->bocaPos = pos;
+        i = proximoVarre(f, pos, 0);
+      }
       // Pre-busca: a janela a frente de onde o video vai comecar ja foi lida.
       if (f->prebusca && (i < 0 || (f->pontos[i].cursorTs >= 0.0 &&
                                     f->pontos[i].cursorTs > pos + alcanceFrente(f)))) {

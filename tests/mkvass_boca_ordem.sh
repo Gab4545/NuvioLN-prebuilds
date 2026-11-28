@@ -1,9 +1,7 @@
 #!/bin/bash
-# A ordem em que a varredura escolhe o proximo trecho: o Cluster do INSTANTE
-# primeiro. Sem a correcao o primeiro alvo e o trecho mais antigo da janela, que
-# e o que custou 18,7 s sem legenda no registro de 23/11.
-# O teste inclui src/mkvass.c para alcancar proximoVarre (estatica) e falha sem a
-# correcao: medido, indice 1 (10 s) em vez de 4 (40 s).
+# Verify the scan picks the playhead's cluster first in instant-first mode.
+# Includes src/mkvass.c to reach static proximoVarre and checks the NV_TPK40
+# gate and seal-fallback shape with the preprocessor.
 #   bash tests/mkvass_boca_ordem.sh
 set -eu
 cd "$(dirname "$0")/.."

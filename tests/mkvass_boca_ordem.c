@@ -80,21 +80,28 @@ int main(void) {
     // The index alone proves nothing: a linear scan reaches 101 too, only after
     // 101 steps, and in the real file each step is a network Range. The point of
     // this case is the COST, so it counts the points examined.
-    pontosLidos = 0;
+    atomic_store(&pontosLidos, 0);
     int alvoLonge = proximoVarre(&f, 101.0, 1);
+    long lidos = atomic_load(&pontosLidos);
     printf("  3129-chunk list: playhead 101 s -> index %d, %ld point(s) examined\n",
-           alvoLonge, pontosLidos);
+           alvoLonge, lidos);
     ok(alvoLonge == 101, "with a 3129-chunk list the mouth goes straight to the instant");
-    ok(pontosLidos <= 16, "finds it in <=16 reads (binary search), not 101 (linear walk)");
-    pontosLidos = 0;
+    ok(lidos <= 16, "finds it in <=16 reads (binary search), not 101 (linear walk)");
+    atomic_store(&pontosLidos, 0);
     ok(proximoVarre(&f, 3000.0, 1) == 3000, "works at the end of the file too");
-    ok(pontosLidos <= 16, "and stays logarithmic there");
+    ok(atomic_load(&pontosLidos) <= 16, "and stays logarithmic there");
 
-    long antes = pontosLidos;
+    long antes = atomic_load(&pontosLidos);
     int semBoca = proximoVarre(&f, 101.0, 0);
-    printf("  no mouth on a 3129 list: index %d (%ld reads)\n", semBoca, pontosLidos - antes);
+    printf("  no mouth on a 3129 list: index %d (%ld reads)\n", semBoca, atomic_load(&pontosLidos) - antes);
     ok(semBoca >= 0, "without the mouth a chunk is still chosen (old behaviour intact)");
   }
+
+  // Symmetric reopen: moving >5 s in either direction reopens the mouth.
+  ok(BOCA_REABRE(100.0, 40.0), "forward jump >5 s reopens the mouth");
+  ok(BOCA_REABRE(10.0, 40.0), "backward seek >5 s reopens the mouth");
+  ok(!BOCA_REABRE(45.0, 40.0), "at the 5 s boundary the mouth stays sealed");
+  ok(!BOCA_REABRE(35.0, 40.0), "at the -5 s boundary the mouth stays sealed");
 
   if (falhas) { printf("mkvass_boca_ordem: %d false\n", falhas); return 1; }
   printf("mkvass_boca_ordem: ok\n");

@@ -139,7 +139,7 @@
 #define MKVASS_RECUO_MAX_MS 8000L
 #endif
 static long pausasCdn;   // how many CDN pauses the module has made (tests)
-long pontosLidos;        // how many points the playhead search examined (tests)
+static _Atomic long pontosLidos; // how many points the playhead search examined (tests)
 // #385: os fios do mkvass sao leitura LATERAL ao video (rede_lateral). Fraca:
 // os testes que trocam rede.c por um transporte local nao precisam defini-la.
 /* Network use of the subtitle reader (owner 24/11/2026, burn-in sound after
@@ -176,15 +176,12 @@ static int conexaoRecusada(int e) { return e == 6 || e == 7 || e == 35; }
 // overlay assim que chega, sem esperar a passada (que custa 1-2 s pelo teto
 // de Ranges). Com a entrega sem pisca (legenda_atualizar_corpo) isto e barato.
 #define MKVASS_URGENTE_SEG 20.0
-// Quanto o playhead tem de andar para a "boca" (o Cluster do instante, lido
-// primeiro) reabrir. Um seek de abertura anda 51 s; 5 s distingue o salto do
-// avanco normal do filme.
+// Playhead distance required to reopen instant-first mode ("mouth"). An intro
+// skip jumps ~51 s; 5 s separates a seek from normal playback advancement.
 #define MKVASS_BOCA_SEG 5.0
-// A boca reabre quando o playhead se afasta do ponto onde ela fechou, para os
-// DOIS lados. So o avanco nao basta: um seek para tras (seta esquerda, "voltar
-// ao inicio") poe o playhead num Cluster que tambem nao foi lido, e com a boca
-// fechada a fala do ponto novo esperaria a varredura inteira da janela — o
-// mesmo defeito, num seek de retrocesso.
+// Reopen in both directions when the playhead moves away from where the mouth
+// sealed. A backward seek also lands on an unread cluster and would otherwise
+// wait for the full window scan.
 #define BOCA_REABRE(pos, bocaPos) (fabs((pos) - (bocaPos)) > MKVASS_BOCA_SEG)
 // Fora do urgente, uma entrega a cada isto no maximo: cada entrega reparseia
 // o corpo inteiro (legenda.c e libass).
@@ -545,14 +542,11 @@ typedef struct {
   // dentro da janela; seek longe salta por bitrate (varreDur vem do Info) e
   // ressincroniza no proximo Cluster; `cob` guarda o que ja foi lido.
   int      varreInteira, varreSaltou;
-  // Cluster do playhead ja lido ao menos uma vez nesta tentativa: o "boca a
-  // boca" de varrerLaco entrega a fala do instante antes de seguir com a
-  // varredura. Sem isto a primeira fala so aparecia depois de a varredura
-  // alcancar o playhead, 18,7 s num registro com o inicio em 0 s.
-  // Um Fio novo por tentativa (calloc em iniciarFioDe), entao estes nascem em
-  // zero: nao ha estado de boca a herdar entre tentativas nem a limpar aqui.
+  // Whether the playhead's cluster has been read at least once in this attempt
+  // so instant-first mode delivers current speech before scanning the window.
+  // Each attempt allocates a fresh zeroed Fio via calloc in iniciarFioDe.
   int      bocaSelada;
-  double   bocaPos;        // playhead em que a boca foi selada (ver BOCA_REABRE)
+  double   bocaPos;        // playhead position when the mouth sealed (see BOCA_REABRE)
   double   varreDur;       // Duration do Segment, em segundos (0 = nao veio)
   double   varreTs;        // tempo do ultimo Cluster visto pela varredura (-1 = nenhum)
   Cob      cob[MKVASS_COB];
@@ -3246,21 +3240,17 @@ sair:
 // so ate MKVASS_VARRE_ATRAS_SEG. Fora disso: -1, e o fio dorme. E isto que
 // impede a varredura de baixar o arquivo inteiro.
 //
-// `boca` (0 = nao): a fala do instante vem PRIMEIRO. Sem isto a janela so
-// comeca no playhead e a varredura alcanca o instante atual depois de ler tudo
-// que esta a frente dele na lista — no registro de 23/11 (inicio em 0 s) foram
-// 18,7 s sem nenhuma legenda na tela, com o leitor ja adotado.
-// O ponto que CONTEM o playhead, por busca binaria. A lista vem ordenada por
-// tempo (armarVarredura faz qsort), entao achar o instante custa log(n) em vez
-// de percorrer a lista inteira — e percorrer era o defeito: num arquivo com 3129
-// trechos a varredura lia 63 deles no primeiro minuto (2%), em ordem, enquanto o
-// playhead ja estava em 101 s. A fala so aparecia quando a leitura alcancava.
+// `boca` (0 = off): read the playhead's cluster first so current speech arrives
+// immediately instead of waiting for earlier chunks in the window.
+// Find the last point at or before `pos` via binary search. armarVarredura
+// sorts points by cluster byte offset, which is monotonic with time in Matroska
+// files, so this finds the playhead in O(log n) instead of walking the list.
 static int pontoDoPlayhead(const Fio *f, double pos) {
   int lo = 0, hi = f->nPontos - 1, achou = -1;
   while (lo <= hi) {
     int m = lo + (hi - lo) / 2;
     double t = segundosDe(f, f->pontos[m].tempo);
-    pontosLidos++;                     // so para o teste provar que e log(n)
+    atomic_fetch_add_explicit(&pontosLidos, 1, memory_order_relaxed);
     if (t <= pos) { achou = m; lo = m + 1; } else hi = m - 1;
   }
   return achou;
@@ -3268,9 +3258,7 @@ static int pontoDoPlayhead(const Fio *f, double pos) {
 
 static int proximoVarre(const Fio *f, double pos, int boca) {
   int i, ult = pontoDoPlayhead(f, pos);
-  // A BOCA nao percorre nada: vai direto ao ponto do playhead. Sem isto ela
-  // dependia do cursor ja estar perto, que era o caso do primeiro relato (337
-  // bytes ja colhidos) e nao o do segundo (0 bytes, 3129 trechos).
+  // Instant-first mode jumps straight to the playhead's cluster without walking.
   if (boca) {
     if (ult < 0) return -1;
     if (f->pontos[ult].colhido) return -1;
@@ -3388,12 +3376,9 @@ static int varrerLaco(Fio *f) {
         fflush(stdout);
       }
       if (f->varreInteira) posicionarVarredura(f, pos);
-      // BOCA A BOCA: enquanto o Cluster do instante nao foi lido, ele e o unico
-      // alvo. A fala que esta na tela agora chega no primeiro Cluster lido, em
-      // vez de esperar a varredura de tudo que esta a frente dele na lista.
-      // Reabre quando o playhead anda: depois de um seek (pular abertura, por
-      // exemplo) o Cluster do instante novo nao foi lido, e sem isto o rosto
-      // novo esperaria a varredura inteira da janela outra vez.
+      // Instant-first mode: while the playhead's cluster is unread, target it
+      // first so current speech arrives on the first read. Reopen after a seek
+      // in either direction so a new position does not wait for the window scan.
       if (f->bocaSelada && BOCA_REABRE(pos, f->bocaPos)) f->bocaSelada = 0;
       // Tizen 4/5 only (`NV_TPK40`, the NV_TPK40 package). The measured case is a
       // Tizen 5.0 set whose demuxer starts the scan far from the playhead; there
@@ -3406,16 +3391,13 @@ static int varrerLaco(Fio *f) {
       int boca = 0;
 #endif
       i = proximoVarre(f, pos, boca);
-      // Se nem o Cluster do instante estava pendente, nao ha boca a abrir. Mas
-      // fechar a boca NAO resolve sozinho: `bocaPos` ficava velho, a proxima
-      // volta reabria pelo mesmo BOCA_REABRE, achava -1 outra vez e dormia 250 ms
-      // — a varredura normal ficava sem vez ate o playhead passar do ultimo trecho
-      // lido. Medido: 10 de 10 voltas em ocioso entre 6.0 e 8.25 s com os trechos
-      // 21 a 99 por ler. Sela, move a marca para o playhead atual e cai na
-      // varredura normal NESTA volta.
+      // If the playhead's cluster is already read or missing, seal the mouth,
+      // move the mark to the current playhead and fall back to normal scan in
+      // this pass. Clearing boca keeps normal chunks on the delivery throttle.
       if (boca && i < 0) {
         f->bocaSelada = 1;
         f->bocaPos = pos;
+        boca = 0;
         i = proximoVarre(f, pos, 0);
       }
       // Pre-busca: a janela a frente de onde o video vai comecar ja foi lida.
@@ -3435,8 +3417,8 @@ static int varrerLaco(Fio *f) {
         int r;
         f->posRef = pos;
         r = varrerTrecho(f, i, pos + (f->lateral ? MKVASS_LATERAL_SEG : f->prebusca ? MKVASS_PREBUSCA_SEG : MKVASS_VARRE_JANELA_SEG));
-        // O Cluster do instante foi lido: a boca fecha e o que chegou vai para
-        // a tela na hora, sem esperar a entrega periodica do corpo em janela.
+        // Playhead cluster read: seal the mouth and deliver immediately instead
+        // of waiting for the periodic windowed body throttle.
         if (boca && r != 0 && r != -2) {
           f->bocaSelada = 1; f->bocaPos = pos;
           if (f->sujo) entregar(f);

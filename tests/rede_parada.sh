@@ -36,7 +36,7 @@ class H(socketserver.StreamRequestHandler):
             while True:
                 h = self.rfile.readline()
                 if not h or h in (b"\r\n", b"\n"): break
-            if caminho in ("/cancel-get", "/cancel-post"):
+            if caminho in ("/cancel-get", "/cancel-post", "/cancel-pedir"):
                 pathlib.Path(sys.argv[1]).with_name(caminho[1:]).touch()
                 time.sleep(15); return
             if congelada:
@@ -71,6 +71,9 @@ s.serve_forever()
 PY
 SRV=$!
 for i in $(seq 50); do [ -s "$DIR/porta" ] && break; sleep 0.1; done
-cc -DNV_WEBOS -Isrc tests/rede_parada.c src/rede.c src/redeurl.c -lpthread -o "$DIR/t" -O1 -g -Wall
-# Limite de ociosidade curto so para o teste nao demorar (o padrao e 20 s).
-NUVIO_REDE_OCIOSO_MS=1000 "$DIR/t" "$(cat "$DIR/porta")" "$DIR"
+# Duas vezes: o caminho comum e o do webOS (cancelamento dos fios de sync na saida).
+for plat in "" -DNV_WEBOS; do
+  cc $plat -Isrc tests/rede_parada.c src/rede.c src/redeurl.c -lpthread -o "$DIR/t" -O1 -g -Wall
+  # Limite de ociosidade curto so para o teste nao demorar (o padrao e 20 s).
+  NUVIO_REDE_OCIOSO_MS=1000 "$DIR/t" "$(cat "$DIR/porta")" "$DIR"
+done

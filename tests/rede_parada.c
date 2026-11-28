@@ -37,6 +37,8 @@ static void conferir(int ok, const char *o_que, unsigned long ms) {
   if (!ok) falhas++;
 }
 
+#ifdef NV_WEBOS
+// post: 0 = GET, 1 = POST, 2 = PATCH by rede_pedir (addon on/off in sync.c).
 typedef struct {
   int parando, post, cancelou;
 } SyncPedido;
@@ -46,9 +48,20 @@ static void *pedidoSync(void *arg) {
   char url[160], *r;
   int st = -1;
   rede_cancelamento_fio(&p->parando);
-  snprintf(url, sizeof url, "http://127.0.0.1:%d/cancel-%s", porta, p->post ? "post" : "get");
-  r = p->post ? rede_postar_st(url, 12, NULL, "{}", &st) : rede_baixar_st(url, 12, NULL, &st);
-  p->cancelou = !r && st == 0;
+  static const char *const nome[] = { "get", "post", "pedir" };
+  snprintf(url, sizeof url, "http://127.0.0.1:%d/cancel-%s", porta, nome[p->post]);
+  if (p->post == 2) {
+    RedePedido q = {0};
+    RedeResposta resp = {0};
+    q.metodo = "PATCH"; q.url = url; q.corpo = "{}"; q.n_corpo = 2; q.prazo_ms = 12000;
+    rede_pedir(&q, &resp);
+    p->cancelou = resp.erro == REDE_CANCELADO;
+    rede_resposta_limpar(&resp);
+    r = NULL;
+  } else {
+    r = p->post ? rede_postar_st(url, 12, NULL, "{}", &st) : rede_baixar_st(url, 12, NULL, &st);
+    p->cancelou = !r && st == 0;
+  }
   free(r);
   // The same worker cannot start another request after shutdown starts.
   snprintf(url, sizeof url, "http://127.0.0.1:%d/conexoes", porta);
@@ -62,7 +75,10 @@ static void conferirCancelamento(const char *pasta, int post) {
   SyncPedido p = { .post = post };
   char sinal[1024];
   pthread_t fio;
-  snprintf(sinal, sizeof sinal, "%s/cancel-%s", pasta, post ? "post" : "get");
+  static const char *const nome[] = { "get", "post", "pedir" };
+  static const char *const rotulo[] = { "sync GET cancelado", "sync POST cancelado",
+                                        "sync PATCH (rede_pedir) cancelado" };
+  snprintf(sinal, sizeof sinal, "%s/cancel-%s", pasta, nome[post]);
   assert(pthread_create(&fio, NULL, pedidoSync, &p) == 0);
   for (int i = 0; access(sinal, F_OK) && i < 500; i++) usleep(10000);
   assert(access(sinal, F_OK) == 0);
@@ -70,9 +86,10 @@ static void conferirCancelamento(const char *pasta, int post) {
   __atomic_store_n(&p.parando, 1, __ATOMIC_RELEASE);
   assert(pthread_join(fio, NULL) == 0);
   unsigned long ms = agoraMs() - inicio;
-  conferir(p.cancelou && ms < 3000, post ? "sync POST cancelado" : "sync GET cancelado", ms);
+  conferir(p.cancelou && ms < 3000, rotulo[post], ms);
   assert(conexoes() >= 0);   // Other threads still use the same transport.
 }
+#endif
 
 int main(int argc, char **argv) {
   long n = 0;
@@ -107,8 +124,11 @@ int main(int argc, char **argv) {
            "A. reusada e abandonada apos ociosa: conexao nova, sem esperar o prazo", ms);
   free(r);
 
+#ifdef NV_WEBOS
   conferirCancelamento(argv[2], 0);
   conferirCancelamento(argv[2], 1);
+  conferirCancelamento(argv[2], 2);
+#endif
 
   // B. Corpo parado no meio com a conexao aberta. Prazo de 8 s: o vigia de
   // "sem progresso" corta em ~2,7 s e a segunda tentativa, em conexao nova,

@@ -1,14 +1,112 @@
 # Plan: vectors on the GPU, blur only where needed (handoff, 02/12/2026)
 
-Status (02/12/2026, evening): **fixes 4-7 are on the TV (logs 4-6, build
-01/12 16:16 = `8c0301904`). Pushed on top: `99d43090b` = four A/B rows
-fixed, picture-sync glide, TV timing logs (list in "Handoff, evening"
-below); not on the TV yet. No GPU subtitle path exists.** Branch
+Status (02/12/2026, night): **texture atlas + batched draw committed
+(`01230865f`, local, not pushed, not on the TV). Before it: fixes 4-7 on the
+TV (logs 4-6, build `8c0301904`); `99d43090b` (four rows fixed, glide, timing
+logs) not on the TV yet. Still no GPU subtitle rendering.** Branch
 `ccr-47095d5d-b2r5v9` (off `release/2.0.9`, libass = mpvNova-libass
-`6a7c6c9` + `hybrid.patch`). Read **"Handoff, evening"** first, then the
-rest of section 0.
+`6a7c6c9` + `hybrid.patch`). Read **"Handoff, night"** first, then
+"Handoff, evening".
 
 ## 0. Handoff (02/12/2026)
+
+### Handoff, night (read first)
+**Owner's request (02/12 night), in order:** (1) texture atlas + one batched
+draw; (2) a real GPU mode on top: the GPU draws text and shapes with no/small
+blur from their outlines, the CPU sends geometry, big glows stay CPU at
+first; (3) an On/Off option in **Settings > Language and subtitles** (not a
+Style row), fixed per track, logs why and stays CPU when the TV lacks the GL
+feature; (4) no big free-RAM drops, log the atlas size; (5) PC numbers first
+(step0 tools), then ONE build to compare GPU On/Off on Kaguya 22:00-22:30,
+Apothecary OP, Fate OP; not better on the TV -> remove it like the October
+blur. Still on the list: keep the on-screen line set between frames; two
+frame workers for Fate. Owner also sent `nuvio-libass-gpu-blur.zip` (the
+October attempt: `0003-nuvio-api-deferred-blur.patch`, `assgpublur.c`,
+`agbfio.c`) as reference; "this time it's different" (geometry, not blur).
+
+**Done: (1) atlas, commit `01230865f`** (author/committer Namer03, no trailer):
+- `src/assrender.c`: pages of 1024x1024 `GL_ALPHA` (at most 16), shelves by
+  bucketed height, entries keyed like `ass_tc_obter` (key, w, h), 1-texel edge
+  copy around each image (linear filtering == `CLAMP_TO_EDGE` of its own
+  texture). Many new images (> 6) = one band per page (one upload; few shelves
+  with much empty width go up per shelf, packed tight: GLES2 has no
+  `UNPACK_ROW_LENGTH`). A page is written only if no draw of the last
+  `ASS_TC_RECICLA` GL frames read it (Mali copies a texture written while
+  queued draws read it). Reclaim: once 8 pages exist, a page this frame shows
+  under 1/4 of is emptied (its images of this frame go up again with the new
+  ones), at most 2 a frame; free pages are reused before new ones (RAM).
+  Images wider than a page / no room -> the old per-image textures (counted).
+- Draw: per picture one `gfx_lote_carregar` (vertex buffer, skipped while
+  picture/position/colour/state are unchanged) + one `gfx_lote_desenhar` per
+  run of up to 8 pages (each quad carries its page slot); per-image textures
+  end a run and draw between runs, so libass order holds.
+- `src/gfx.c/.h`: `gfx_lote_*` (own program, highp UV, 8 samplers, own VBO +
+  16-bit index buffer, restores the shared quad VBO/attrib 0, unbinds units
+  1-7). Same colour rules as `gfx_rect(GFX_MARCA)`: group transform, interface
+  scale, player brightness, HDR UI, group opacity, pending ambient/dynamic
+  background flush, glass backdrop hash. Group rotation -> old path.
+- Worker: with the atlas on, `ass_frame_flatten` returns 0 (no CPU flatten).
+  The switch is read before the flattened-picture branch (else Fate never left
+  the flatten); turning it on frees the flatten RGBA ring.
+- Style row **"Texture atlas" (`AP_ATLAS`, On default, live)**; labels in all
+  29 languages (`tools/idiomas.py` ok). `AP_GPU` (`gpu_legendas`, 0) is in
+  `assperf` but nothing reads it yet.
+- Log: `[ass] 10s atlas: on | pages N = X MB (peak) | new images (bands,
+  single, KB up) found | batched draws (quads, vertex uploads), per-image (too
+  big, no room) | page resets`.
+- Weak "not available" `gfx_lote_*` in `assrender.c`: hand-stubbed tests keep
+  the per-image path (all app libass tests pass as before).
+
+**PC (step0/lod/0212at, `ab3.sh`, High auto, SLOW_MS 5, 30 s windows):**
+| | Apothecary OP | Fate OP | Kaguya 22:00 |
+|---|---|---|---|
+| draws / UI frame, off -> on | 57 gfx_rect -> 1 | 1 (flattened) -> 1 | 19 -> 1.3 + 0.6 big |
+| uploads / UI frame | 16.4 (446 KB) -> 0.4 (207 KB) | 0.4 (611 KB RGBA) -> 0.4 (148 KB) | 1.5 (79 KB) -> 0.3 (64 KB) |
+| CPU flatten | 109-197 of ~230 frames -> 0 | 245/245 -> 0 | 153 -> 0 |
+| texture memory peak | 14.9 -> 8.0 MB | 8.7 -> 14.2 MB (flatten ring; freed now) | 54 -> 16 MB |
+Atlas texels == bitmaps for 1.24 M images (0 mismatches). Picture changes
+and lateness identical on/off. `tests/gfx_lote.sh` (real GLES2, Mesa
+**softpipe**): one batched call over 3 pages == one `gfx_rect` per image
+within 1/255, also with a `gfx_rect` between two runs and with group opacity
++ player brightness. (llvmpipe differs by up to 25/255 on single pixels: it
+draws `gfx_rect`'s simple MARCA shader on an 8-bit fast path; softpipe is the
+reference.) What the PC cannot show: Mali driver time per upload/draw (the
+reason for the atlas) and the ghosting rule -> TV log.
+**Harness caveat found:** test builds of `assperf` never read `assperf.txt`,
+so every earlier kagpipe/kagstat run with `NV_OPTS="escala=7;..."` ran at
+the test default (escala 5 = Low auto). atstat sets options directly.
+
+**Not done yet: (2)-(5), GPU mode.** Sized against libass (02/12 night):
+the agreed design (5c / "Next" item 3) needs, per eligible run (no vector
+clip, gaussian sigma^2 <= 1.62 or `\be` <= 2, 2D, BorderStyle 1, equal
+x/y border): libass to skip `get_bitmap_glyph`'s two rasterizations
+(`bitmap_cache` fill + `OUTLINE_BORDER` stroke) and the composite, and to
+export per glyph the outline (`info->outline`), the matrix (`m2`, before
+quantization) and the border width in shape units; images of such runs
+point at a per-frame run descriptor (`ass_nv_image_gpu`), cropping (karaoke
+`\kf`) kept as a window into the run mask. App: rasterize each run's
+fill (R) and border (G) coverage on the GPU into RGBA8 atlas pages (an
+off-screen pass before the frame's screen drawing), then draw through the
+batch shader with a per-quad mode: alpha | R | G | `ass_fix_outline`
+(`o > g ? o - g/2 : 0`); shadow = the same window at the shadow offset.
+Two ways to get coverage on a Mali-G51, owner to pick:
+- **Analytic edges (as agreed):** per outline segment an edge quad adding
+  exact signed area into a half-float target (`EXT_color_buffer_half_float`),
+  then a resolve. Exact AA, but fill = every edge's quad to the run's right
+  edge: Apothecary's ~2,000-point glyphs ~ 100k+ fragments per glyph, ~25 M
+  per picture -- too much for a G51 at 24 fps unless the cover part becomes a
+  delta + horizontal prefix sum (log2(width) extra passes per picture).
+- **Distance field per shape (recommended):** a signed distance field per
+  glyph/drawing shape, made once on the worker (libass raster at a fixed size
+  + distance transform) and kept in an SDF atlas; per frame the CPU sends one
+  quad + matrix per glyph and the GPU evaluates fill = coverage(d), border =
+  coverage(d - border) (libass strokes in shape space too), small blur /
+  `\be` = a wider edge ramp (sigma^2 = 1/12 + blur variance). Animated
+  scale/rotation/shear/position (Apothecary OP, Kaguya signs: "same shape
+  rebuilt" 84-100 %, 5c) never re-rasterize. Costs: rounded sharp corners at
+  low SDF resolution, not byte-exact (Performance-mode-like pixel error).
+Either way it is several days of work; the atlas is its base and is worth a
+TV log on its own first (Apothecary UI fps, Fate flatten gone, RAM).
 
 ### Handoff, evening (read first)
 **Commit `99d43090b` (pushed 02/12 evening; author/committer `Namer03`, no

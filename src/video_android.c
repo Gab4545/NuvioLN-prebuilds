@@ -934,6 +934,11 @@ JNIEXPORT void JNICALL Java_space_nuvio_nativelegacy_NvPlayer_nativeFaixasFim(JN
     fflush(stdout);
     return;
   }
+#ifdef NV_MINI_FFMPEG
+  // The donor is merged: its track choice (doadorEscolher) stands; the usual
+  // pick by language would take the file's track back.
+  if (dv.ativo && doaFundido) return;
+#endif
   escolherAudioPreferido();
 }
 

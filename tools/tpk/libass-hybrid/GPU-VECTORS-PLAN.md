@@ -1,13 +1,35 @@
 # Plan: vectors on the GPU, blur only where needed (handoff, 02/12/2026)
 
-Status (02/12/2026, late night; NEW AGENT: read "NEW AGENT: start here"): **atlas (`01230865f`) + GPU subtitles and
-the carried line set (`1ad36e8ca`) pushed and sent to Build TPK (NuvioTpk);
-the owner's next log is the first TV run of both.** The owner's log 7 was the
-1 Dec 19:56 build (= `99d43090b`), no atlas. Branch `ccr-47095d5d-b2r5v9`
-(off `release/2.0.9`, libass = mpvNova-libass `6a7c6c9` + `hybrid.patch`).
-Read **"TV build of 02/12 late"** first.
+Status (02/12/2026, after log 8): **GPU subtitles removed** (log 8: worse on
+the S95C, see "Log 8"); texture atlas + carried line set stay; picture sync
+defaults 171/208. Next: one TV build to confirm atlas On/Off and the new
+defaults before the release build. Branch `ccr-47095d5d-b2r5v9`.
 
 ## 0. Handoff (02/12/2026)
+
+### Log 8 (02/12 late build on the S95C): GPU subtitles KILLED
+Owner: "GPU was horrible" -> removed (kill criteria met). Every track in log 8
+ran GPU On (no Off run in the same build), but the numbers decide it:
+- Kaguya 22:12+: 1,076-1,385 new distance fields per 10 s = 1.9-2.3 s of
+  worker time (~1.8 ms a field on the TV vs ~0.15 ms on the PC); `copy`
+  23 ms avg / 183 max a frame, render avg 25-33 ms (max 338), app 30-41 fps;
+  field cache pinned at its 6 MB cap. CPU builds render Kaguya in 3-11 ms.
+  Cause: `sdf_fazer` brute force (every texel within up to 24 texels of every
+  segment, a divide each).
+- Apothecary OP: one run per glyph, ~400 masks a picture (96 k / 10 s); GL
+  mask pass 1.0-1.3 s per 10 s (~5.4 ms a picture), subtitle draw 4.5-5.7 ms
+  a GL frame, main thread 30 -> 60-66 %, UI 45-53 fps; libass still 8-12 ms.
+- Fate-like file: 0 GPU runs (big glows). Free RAM fine (300-350 MB).
+Possible fixes (raster + linear distance transform; one mask per run) were
+judged not worth it against a CPU path already at 3-11 ms. Removed: libass
+`ass_nv_set_gpu_shapes`/`ass_nv_image_gpu` (hybrid.patch back to the atlas
+commit's), worker fields, GL mask pass (`gfx_mascara_*`), the Settings row
+`legendaGpuLocal` (29 languages) and `AP_GPU` (`gpu_legendas` in assperf.txt
+is ignored). Kept: texture atlas, carried line set (`ass_idx_candidatos`).
+Same change: picture sync defaults 170/150 -> **171 normal / 208 busy**
+(owner's S95C values from log 8; `legimagem.c`). A saved value still wins.
+
+
 
 ### NEW AGENT: start here (handoff 02/12 late, safe point)
 State: everything committed and pushed on `ccr-47095d5d-b2r5v9` (head

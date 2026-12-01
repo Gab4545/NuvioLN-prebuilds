@@ -107,7 +107,6 @@ static const Item TELA[] = {
 #ifdef NV_TPK
       OPC(AJ_LEG_QUEIMAR),   // TorBox burn-in (tbburn.h), greyed without plan Pro + key
       OPC(AJ_TB_AUDIO),      // original audio with burn-in: Passthrough | TorBox audio (dts/tbaudio_tpk.h)
-      OPC(AJ_LEG_GPU),       // GPU subtitles: libass geometry drawn on the GPU (assrender.c, per track)
 #endif
 #ifdef NV_ANDROID
       // Sincronia pelo audio: a reserva do Reshaped so existe no Android (dono,

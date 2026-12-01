@@ -23,22 +23,6 @@ static unsigned geracao;
 static double maiorDur;
 static int docAss;   // the current document is ASS/SSA (sob trava)
 
-/* GPU subtitles (Settings > Language and subtitles, 02/12/2026): the setting
- * goes to the renderer (AP_GPU) right before a track loads; assrender.c fixes
- * it for that track. Weak: tests that build this file without ajustes.c keep
- * whatever AP_GPU says. */
-#if ASS_NOVO
-__attribute__((weak)) int ajustes_legendas_gpu(void);
-static void gpuLegendaPedido(void) {
-  int v;
-  if (!ajustes_legendas_gpu) return;
-  v = ajustes_legendas_gpu() ? 1 : 0;
-  if (assperf_get(AP_GPU) != v) assperf_definir(AP_GPU, v);
-}
-#else
-static void gpuLegendaPedido(void) {}
-#endif
-
 /* libass off (.tpk, Subtitles > Style): an ASS/SSA track is drawn by the app
  * as plain text, dialogue only (assDialogoSo). */
 static int libassDesligado(void) {
@@ -888,7 +872,7 @@ static void *baixar(void *u) {
    * corpo original, sem passar pelo limite de 768 bytes de uma cue. */
   if (aceitarAss) {
     if (aceitarAss == 2) assrender_carregar_texto(plain, strlen(plain), p->g);
-    else { gpuLegendaPedido(); assrender_carregar(corpo, strlen(corpo), p->g); }
+    else assrender_carregar(corpo, strlen(corpo), p->g);
     fprintf(stderr, "[legenda] %s\n", assrender_diagnostico());
   } else if (ass && p->g == geracao) {
     // So o dono atual limpa: um download ATRASADO de outra faixa (a pessoa ja
@@ -955,7 +939,6 @@ static unsigned definirCorpo(const char *corpo, int checar, unsigned dono) {
   assrender_geracao(g);
   assrender_limpar();
   if (ass && !libassDesligado()) {
-    gpuLegendaPedido();
     assrender_carregar(corpo, strlen(corpo), g);
     fprintf(stderr, "[legenda] %s\n", assrender_diagnostico());
   }
@@ -1008,7 +991,7 @@ int legenda_atualizar_corpo_se(const char *corpo, unsigned dono) {
   LegendaCue *v=NULL; int n, i; double dur=0; int ass; char *plain;
   if(!corpo||!legenda_ligada_em(dono))return 0;
   ass=legenda_eh_ass(corpo);
-  if (pularExtracao(ass, dono)) { gpuLegendaPedido(); assrender_atualizar(corpo, strlen(corpo), dono); return 1; }
+  if (pularExtracao(ass, dono)) { assrender_atualizar(corpo, strlen(corpo), dono); return 1; }
   n=legenda_extrair(corpo,&v);
   /* Embedded Arabic SRT (owner 25/11/2026): mkvass sends the track in
    * batches. The libass RTL document was built from the FIRST batch only, so
@@ -1019,7 +1002,7 @@ int legenda_atualizar_corpo_se(const char *corpo, unsigned dono) {
   if(!ligada||geracao!=dono){ pthread_mutex_unlock(&trava); free(v); free(plain); return 0; }
   free(cues);cues=v;nCues=n;maiorDur=dur;docAss=ass;
   pthread_mutex_unlock(&trava);
-  if (ass && !libassDesligado()) { gpuLegendaPedido(); assrender_atualizar(corpo, strlen(corpo), dono); }
+  if (ass && !libassDesligado()) assrender_atualizar(corpo, strlen(corpo), dono);
   if (plain) { assrender_atualizar_texto(plain, strlen(plain), dono); free(plain); }
   return 1;
 }
@@ -1034,7 +1017,7 @@ void legenda_atualizar_corpo(const char *corpo) {
   if(!corpo)return;
   ass=legenda_eh_ass(corpo);
   pthread_mutex_lock(&trava); ok=ligada; g=geracao; pthread_mutex_unlock(&trava);
-  if (ok && pularExtracao(ass, g)) { gpuLegendaPedido(); assrender_atualizar(corpo, strlen(corpo), g); return; }
+  if (ok && pularExtracao(ass, g)) { assrender_atualizar(corpo, strlen(corpo), g); return; }
   n=legenda_extrair(corpo,&v);
   plain = !ass ? documentoTexto(v, n) : NULL;   // same as legenda_atualizar_corpo_se
   for(i=0;i<n;i++){ double d=v[i].fim-v[i].inicio; if(d>dur)dur=d; }
@@ -1043,7 +1026,7 @@ void legenda_atualizar_corpo(const char *corpo) {
   if(ok){ g=geracao; free(cues);cues=v;nCues=n;maiorDur=dur; v=NULL; docAss=ass; }
   pthread_mutex_unlock(&trava);
   if(!ok){ free(v); free(plain); legenda_definir_corpo(corpo); return; }
-  if (ass && !libassDesligado()) { gpuLegendaPedido(); assrender_atualizar(corpo, strlen(corpo), g); }
+  if (ass && !libassDesligado()) assrender_atualizar(corpo, strlen(corpo), g);
   if (plain) { assrender_atualizar_texto(plain, strlen(plain), g); free(plain); }
 }
 

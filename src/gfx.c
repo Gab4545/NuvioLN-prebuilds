@@ -2847,22 +2847,19 @@ void gfx_rect(GfxRect r, GLuint tex, GfxModo modo, float foco,
  * call per run of up to LOTE_UNIDADES atlas pages (each quad says which of the
  * bound pages it reads: images of different pages interleave in libass's
  * order). The fragment is GFX_MARCA's: colour from the vertex, shape from the
- * texture. Which channel is the shape, per quad (GPU subtitles): 0 alpha
- * (uploaded bitmaps), 1 red (a GPU run's fill), 2 green (its border),
- * 3 green fixed like libass's ass_fix_outline (o > g ? o - g/2 : 0).
- * UV is highp: an atlas page is 1024 texels, more than mediump (fp16 on Mali)
- * resolves. */
+ * texture's alpha. UV is highp: an atlas page is 1024 texels, more than
+ * mediump (fp16 on Mali) resolves. */
 #define LOTE_UNIDADES 8   /* GLES2 guarantees 8 fragment texture units */
 static const char *LOTE_VS =
   NV_GLSL_PREFIXO
   "attribute vec2 aPos;\n"
   "attribute vec2 aUv;\n"
   "attribute vec4 aCor;\n"
-  "attribute vec2 aPag;\n"
+  "attribute float aPag;\n"
   "uniform vec2 uTela;\n"
   "varying highp vec2 vUv;\n"
   "varying vec4 vCor;\n"
-  "varying vec2 vPag;\n"
+  "varying float vPag;\n"
   "void main(){\n"
   "  vUv = aUv; vCor = aCor; vPag = aPag;\n"
   "  gl_Position = vec4(aPos.x/uTela.x*2.0-1.0, 1.0-aPos.y/uTela.y*2.0, 0.0, 1.0);\n"
@@ -2872,24 +2869,22 @@ static const char *LOTE_FS =
   "#ifdef GL_FRAGMENT_PRECISION_HIGH\n#define NV_HP highp\n#else\n#define NV_HP mediump\n#endif\n"
   "varying NV_HP vec2 vUv;\n"
   "varying vec4 vCor;\n"
-  "varying vec2 vPag;\n"
+  "varying float vPag;\n"
   "uniform sampler2D uT0, uT1, uT2, uT3, uT4, uT5, uT6, uT7;\n"
   "void main(){\n"
-  "  vec4 t;\n"
+  "  float a;\n"
   /* A quad reads one page: the branch is the same for all its fragments. */
-  "  if (vPag.x < 3.5) {\n"
-  "    if (vPag.x < 1.5) t = vPag.x < 0.5 ? texture2D(uT0, vUv) : texture2D(uT1, vUv);\n"
-  "    else t = vPag.x < 2.5 ? texture2D(uT2, vUv) : texture2D(uT3, vUv);\n"
+  "  if (vPag < 3.5) {\n"
+  "    if (vPag < 1.5) a = vPag < 0.5 ? texture2D(uT0, vUv).a : texture2D(uT1, vUv).a;\n"
+  "    else a = vPag < 2.5 ? texture2D(uT2, vUv).a : texture2D(uT3, vUv).a;\n"
   "  } else {\n"
-  "    if (vPag.x < 5.5) t = vPag.x < 4.5 ? texture2D(uT4, vUv) : texture2D(uT5, vUv);\n"
-  "    else t = vPag.x < 6.5 ? texture2D(uT6, vUv) : texture2D(uT7, vUv);\n"
+  "    if (vPag < 5.5) a = vPag < 4.5 ? texture2D(uT4, vUv).a : texture2D(uT5, vUv).a;\n"
+  "    else a = vPag < 6.5 ? texture2D(uT6, vUv).a : texture2D(uT7, vUv).a;\n"
   "  }\n"
-  "  float a = vPag.y < 0.5 ? t.a : vPag.y < 1.5 ? t.r : vPag.y < 2.5 ? t.g\n"
-  "          : (t.g > t.r ? t.g - 0.5 * t.r : 0.0);\n"
   "  gl_FragColor = vec4(vCor.rgb, vCor.a * a);\n"
   "}\n";
 #define LOTE_MAX_QUADS 4096   /* 16-bit indices: 4 vertices a quad */
-#define LOTE_FLOATS 10        /* per vertex: x, y, u, v, r, g, b, a, page, channel */
+#define LOTE_FLOATS 9         /* per vertex: x, y, u, v, r, g, b, a, page */
 static GLuint loteProg, loteVbo, loteIbo;
 static GLint loteUTela = -1;
 static int loteFalhou, loteN, loteOk;
@@ -2900,32 +2895,9 @@ static float loteEstado[11];
 static GfxRect loteCaixa;
 long gfx_lote_chamadas, gfx_lote_quads, gfx_lote_envios;
 
-static GLuint loteLigar(const char *vs, const char *fs, const char *const *atrib, int nAtrib, const char *nome) {
-  GLint ok = 0;
-  GLuint p = glCreateProgram();
-  int i;
-  glAttachShader(p, compila(GL_VERTEX_SHADER, vs));
-  glAttachShader(p, compila(GL_FRAGMENT_SHADER, fs));
-  for (i = 0; i < nAtrib; i++) glBindAttribLocation(p, (GLuint)i, atrib[i]);
-  glLinkProgram(p);
-  glGetProgramiv(p, GL_LINK_STATUS, &ok);
-  if (!ok) { char log[700]; glGetProgramInfoLog(p, 700, NULL, log); printf("gfx link %s: %s\n", nome, log);
-             glDeleteProgram(p); return 0; }
-  glUseProgram(p);
-  for (i = 0; i < LOTE_UNIDADES; i++) {
-    char n[8];
-    GLint u;
-    snprintf(n, sizeof n, "uT%d", i);
-    u = glGetUniformLocation(p, n);
-    if (u >= 0) glUniform1i(u, i);
-  }
-  progAtual = -1;
-  return p;
-}
-
 static int loteMontar(void) {
-  static const char *const A[] = { "aPos", "aUv", "aCor", "aPag" };
-  GLint unidades = 0;
+  GLint ok = 0, unidades = 0;
+  GLuint p;
   unsigned short *ix;
   int i;
   if (loteProg) return 1;
@@ -2933,10 +2905,19 @@ static int loteMontar(void) {
   loteFalhou = 1;
   glGetIntegerv(GL_MAX_TEXTURE_IMAGE_UNITS, &unidades);
   if (unidades < LOTE_UNIDADES) { printf("gfx lote: %d texture units, needs %d\n", (int)unidades, LOTE_UNIDADES); return 0; }
+  p = glCreateProgram();
+  glAttachShader(p, compila(GL_VERTEX_SHADER, LOTE_VS));
+  glAttachShader(p, compila(GL_FRAGMENT_SHADER, LOTE_FS));
+  glBindAttribLocation(p, 0, "aPos");
+  glBindAttribLocation(p, 1, "aUv");
+  glBindAttribLocation(p, 2, "aCor");
+  glBindAttribLocation(p, 3, "aPag");
+  glLinkProgram(p);
+  glGetProgramiv(p, GL_LINK_STATUS, &ok);
+  if (!ok) { char log[700]; glGetProgramInfoLog(p, 700, NULL, log); printf("gfx link lote: %s\n", log);
+             glDeleteProgram(p); return 0; }
   ix = (unsigned short *)malloc((size_t)LOTE_MAX_QUADS * 6u * sizeof *ix);
-  if (!ix) return 0;
-  loteProg = loteLigar(LOTE_VS, LOTE_FS, A, 4, "lote");
-  if (!loteProg) { free(ix); return 0; }
+  if (!ix) { glDeleteProgram(p); return 0; }
   for (i = 0; i < LOTE_MAX_QUADS; i++) {
     unsigned short b = (unsigned short)(i * 4);
     ix[i * 6 + 0] = b; ix[i * 6 + 1] = (unsigned short)(b + 1); ix[i * 6 + 2] = (unsigned short)(b + 2);
@@ -2948,14 +2929,22 @@ static int loteMontar(void) {
   glBufferData(GL_ELEMENT_ARRAY_BUFFER, (GLsizeiptr)((size_t)LOTE_MAX_QUADS * 6u * sizeof *ix), ix, GL_STATIC_DRAW);
   glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, 0);
   free(ix);
-  loteUTela = glGetUniformLocation(loteProg, "uTela");
+  loteProg = p;
+  loteUTela = glGetUniformLocation(p, "uTela");
+  glUseProgram(p);
+  for (i = 0; i < LOTE_UNIDADES; i++) {
+    char nome[8];
+    GLint u;
+    snprintf(nome, sizeof nome, "uT%d", i);
+    u = glGetUniformLocation(p, nome);
+    if (u >= 0) glUniform1i(u, i);
+  }
+  progAtual = -1;
   loteFalhou = 0;
   return 1;
 }
 
-static void mascaraEncerrar(void);
 static void gfx_lote_encerrar(void) {
-  mascaraEncerrar();
   if (loteProg) glDeleteProgram(loteProg);
   if (loteVbo) glDeleteBuffers(1, &loteVbo);
   if (loteIbo) glDeleteBuffers(1, &loteIbo);
@@ -2995,7 +2984,7 @@ int gfx_lote_carregar(const GfxLoteQuad *q, int n, unsigned versao) {
         float ax = (float)(k & 1), ay = (float)(k >> 1), *w = v + k * LOTE_FLOATS;
         w[0] = r.x + ax * r.w; w[1] = r.y + ay * r.h;
         w[2] = ax ? q[i].u1 : q[i].u0; w[3] = ay ? q[i].v1 : q[i].v0;
-        w[4] = cr; w[5] = cg; w[6] = cb; w[7] = ca; w[8] = q[i].pag; w[9] = q[i].modo;
+        w[4] = cr; w[5] = cg; w[6] = cb; w[7] = ca; w[8] = q[i].pag;
       }
       if (r.x < x0) x0 = r.x;
       if (r.y < y0) y0 = r.y;
@@ -3018,28 +3007,11 @@ static void lotePonteiros(size_t off) {
   glVertexAttribPointer(0, 2, GL_FLOAT, GL_FALSE, passo, (const void *)off);
   glVertexAttribPointer(1, 2, GL_FLOAT, GL_FALSE, passo, (const void *)(off + 8));
   glVertexAttribPointer(2, 4, GL_FLOAT, GL_FALSE, passo, (const void *)(off + 16));
-  glVertexAttribPointer(3, 2, GL_FLOAT, GL_FALSE, passo, (const void *)(off + 32));
-}
-
-/* Pages on units 1.. first, unit 0 last: it stays the active unit, as gfx_rect expects. */
-static void lotePaginas(const GLuint *tex, int nTex) {
-  int u;
-  for (u = nTex - 1; u >= 0; u--) {
-    glActiveTexture(GL_TEXTURE0 + (GLenum)u);
-    glBindTexture(GL_TEXTURE_2D, tex[u]);
-    gfx_n_bind++;
-  }
-  texAtual = tex[0];
-}
-/* Units 1.. let go of the pages (gfx_rect binds units 1-2 only for its own
- * passes and expects nothing else there). */
-static void loteSoltarPaginas(int nTex) {
-  int u;
-  for (u = 1; u < nTex; u++) { glActiveTexture(GL_TEXTURE0 + (GLenum)u); glBindTexture(GL_TEXTURE_2D, 0); }
-  if (nTex > 1) glActiveTexture(GL_TEXTURE0);
+  glVertexAttribPointer(3, 1, GL_FLOAT, GL_FALSE, passo, (const void *)(off + 32));
 }
 
 void gfx_lote_desenhar(const GLuint *tex, int nTex, int primeiro, int n) {
+  int u;
   if (!loteOk || !tex || nTex <= 0 || nTex > LOTE_UNIDADES || n <= 0 || primeiro < 0 || primeiro + n > loteN) return;
   if (gfx_opacidade_grupo <= 0.0f) return;
   if (gfx_modos_desligados && ((gfx_modos_desligados >> (unsigned)GFX_MARCA) & 1ull)) return;
@@ -3051,7 +3023,13 @@ void gfx_lote_desenhar(const GLuint *tex, int nTex, int primeiro, int n) {
   vidroDesenho(loteCaixa, tex[0], GFX_MARCA, (float)(loteVersao & 0xFFFu), 0, 0, 0, 1, 1, 1, 1);
   if (progAtual != -2) { glUseProgram(loteProg); progAtual = -2; gfx_n_prog++; }
   if (loteUTela >= 0) glUniform2f(loteUTela, uTelaW, uTelaH);
-  lotePaginas(tex, nTex);
+  /* Pages on units 1.. first, unit 0 last: it stays the active unit, as gfx_rect expects. */
+  for (u = nTex - 1; u >= 0; u--) {
+    glActiveTexture(GL_TEXTURE0 + (GLenum)u);
+    glBindTexture(GL_TEXTURE_2D, tex[u]);
+    gfx_n_bind++;
+  }
+  texAtual = tex[0];
   glBindBuffer(GL_ARRAY_BUFFER, loteVbo);
   glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, loteIbo);
   glEnableVertexAttribArray(1);
@@ -3072,238 +3050,13 @@ void gfx_lote_desenhar(const GLuint *tex, int nTex, int primeiro, int n) {
   glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, 0);
   glBindBuffer(GL_ARRAY_BUFFER, quadVbo);
   glVertexAttribPointer(0, 2, GL_FLOAT, GL_FALSE, 0, (const void *)0);
-  loteSoltarPaginas(nTex);
+  /* Units 1.. let go of the pages (gfx_rect binds units 1-2 only for its own
+   * passes and expects nothing else there). */
+  for (u = 1; u < nTex; u++) { glActiveTexture(GL_TEXTURE0 + (GLenum)u); glBindTexture(GL_TEXTURE_2D, 0); }
+  if (nTex > 1) glActiveTexture(GL_TEXTURE0);
   ambIntacta = 0;
 }
 
-/* ===== GPU subtitles: run masks from distance fields (02/12/2026) =========
- * A GPU run (libass ass_nv_image_gpu) is drawn into an RGBA8 page of masks:
- * red = fill coverage, green = border coverage, both libass's saturating sum
- * over the run's glyphs (additive blending clamps at 1, like add_bitmaps).
- * Each glyph is one quad: its signed distance field (an alpha atlas page,
- * value 0.5 on the outline, inside > 0.5) mapped by the glyph's matrix. The
- * distance in screen pixels is the field's value over its screen gradient
- * (dFdx/dFdy: needs OES_standard_derivatives), so any 2D transform
- * (scale, rotation, shear) keeps edges one pixel wide. Coverage: a box
- * filter of one pixel when sharp, a gaussian (logistic fit) of the libass
- * blur's variance plus the pixel's (1/12) when blurred (\be, small \blur). */
-static const char *MASC_VS =
-  NV_GLSL_PREFIXO
-  "attribute vec2 aPos;\n"
-  "attribute vec2 aUv;\n"
-  "attribute vec4 aPar;\n"
-  "attribute float aPag;\n"
-  "uniform float uLado;\n"
-  "varying highp vec2 vUv;\n"
-  "varying vec4 vPar;\n"
-  "varying float vPag;\n"
-  "void main(){\n"
-  "  vUv = aUv; vPar = aPar; vPag = aPag;\n"
-  "  gl_Position = vec4(aPos / uLado * 2.0 - 1.0, 0.0, 1.0);\n"
-  "}\n";
-static const char *MASC_FS =
-  "#extension GL_OES_standard_derivatives : enable\n"
-  NV_GLSL_PREFIXO
-  "#ifdef GL_FRAGMENT_PRECISION_HIGH\n#define NV_HP highp\n#else\n#define NV_HP mediump\n#endif\n"
-  "varying NV_HP vec2 vUv;\n"
-  "varying NV_HP vec4 vPar;\n"   /* x: texels per unit of field value, y: border px, z: fill variance, w: border variance */
-  "varying float vPag;\n"
-  "uniform sampler2D uT0, uT1, uT2, uT3, uT4, uT5, uT6, uT7;\n"
-  /* The field's distance at uv, in texels (> 0 outside). */
-  "NV_HP float campo(NV_HP vec2 uv){\n"
-  "  NV_HP float v;\n"
-  "  if (vPag < 3.5) {\n"
-  "    if (vPag < 1.5) v = vPag < 0.5 ? texture2D(uT0, uv).a : texture2D(uT1, uv).a;\n"
-  "    else v = vPag < 2.5 ? texture2D(uT2, uv).a : texture2D(uT3, uv).a;\n"
-  "  } else {\n"
-  "    if (vPag < 5.5) v = vPag < 4.5 ? texture2D(uT4, uv).a : texture2D(uT5, uv).a;\n"
-  "    else v = vPag < 6.5 ? texture2D(uT6, uv).a : texture2D(uT7, uv).a;\n"
-  "  }\n"
-  "  return (0.50196 - v) * vPar.x;\n"
-  "}\n"
-  /* Coverage of one pixel. Sharp (no blur): four sub-samples, each a box of
-   * half a pixel, so a stroke thinner than a pixel (Apothecary's flower
-   * vines) keeps the partial coverage libass's exact rasterizer gives it.
-   * Blurred: one sample of the gaussian (logistic fit) of the blur's
-   * variance plus the pixel's own 1/12. */
-  "NV_HP float cob(NV_HP vec4 d, NV_HP float dc, NV_HP float s2){\n"
-  "  if (s2 < 0.01) {\n"
-  "    NV_HP vec4 c = clamp(0.5 - 2.0 * d, 0.0, 1.0);\n"
-  "    return 0.25 * (c.x + c.y + c.z + c.w);\n"
-  "  }\n"
-  "  return 1.0 / (1.0 + exp(1.702 * dc / sqrt(s2 + 0.0833)));\n"
-  "}\n"
-  "void main(){\n"
-  "  NV_HP vec2 du = dFdx(vUv) * 0.25, dv = dFdy(vUv) * 0.25;\n"
-  "  NV_HP vec4 d = vec4(campo(vUv - du - dv), campo(vUv + du - dv), campo(vUv - du + dv), campo(vUv + du + dv));\n"
-  "  NV_HP float dc = 0.25 * (d.x + d.y + d.z + d.w);\n"
-  "  NV_HP float g = max(length(vec2(dFdx(dc), dFdy(dc))), 1e-4);\n"   /* texels per screen pixel */
-  "  NV_HP vec4 px = d / g;\n"
-  "  NV_HP float pc = dc / g;\n"
-  "  gl_FragColor = vec4(cob(px, pc, vPar.z), cob(px - vPar.y, pc - vPar.y, vPar.w), 0.0, 0.0);\n"
-  "}\n";
-#define MASC_FLOATS 9   /* x, y, u, v, scale, border, fill variance, border variance, page */
-static GLuint mascProg, mascVbo;
-static GLint mascULado = -1;
-static int mascFalhou;
-static const char *mascMotivo;
-static float *mascVert; static int mascVertCap;
-
-static int mascMontar(void) {
-  static const char *const A[] = { "aPos", "aUv", "aPar", "aPag" };
-  const char *ext;
-  if (mascProg) return 1;
-  if (mascFalhou) return 0;
-  mascFalhou = 1;
-  if (!loteMontar()) { mascMotivo = "no batched draw"; return 0; }
-  ext = (const char *)glGetString(GL_EXTENSIONS);
-  if (!ext || !strstr(ext, "GL_OES_standard_derivatives")) { mascMotivo = "no GL_OES_standard_derivatives"; return 0; }
-  { const char *ver = (const char *)glGetString(GL_VERSION);
-    int es3 = ver && strstr(ver, "OpenGL ES 3");
-    if (!es3 && !strstr(ext, "GL_OES_rgb8_rgba8") && !strstr(ext, "GL_ARM_rgba8")) { mascMotivo = "RGBA8 is not renderable"; return 0; } }
-  mascProg = loteLigar(MASC_VS, MASC_FS, A, 4, "mascara");
-  if (!mascProg) { mascMotivo = "mask shader did not link"; return 0; }
-  mascULado = glGetUniformLocation(mascProg, "uLado");
-  glGenBuffers(1, &mascVbo);
-  if (!mascVbo) { glDeleteProgram(mascProg); mascProg = 0; mascMotivo = "no vertex buffer"; return 0; }
-  mascFalhou = 0; mascMotivo = NULL;
-  return 1;
-}
-static void mascaraEncerrar(void) {
-  if (mascProg) glDeleteProgram(mascProg);
-  if (mascVbo) glDeleteBuffers(1, &mascVbo);
-  mascProg = mascVbo = 0; mascFalhou = 0; mascMotivo = NULL;
-  free(mascVert); mascVert = NULL; mascVertCap = 0;
-}
-
-const char *gfx_mascara_motivo(void) {
-  if (mascMontar()) return NULL;
-  return mascMotivo ? mascMotivo : "unavailable";
-}
-
-/* A mask page: two channels (fill, border) are all it needs, so RG8 (2 bytes
- * a pixel, GL_EXT_texture_rg: Mali has it) when the driver can render to it,
- * else RGBA8. The shaders read .r and .g either way. */
-#ifndef GL_RG_EXT
-#define GL_RG_EXT 0x8227
-#endif
-static int mascBpp = 4;   /* bytes per pixel of the pages made last */
-static int mascRgFalhou;
-static int mascaraPaginaFmt(int lado, GLuint *tex, GLuint *fbo, GLenum fmt) {
-  GLint fboAnt = 0;
-  GLenum st;
-  *tex = *fbo = 0;
-  while (glGetError() != GL_NO_ERROR) {}
-  glGenTextures(1, tex);
-  if (!*tex) return 0;
-  glBindTexture(GL_TEXTURE_2D, *tex);
-  glTexImage2D(GL_TEXTURE_2D, 0, (GLint)fmt, lado, lado, 0, fmt, GL_UNSIGNED_BYTE, NULL);
-  glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
-  glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
-  glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
-  glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
-  gfx_tex_esquecer(0);
-  if (glGetError() != GL_NO_ERROR) { gfx_mascara_liberar(*tex, 0); *tex = 0; return 0; }
-  glGetIntegerv(GL_FRAMEBUFFER_BINDING, &fboAnt);
-  glGenFramebuffers(1, fbo);
-  glBindFramebuffer(GL_FRAMEBUFFER, *fbo);
-  glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, *tex, 0);
-  st = glCheckFramebufferStatus(GL_FRAMEBUFFER);
-  glBindFramebuffer(GL_FRAMEBUFFER, (GLuint)fboAnt);
-  if (st != GL_FRAMEBUFFER_COMPLETE) {
-    printf("gfx mascara: page %dx%d %s framebuffer status 0x%x\n", lado, lado, fmt == GL_RG_EXT ? "RG8" : "RGBA8", (unsigned)st);
-    gfx_mascara_liberar(*tex, *fbo); *tex = *fbo = 0;
-    return 0;
-  }
-  return 1;
-}
-int gfx_mascara_pagina(int lado, GLuint *tex, GLuint *fbo) {
-  const char *ext = (const char *)glGetString(GL_EXTENSIONS);
-  if (!mascRgFalhou && ext && strstr(ext, "GL_EXT_texture_rg")) {
-    if (mascaraPaginaFmt(lado, tex, fbo, GL_RG_EXT)) { mascBpp = 2; return 1; }
-    mascRgFalhou = 1;   /* not renderable here: RGBA8 from now on */
-  }
-  if (!mascaraPaginaFmt(lado, tex, fbo, GL_RGBA)) return 0;
-  mascBpp = 4;
-  return 1;
-}
-int gfx_mascara_bpp(void) { return mascBpp; }
-void gfx_mascara_liberar(GLuint tex, GLuint fbo) {
-  if (fbo) glDeleteFramebuffers(1, &fbo);
-  if (tex) { gfx_tex_esquecer(tex); glDeleteTextures(1, &tex); }
-}
-
-int gfx_mascara_desenhar(GLuint fbo, int lado, const int *limpar, int nLimpar,
-                         const GfxMascaraQuad *q, int n, const GLuint *sdfTex, int nTex) {
-  GLint fboAnt = 0, vp[4], sc[4], bsrc = 0, bdst = 0, basrc = 0, badst = 0;
-  GLfloat cc[4];
-  GLboolean scOn, blOn;
-  int i, k, feito = 0;
-  if (!mascMontar() || nTex <= 0 || nTex > LOTE_UNIDADES) return 0;
-  if (n > mascVertCap) {
-    float *nv = (float *)realloc(mascVert, (size_t)n * 4u * MASC_FLOATS * sizeof *nv);
-    if (!nv) return 0;
-    mascVert = nv; mascVertCap = n;
-  }
-  for (i = 0; i < n; i++)
-    for (k = 0; k < 4; k++) {
-      float *w = mascVert + ((size_t)i * 4u + (size_t)k) * MASC_FLOATS;
-      w[0] = q[i].x[k]; w[1] = q[i].y[k]; w[2] = q[i].u[k]; w[3] = q[i].v[k];
-      w[4] = q[i].escala; w[5] = q[i].borda; w[6] = q[i].s2f; w[7] = q[i].s2b; w[8] = q[i].pag;
-    }
-  /* Everything gfx expects comes back as it was. */
-  glGetIntegerv(GL_FRAMEBUFFER_BINDING, &fboAnt);
-  glGetIntegerv(GL_VIEWPORT, vp);
-  glGetIntegerv(GL_SCISSOR_BOX, sc);
-  glGetIntegerv(GL_BLEND_SRC_RGB, &bsrc); glGetIntegerv(GL_BLEND_DST_RGB, &bdst);
-  glGetIntegerv(GL_BLEND_SRC_ALPHA, &basrc); glGetIntegerv(GL_BLEND_DST_ALPHA, &badst);
-  glGetFloatv(GL_COLOR_CLEAR_VALUE, cc);
-  scOn = glIsEnabled(GL_SCISSOR_TEST); blOn = glIsEnabled(GL_BLEND);
-  glBindFramebuffer(GL_FRAMEBUFFER, fbo);
-  glViewport(0, 0, lado, lado);
-  glEnable(GL_SCISSOR_TEST);
-  glClearColor(0.0f, 0.0f, 0.0f, 0.0f);
-  for (i = 0; i < nLimpar; i++) {
-    glScissor(limpar[i * 4], limpar[i * 4 + 1], limpar[i * 4 + 2], limpar[i * 4 + 3]);
-    glClear(GL_COLOR_BUFFER_BIT);
-  }
-  glDisable(GL_SCISSOR_TEST);
-  if (n > 0) {
-    glEnable(GL_BLEND);
-    glBlendFuncSeparate(GL_ONE, GL_ONE, GL_ONE, GL_ONE);
-    glUseProgram(mascProg); progAtual = -3; gfx_n_prog++;
-    if (mascULado >= 0) glUniform1f(mascULado, (float)lado);
-    lotePaginas(sdfTex, nTex);
-    glBindBuffer(GL_ARRAY_BUFFER, mascVbo);
-    glBufferData(GL_ARRAY_BUFFER, (GLsizeiptr)((size_t)n * 4u * MASC_FLOATS * sizeof(float)), mascVert, GL_STREAM_DRAW);
-    glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, loteIbo);
-    glEnableVertexAttribArray(1); glEnableVertexAttribArray(2); glEnableVertexAttribArray(3);
-    while (feito < n) {
-      int m = n - feito > LOTE_MAX_QUADS ? LOTE_MAX_QUADS : n - feito;
-      size_t off = (size_t)feito * 4u * MASC_FLOATS * sizeof(float);
-      const GLsizei passo = MASC_FLOATS * (GLsizei)sizeof(float);
-      glVertexAttribPointer(0, 2, GL_FLOAT, GL_FALSE, passo, (const void *)off);
-      glVertexAttribPointer(1, 2, GL_FLOAT, GL_FALSE, passo, (const void *)(off + 8));
-      glVertexAttribPointer(2, 4, GL_FLOAT, GL_FALSE, passo, (const void *)(off + 16));
-      glVertexAttribPointer(3, 1, GL_FLOAT, GL_FALSE, passo, (const void *)(off + 32));
-      glDrawElements(GL_TRIANGLES, m * 6, GL_UNSIGNED_SHORT, (const void *)0);
-      feito += m;
-    }
-    glDisableVertexAttribArray(1); glDisableVertexAttribArray(2); glDisableVertexAttribArray(3);
-    glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, 0);
-    glBindBuffer(GL_ARRAY_BUFFER, quadVbo);
-    glVertexAttribPointer(0, 2, GL_FLOAT, GL_FALSE, 0, (const void *)0);
-    loteSoltarPaginas(nTex);
-    glBlendFuncSeparate((GLenum)bsrc, (GLenum)bdst, (GLenum)basrc, (GLenum)badst);
-    if (!blOn) glDisable(GL_BLEND);
-  }
-  glBindFramebuffer(GL_FRAMEBUFFER, (GLuint)fboAnt);
-  glViewport(vp[0], vp[1], vp[2], vp[3]);
-  glScissor(sc[0], sc[1], sc[2], sc[3]);
-  if (scOn) glEnable(GL_SCISSOR_TEST);
-  glClearColor(cc[0], cc[1], cc[2], cc[3]);
-  return 1;
-}
 
 void gfx_cor(GfxRect r, float raio, float cr, float cg, float cb, float ca) {
   gfx_rect(r, 0, GFX_COR, 0, 0, 0, raio, cr, cg, cb, ca);

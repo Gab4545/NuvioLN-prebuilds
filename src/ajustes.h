@@ -657,7 +657,6 @@ int         ajustes_op_definir(int op, int v);  // saved and applied like Settin
 int         ajustes_op_n(int op);               // how many choices
 void        ajustes_leg2_restaurar(void);
 int   ajustes_trailer_zoom_tpk(void);        // #241: 1 = experimental trailer zoom on the native .tpk (local, default off)
-int   ajustes_legendas_gpu(void);            // GPU subtitles (Settings > Language and subtitles): 1 = on; applied per ASS track (assrender AP_GPU)
 int   ajustes_teclado_na_tela(void);         // times the Teclado option is on the Ajustes list (0 = hidden here)
 int   ajustes_teclado_android(void);          // Android keyboard: 0 automatic, 1 app grid, 2 system IME (local)
 int   ajustes_mic_busca(void);               // Samsung (.tpk/.wgt) search mic button: 0 automatic, 1 on, 2 off (local)

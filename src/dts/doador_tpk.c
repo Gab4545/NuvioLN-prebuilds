@@ -11,6 +11,10 @@
 #include <stdarg.h>
 #include <math.h>
 
+// Android with the mini-FFmpeg (every APK): dts/doador_android.c is the whole
+// doador_tpk.h API, the pure helpers below included. Nothing here then.
+#if !(defined(NV_ANDROID) && defined(NV_MINI_FFMPEG))
+
 // ---- which audio the match compares (pure, doador_tpk.h) ----------------------
 static int mcCasa(int (*casa)(const char *, const char *), const char *a, const char *b) {
   if (!a[0] || !b[0]) return 0;
@@ -3116,3 +3120,4 @@ void doa_log(void) {
   soltar(s);
 }
 #endif
+#endif   /* !(NV_ANDROID && NV_MINI_FFMPEG) */

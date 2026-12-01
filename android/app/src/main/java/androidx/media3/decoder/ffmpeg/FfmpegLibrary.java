@@ -17,6 +17,7 @@ package androidx.media3.decoder.ffmpeg;
 
 import androidx.annotation.Nullable;
 import androidx.media3.common.C;
+import androidx.media3.common.Format;
 import androidx.media3.common.MediaLibraryInfo;
 import androidx.media3.common.MimeTypes;
 import androidx.media3.common.util.LibraryLoader;
@@ -122,6 +123,61 @@ public final class FfmpegLibrary {
     } catch (UnsatisfiedLinkError e) {
       // A JNI library from before the encoder check.
       return false;
+    }
+  }
+
+  /**
+   * Returns whether the underlying library decodes {@code format}: {@link #supportsFormat(String)}
+   * plus raw PCM, whose decoder depends on the sample encoding (a donor stream that switches to the
+   * file's own PCM track).
+   */
+  public static boolean supportsFormat(Format format) {
+    if (!isAvailable()) {
+      return false;
+    }
+    @Nullable String codecName = getCodecName(format);
+    if (codecName == null) {
+      return false;
+    }
+    if (!ffmpegHasDecoder(codecName)) {
+      Log.w(TAG, "No " + codecName + " decoder available. Check the FFmpeg build configuration.");
+      return false;
+    }
+    return true;
+  }
+
+  /**
+   * Returns the name of the FFmpeg decoder for {@code format}, including raw PCM by its encoding,
+   * or {@code null} if it's unsupported.
+   */
+  @Nullable
+  /* package */ static String getCodecName(Format format) {
+    @Nullable String mimeType = format.sampleMimeType;
+    if (mimeType == null) {
+      return null;
+    }
+    if (!MimeTypes.AUDIO_RAW.equals(mimeType)) {
+      return getCodecName(mimeType);
+    }
+    switch (format.pcmEncoding) {
+      case C.ENCODING_PCM_8BIT:
+        return "pcm_u8";
+      case C.ENCODING_PCM_16BIT:
+        return "pcm_s16le";
+      case C.ENCODING_PCM_24BIT:
+        return "pcm_s24le";
+      case C.ENCODING_PCM_32BIT:
+        return "pcm_s32le";
+      case C.ENCODING_PCM_FLOAT:
+        return "pcm_f32le";
+      case C.ENCODING_PCM_16BIT_BIG_ENDIAN:
+        return "pcm_s16be";
+      case C.ENCODING_PCM_24BIT_BIG_ENDIAN:
+        return "pcm_s24be";
+      case C.ENCODING_PCM_32BIT_BIG_ENDIAN:
+        return "pcm_s32be";
+      default:
+        return null;
     }
   }
 

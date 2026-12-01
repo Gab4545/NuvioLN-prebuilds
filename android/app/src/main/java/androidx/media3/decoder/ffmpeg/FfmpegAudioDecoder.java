@@ -65,6 +65,9 @@ import java.util.List;
   @Nullable private final byte[] extraData;
   private final @C.Encoding int outputEncoding;
   private final boolean fillGaps;
+  // Where the output stands on the input timeline (fillGaps only), for the next decoder of the
+  // same stream after a codec switch. Written on the decode thread.
+  private volatile long expectedTimeUs = C.TIME_UNSET;
   @Nullable private final Runnable onCoreFallback;
   private boolean coreFallbackReported;
   private volatile int userCenterMixLevelDb;
@@ -140,7 +143,7 @@ import java.util.List;
       throw new FfmpegDecoderException("Failed to load decoder native libraries.");
     }
     checkNotNull(format.sampleMimeType);
-    codecName = checkNotNull(FfmpegLibrary.getCodecName(format.sampleMimeType));
+    codecName = checkNotNull(FfmpegLibrary.getCodecName(format));
     extraData = getExtraData(format.sampleMimeType, format.initializationData);
     this.outputEncoding = outputEncoding;
     this.fillGaps = fillGaps;
@@ -199,6 +202,7 @@ import java.util.List;
   protected FfmpegDecoderException decode(
       DecoderInputBuffer inputBuffer, SimpleDecoderOutputBuffer outputBuffer, boolean reset) {
     if (reset) {
+      expectedTimeUs = C.TIME_UNSET;
       nativeContext = ffmpegReset(nativeContext, extraData);
       if (nativeContext == 0) {
         return new FfmpegDecoderException("Error resetting (see logcat).");
@@ -219,6 +223,9 @@ import java.util.List;
             downmixNormalizationEnabled,
             lfeMixLevel,
             inputBuffer.timeUs);
+    if (fillGaps) {
+      expectedTimeUs = ffmpegGetExpectedTimeUs(nativeContext);
+    }
     if (onCoreFallback != null && !coreFallbackReported
         && (ffmpegGetState(nativeContext) & STATE_CORE_FALLBACK) != 0) {
       coreFallbackReported = true;
@@ -264,6 +271,30 @@ import java.util.List;
       }
     }
     return null;
+  }
+
+  /**
+   * Where this decoder's output stands on the input timeline ({@code fillGaps} only), or {@link
+   * C#TIME_UNSET}: a codec switch mid-stream hands it to the next decoder ({@link #setGapBase}).
+   */
+  public long getExpectedTimeUs() {
+    return expectedTimeUs;
+  }
+
+  /** Invalidates {@link #getExpectedTimeUs} (a seek: the next buffer starts a new base). */
+  public void clearExpectedTime() {
+    expectedTimeUs = C.TIME_UNSET;
+  }
+
+  /**
+   * Continues the gap check from {@code timeUs} (the previous decoder's {@link
+   * #getExpectedTimeUs}), so the hole before this decoder's first buffer becomes silence too. Call
+   * before queueing input.
+   */
+  public void setGapBase(long timeUs) {
+    if (fillGaps && timeUs != C.TIME_UNSET && nativeContext != 0) {
+      ffmpegSetGapBase(nativeContext, timeUs);
+    }
   }
 
   // Called from native code
@@ -460,6 +491,10 @@ import java.util.List;
   private native int ffmpegGetState(long context);
 
   private native long ffmpegGetOutputTimeUs(long context);
+
+  private native long ffmpegGetExpectedTimeUs(long context);
+
+  private native void ffmpegSetGapBase(long context, long timeUs);
 
   private native int ffmpegGetSampleRate(long context);
 

@@ -53,7 +53,7 @@ if [ ! -d "$FF" ]; then
 fi
 # Os decoders de antes (Jellyfin) e os do NuvioTV; AC3/E-AC3 para reencodar.
 DECODERS=(flac alac pcm_mulaw pcm_alaw mp3 aac ac3 eac3 dca mlp truehd
-  opus vorbis pcm_s16le pcm_s24le pcm_s32le pcm_f32le)
+  opus vorbis pcm_u8 pcm_s16le pcm_s24le pcm_s32le pcm_f32le pcm_s16be pcm_s24be pcm_s32be)
 COMUM=(--target-os=android --enable-static --disable-shared --disable-doc
   --disable-programs --disable-everything --disable-avdevice --disable-avformat
   --disable-swscale --disable-postproc --disable-avfilter --disable-symver
@@ -73,6 +73,8 @@ SIMBOLOS=(JNI_OnLoad
   Java_androidx_media3_decoder_ffmpeg_FfmpegAudioDecoder_ffmpegGetSampleRate
   Java_androidx_media3_decoder_ffmpeg_FfmpegAudioDecoder_ffmpegGetState
   Java_androidx_media3_decoder_ffmpeg_FfmpegAudioDecoder_ffmpegGetOutputTimeUs
+  Java_androidx_media3_decoder_ffmpeg_FfmpegAudioDecoder_ffmpegGetExpectedTimeUs
+  Java_androidx_media3_decoder_ffmpeg_FfmpegAudioDecoder_ffmpegSetGapBase
   Java_androidx_media3_decoder_ffmpeg_FfmpegAudioDecoder_ffmpegReset
   Java_androidx_media3_decoder_ffmpeg_FfmpegAudioDecoder_ffmpegRelease)
 AAR_ARGS=("$SAIDA" "$EST/lib")

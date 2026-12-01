@@ -164,6 +164,9 @@ struct DecoderContext {
   // Donor gaps.
   bool fill_gaps;
   bool gap_base_set;
+  // The base came from the previous decoder (a codec switch mid-stream): the
+  // first buffer's gap is filled once its output rate is known.
+  bool gap_pending;
   int64_t gap_base_us;
   int64_t fed_frames;
   int64_t emitted_frames;
@@ -419,6 +422,28 @@ AUDIO_DECODER_FUNC(jlong, ffmpegGetOutputTimeUs, jlong context) {
                  : (jlong)TIME_UNSET;
 }
 
+// Where the output stands on the input timeline (donor gaps), or TIME_UNSET:
+// the next decoder of the same stream starts its gap check there.
+AUDIO_DECODER_FUNC(jlong, ffmpegGetExpectedTimeUs, jlong context) {
+  DecoderContext* c = (DecoderContext*)context;
+  if (!c || !c->fill_gaps || !c->gap_base_set || c->out_rate <= 0) {
+    return (jlong)TIME_UNSET;
+  }
+  return (jlong)(c->gap_base_us + c->fed_frames * 1000000LL / c->out_rate);
+}
+
+// A codec switch mid-stream: carry on from the previous decoder's end, so the
+// first buffer's gap becomes silence too.
+AUDIO_DECODER_FUNC(void, ffmpegSetGapBase, jlong context, jlong timeUs) {
+  DecoderContext* c = (DecoderContext*)context;
+  if (!c || !c->fill_gaps || timeUs == TIME_UNSET) return;
+  c->gap_base_set = true;
+  c->gap_pending = false;
+  c->gap_base_us = timeUs;
+  c->fed_frames = 0;
+  c->emitted_frames = 0;
+}
+
 AUDIO_DECODER_FUNC(jlong, ffmpegReset, jlong jContext, jbyteArray extraData) {
   (void)extraData;  // The context keeps its own copy.
   DecoderContext* decoderContext = (DecoderContext*)jContext;
@@ -479,7 +504,8 @@ bool openCodec(DecoderContext* decoderContext) {
            decoderContext->extra_data_size);
     codecContext->extradata_size = decoderContext->extra_data_size;
   }
-  if (codec->id == AV_CODEC_ID_PCM_MULAW || codec->id == AV_CODEC_ID_PCM_ALAW) {
+  if (codec->id >= AV_CODEC_ID_FIRST_AUDIO && codec->id < AV_CODEC_ID_ADPCM_IMA_QT) {
+    // PCM (mu-law, A-law and raw): the stream carries no rate or layout.
     codecContext->sample_rate = decoderContext->raw_sample_rate;
     av_channel_layout_default(&codecContext->ch_layout,
                               decoderContext->raw_channel_count);
@@ -674,6 +700,31 @@ static int writeSilence(DecoderContext* c, int64_t frames, OutputCursor* out,
   return 0;
 }
 
+/** The output rate and channels are known (and the encoder, when encoding). */
+static bool gapReady(DecoderContext* c) {
+  return c->out_rate > 0 && outputChannels(c) > 0 &&
+         (c->encode_codec == ENCODE_NONE || c->encoder_initialized);
+}
+
+/**
+ * Silence from where the output stands up to {@code timeUs}, when the gap is
+ * 40 ms to 30 min. Past the per-call cap, *discard tells the caller to drop
+ * this buffer's own audio while the silence catches up.
+ */
+static int fillGap(DecoderContext* c, int64_t timeUs, OutputCursor* out,
+                   const GrowOutputBufferCallback& growBuffer, bool* discard) {
+  int64_t expectedUs = c->gap_base_us + c->fed_frames * 1000000LL / c->out_rate;
+  int64_t gapUs = timeUs - expectedUs;
+  if (gapUs <= GAP_MIN_US || gapUs >= GAP_MAX_US) return 0;
+  int64_t capUs = c->encode_codec != ENCODE_NONE ? SILENCE_CAP_ENCODED_US
+                                                 : SILENCE_CAP_PCM_US;
+  int64_t fillUs = gapUs < capUs ? gapUs : capUs;
+  int result = writeSilence(c, fillUs * c->out_rate / 1000000LL, out, growBuffer);
+  if (result < 0) return result;
+  *discard = gapUs > capUs;
+  return 0;
+}
+
 /** DTS full decode failed: reopen core-only and carry on (logged once). */
 static bool fallBackToCore(DecoderContext* c) {
   if (!isDts(c) || c->core_only) return false;
@@ -700,22 +751,11 @@ int decodePacket(DecoderContext* decoderContext, AVPacket* packet,
       decoderContext->fed_frames = 0;
       decoderContext->emitted_frames = 0;
       emittedBefore = 0;
-    } else if (decoderContext->out_rate > 0 && outputChannels(decoderContext) > 0) {
-      int64_t expectedUs =
-          decoderContext->gap_base_us +
-          decoderContext->fed_frames * 1000000LL / decoderContext->out_rate;
-      int64_t gapUs = timeUs - expectedUs;
-      if (gapUs > GAP_MIN_US && gapUs < GAP_MAX_US) {
-        int64_t capUs = decoderContext->encode_codec != ENCODE_NONE
-                            ? SILENCE_CAP_ENCODED_US
-                            : SILENCE_CAP_PCM_US;
-        int64_t fillUs = gapUs < capUs ? gapUs : capUs;
-        int result = writeSilence(
-            decoderContext, fillUs * decoderContext->out_rate / 1000000LL, out,
-            growBuffer);
-        if (result < 0) return result;
-        discard = gapUs > capUs;
-      }
+    } else if (gapReady(decoderContext)) {
+      int result = fillGap(decoderContext, timeUs, out, growBuffer, &discard);
+      if (result < 0) return result;
+    } else {
+      decoderContext->gap_pending = true;
     }
   }
 
@@ -759,6 +799,16 @@ int decodePacket(DecoderContext* decoderContext, AVPacket* packet,
     }
     int sampleRate =
         frame->sample_rate > 0 ? frame->sample_rate : codecContext->sample_rate;
+    if (decoderContext->gap_pending && gapReady(decoderContext)) {
+      // The first buffer after a codec switch: its gap from the previous
+      // decoder's end, now that the output rate is known.
+      decoderContext->gap_pending = false;
+      result = fillGap(decoderContext, timeUs, out, growBuffer, &discard);
+      if (result < 0) {
+        av_frame_free(&frame);
+        return result;
+      }
+    }
     if (discard) {
       av_frame_free(&frame);
       codecContext->sample_rate = sampleRate;
@@ -972,11 +1022,12 @@ int configureResampler(DecoderContext* decoderContext, AVFrame* frame,
     decoderContext->encoder_initialized = true;
   }
 
-  // Donor speed: the input is declared at rate*ratio, so the output plays
-  // 1/ratio as long and the pitch follows (Tizen's ppm handling).
+  // Donor speed: file time = ratio * donor time (DoaMapa's k), so the input
+  // is declared at rate/ratio and the output plays ratio times as long, pitch
+  // following (Tizen makes 48 kHz * k samples and takes them as 48 kHz).
   int swrInRate = inputSampleRate;
   if (fabs(decoderContext->resample_ratio - 1.0) > 1e-9) {
-    swrInRate = (int)lround(inputSampleRate * decoderContext->resample_ratio);
+    swrInRate = (int)lround(inputSampleRate / decoderContext->resample_ratio);
   }
 
   SwrContext* resampleContext = NULL;
@@ -1087,6 +1138,7 @@ void clearResampler(DecoderContext* decoderContext) {
 
 void resetGaps(DecoderContext* decoderContext) {
   decoderContext->gap_base_set = false;
+  decoderContext->gap_pending = false;
   decoderContext->gap_base_us = 0;
   decoderContext->fed_frames = 0;
   decoderContext->emitted_frames = 0;

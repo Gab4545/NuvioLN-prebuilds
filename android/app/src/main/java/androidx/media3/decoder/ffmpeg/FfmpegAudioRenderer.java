@@ -43,6 +43,7 @@ import androidx.media3.exoplayer.audio.AudioRendererEventListener;
 import androidx.media3.exoplayer.audio.AudioSink;
 import androidx.media3.exoplayer.audio.DecoderAudioRenderer;
 import androidx.media3.exoplayer.audio.DefaultAudioSink;
+import androidx.media3.exoplayer.source.MediaSource;
 import java.util.Locale;
 
 /**
@@ -50,8 +51,9 @@ import java.util.Locale;
  *
  * <p>Nuvio: the output of each track follows an {@link OutputPlan} from the app's {@link
  * OutputPolicy} (PCM 16-bit or float with the source's channels, AC3 5.1/2.0 or E-AC3 5.1
- * re-encoded in the JNI). Donor tracks ({@link Format#id} starting with {@code "doa:"}) are
- * resampled by the donor ratio and get silence for gaps while {@link #setDonorMode} is on.
+ * re-encoded in the JNI). Donor tracks ({@link Format#id} "doa:<id>", or "1:doa:<id>" once
+ * MergingMediaSource numbers them) are resampled by the donor ratio and get silence for gaps while
+ * {@link #setDonorMode} is on, across codec switches within the stream too.
  */
 @UnstableApi
 public final class FfmpegAudioRenderer extends DecoderAudioRenderer<FfmpegAudioDecoder> {
@@ -161,6 +163,11 @@ public final class FfmpegAudioRenderer extends DecoderAudioRenderer<FfmpegAudioD
   private volatile boolean rendererEnabled;
   private volatile boolean donorMode;
   private volatile double donorRatio = 1.0;
+  // Playback thread only: the enabled stream is a donor's (its formats at onStreamChanged), so a
+  // switch to the file's own codec in a "follow" stretch stays on the donor path; and whether the
+  // active decoder fills gaps (its end is the next decoder's gap base).
+  private boolean donorStream;
+  private boolean activeDecoderDonor;
 
   public FfmpegAudioRenderer() {
     this(/* eventHandler= */ null, /* eventListener= */ null);
@@ -219,21 +226,53 @@ public final class FfmpegAudioRenderer extends DecoderAudioRenderer<FfmpegAudioD
       rendererEnabled = false;
       activeDecoder = null;
       activePlan = null;
+      activeDecoderDonor = false;
+      donorStream = false;
     }
   }
 
-  /** Returns whether {@code format} is one of the donor's tracks. */
+  @Override
+  protected void onStreamChanged(
+      Format[] formats,
+      long startPositionUs,
+      long offsetUs,
+      MediaSource.MediaPeriodId mediaPeriodId)
+      throws ExoPlaybackException {
+    super.onStreamChanged(formats, startPositionUs, offsetUs, mediaPeriodId);
+    boolean donor = false;
+    for (Format format : formats) {
+      donor |= isDonorFormat(format);
+    }
+    donorStream = donor;
+  }
+
+  @Override
+  protected void onPositionReset(long positionUs, boolean joining) throws ExoPlaybackException {
+    super.onPositionReset(positionUs, joining);
+    // A seek starts a new gap base; the old one must not reach a decoder created next.
+    @Nullable FfmpegAudioDecoder decoder = activeDecoder;
+    if (decoder != null) {
+      decoder.clearExpectedTime();
+    }
+  }
+
+  /**
+   * Returns whether {@code format} is one of the donor's tracks: "doa:<id>" from the donor's
+   * extractor, "1:doa:<id>" in MergingMediaSource's track groups.
+   */
   public static boolean isDonorFormat(Format format) {
-    return format.id != null && format.id.startsWith(DONOR_ID_PREFIX);
+    @Nullable String id = format.id;
+    return id != null && (id.startsWith(DONOR_ID_PREFIX) || id.contains(":" + DONOR_ID_PREFIX));
   }
 
   /**
    * Donor knobs (CONTRACT section 3). While on, donor formats ({@link #isDonorFormat}) are always
    * decoded here (the app's platform renderer refuses them, see {@link #forcesFormat}), their PCM
-   * is resampled by {@code ratio} (the input plays as if its rate were {@code rate * ratio}, so the
-   * output lasts {@code 1 / ratio} as long and the pitch follows; 1 = none) and gaps of more than
-   * 40 ms (up to 30 min) between input timestamps become silence. Applies to decoders created
-   * after the call (a new ratio takes effect at the next format change or seek reset).
+   * is resampled by {@code ratio}, the donor map's k (file time = k * donor time: the output lasts
+   * {@code ratio} times as long and the pitch follows; 1 = none), and gaps of more than 40 ms (up
+   * to 30 min) between input timestamps become silence, also across a codec switch within the
+   * donor stream (any codec FFmpeg decodes, raw PCM included). Safe from the playback thread at
+   * any time; applies to decoders created after the call (the next format change or track).
    */
   public void setDonorMode(boolean on, double ratio) {
     donorRatio = ratio > 0.5 && ratio < 2.0 ? ratio : 1.0;
@@ -256,7 +295,11 @@ public final class FfmpegAudioRenderer extends DecoderAudioRenderer<FfmpegAudioD
     if (!FfmpegLibrary.isAvailable() || !MimeTypes.isAudio(mimeType)) {
       return C.FORMAT_UNSUPPORTED_TYPE;
     }
-    if (!FfmpegLibrary.supportsFormat(mimeType)) {
+    if (MimeTypes.AUDIO_RAW.equals(mimeType) && !isDonorFormat(format)) {
+      // Raw PCM only comes here inside a donor stream; the platform plays the file's own.
+      return C.FORMAT_UNSUPPORTED_SUBTYPE;
+    }
+    if (!FfmpegLibrary.supportsFormat(format)) {
       return C.FORMAT_UNSUPPORTED_SUBTYPE;
     }
     if (format.channelCount <= 0 || format.sampleRate <= 0) {
@@ -303,7 +346,14 @@ public final class FfmpegAudioRenderer extends DecoderAudioRenderer<FfmpegAudioD
         outputLayoutName = channels == 2 ? "stereo" : channels == 8 ? "7.1" : null;
       }
     }
-    boolean donor = forcesFormat(format);
+    boolean donor = donorMode && (isDonorFormat(format) || donorStream);
+    // A codec switch within the donor stream: the new decoder carries on from where the previous
+    // one's output stands, so the hole between them is silence too.
+    @Nullable FfmpegAudioDecoder previous = activeDecoder;
+    long carryUs =
+        donor && activeDecoderDonor && previous != null
+            ? previous.getExpectedTimeUs()
+            : C.TIME_UNSET;
     FfmpegAudioDecoder decoder =
         new FfmpegAudioDecoder(
             format,
@@ -323,11 +373,21 @@ public final class FfmpegAudioRenderer extends DecoderAudioRenderer<FfmpegAudioD
     decoder.setUserCenterMixLevelDb(userCenterMixLevelDb);
     decoder.setDownmixNormalizationEnabled(downmixNormalizationEnabled);
     decoder.setLfeMixLevel(lfeMixLevel);
+    if (carryUs != C.TIME_UNSET) {
+      decoder.setGapBase(carryUs);
+    }
     activeDecoder = decoder;
+    activeDecoderDonor = donor;
     activePlan = plan;
     if (donor) {
-      log(String.format(Locale.US, "[audio-out] donor track %s ratio=%.6f gaps=silence", format.id,
-          donorRatio));
+      log(
+          String.format(
+              Locale.US,
+              "[audio-out] donor track %s %s ratio=%.6f gaps=silence%s",
+              format.id,
+              format.sampleMimeType,
+              donorRatio,
+              carryUs != C.TIME_UNSET ? " continues at " + carryUs / 1000 + " ms" : ""));
     }
     TraceUtil.endSection();
     return decoder;

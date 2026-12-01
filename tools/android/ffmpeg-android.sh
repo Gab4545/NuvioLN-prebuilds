@@ -1,6 +1,10 @@
 #!/usr/bin/env bash
-# Religa somente o JNI de 64 bits do decoder 1.8.0+1 para paginas de 16 KB.
-# Classes Java, codecs e bibliotecas de 32 bits continuam os da publicacao.
+# Compila o JNI de audio do FFmpeg (libffmpegJNI.so) para cada ABI pedida, a
+# partir do ffmpeg_jni.cc do NuvioTV vendorizado em tools/android/ffmpeg-jni/
+# (decodifica DTS/TrueHD/..., reencoda em AC3/E-AC3, reamostra o doador).
+# As classes Java (FfmpegAudioRenderer/Decoder/Library) moram no app
+# (android/app/src/main/java/androidx/media3/decoder/ffmpeg/): o AAR so leva
+# jni/<abi>/libffmpegJNI.so, o AndroidManifest.xml e um classes.jar vazio.
 # Uso: bash tools/android/ffmpeg-android.sh <aar de saida> [abi...]
 set -euo pipefail
 cd "$(dirname "$0")/../.."
@@ -20,19 +24,16 @@ CMAKE_SDK="$SDK/cmake/3.22.1/bin"
 if [ -x "$CMAKE_SDK/cmake" ]; then CMAKE="$CMAKE_SDK/cmake"; NINJA="$CMAKE_SDK/ninja"; else CMAKE="$(command -v cmake)"; NINJA="$(command -v ninja)"; fi
 [ -f "$NDK/source.properties" ] && [ -x "$TC/bin/clang" ] || { echo "ffmpeg-android.sh: NDK ausente" >&2; exit 1; }
 CACHE="${NUVIO_ANDROID_CACHE:-$HOME/.cache/nuvio-android}"
-MEDIA_PIN=b7bbc6e2bc3e45ff3ed99884c114c50f03bba5c9
 FFMPEG_PIN=d388c347d41e4eb516dec05910551c5461e65615
-AAR_HASH=75404bcf0143c31c88c8904d2384652940af97a0178efd399d7682494615fbff
-RECEITA=$( { cksum < "${BASH_SOURCE[0]}"; cksum < "$NDK/source.properties"; } | cksum | awk '{print $1}')
+JNI_SRC="$RAIZ/tools/android/ffmpeg-jni"
+# A receita muda com este script, com o JNI vendorizado e com o NDK.
+RECEITA=$( { cksum < "${BASH_SOURCE[0]}"; cat "$JNI_SRC/ffmpeg_jni.cc" "$JNI_SRC/CMakeLists.txt" | cksum; cksum < "$NDK/source.properties"; } | cksum | awk '{print $1}')
 EST="$CACHE/media3-ffmpeg/$RECEITA"
 FF="$CACHE/src/ffmpeg-$FFMPEG_PIN"
-JNI="$EST/jni"
-ORIGINAL="$CACHE/src/media3-ffmpeg-decoder-1.8.0+1.aar"
 JOBS="${NUVIO_ANDROID_JOBS:-$(getconf _NPROCESSORS_ONLN 2>/dev/null || sysctl -n hw.ncpu 2>/dev/null || echo 4)}"
-mkdir -p "$CACHE/src" "$JNI" "$(dirname "$SAIDA")"
-# baixar <saida> <url> [url...]: cada endereco com espera crescente (Maven
-# Central e o GitHub respondem 429 a runners do CI em rajada); o proximo
-# endereco e um espelho. O SHA256 do AAR (abaixo) confere o que veio.
+mkdir -p "$CACHE/src" "$EST" "$(dirname "$SAIDA")"
+# baixar <saida> <url> [url...]: cada endereco com espera crescente (o GitHub
+# responde 429 a runners do CI em rajada); o proximo endereco e um espelho.
 baixar() {
   local out="$1" u; shift
   for u in "$@"; do
@@ -44,71 +45,76 @@ baixar() {
   done
   rm -f "$out.part"; return 1
 }
-AAR_CAMINHO='org/jellyfin/media3/media3-ffmpeg-decoder/1.8.0%2B1/media3-ffmpeg-decoder-1.8.0%2B1.aar'
-if [ ! -f "$ORIGINAL" ]; then
-  # Google's Maven Central mirror first: Maven Central answers 429 to CI runners.
-  baixar "$ORIGINAL" "https://maven-central.storage-download.googleapis.com/maven2/$AAR_CAMINHO" \
-    "https://repo1.maven.org/maven2/$AAR_CAMINHO" \
-    "https://repo.maven.apache.org/maven2/$AAR_CAMINHO"
-fi
-python3 - "$ORIGINAL" "$AAR_HASH" <<'PY'
-import hashlib, sys
-from pathlib import Path
-if hashlib.sha256(Path(sys.argv[1]).read_bytes()).hexdigest() != sys.argv[2]:
-    raise SystemExit('ffmpeg-android.sh: AAR publicado nao confere com o SHA256 esperado')
-PY
 if [ ! -d "$FF" ]; then
   baixar "$CACHE/src/ffmpeg-$FFMPEG_PIN.tar.gz" "https://github.com/FFmpeg/FFmpeg/archive/$FFMPEG_PIN.tar.gz" \
     "https://codeload.github.com/FFmpeg/FFmpeg/tar.gz/$FFMPEG_PIN"
   tar xzf "$CACHE/src/ffmpeg-$FFMPEG_PIN.tar.gz" -C "$CACHE/src" && rm -f "$CACHE/src/ffmpeg-$FFMPEG_PIN.tar.gz"
   mv "$CACHE/src/FFmpeg-$FFMPEG_PIN" "$FF"
 fi
-for f in CMakeLists.txt ffmpeg_jni.cc; do
-  if [ ! -s "$JNI/$f" ]; then
-    baixar "$JNI/$f" "https://raw.githubusercontent.com/androidx/media/$MEDIA_PIN/libraries/decoder_ffmpeg/src/main/jni/$f"
-  fi
-done
-ln -sfn "$FF" "$JNI/ffmpeg"
-DECODERS=(flac alac pcm_mulaw pcm_alaw mp3 aac ac3 eac3 dca mlp truehd)
+# Os decoders de antes (Jellyfin) e os do NuvioTV; AC3/E-AC3 para reencodar.
+DECODERS=(flac alac pcm_mulaw pcm_alaw mp3 aac ac3 eac3 dca mlp truehd
+  opus vorbis pcm_s16le pcm_s24le pcm_s32le pcm_f32le)
 COMUM=(--target-os=android --enable-static --disable-shared --disable-doc
   --disable-programs --disable-everything --disable-avdevice --disable-avformat
   --disable-swscale --disable-postproc --disable-avfilter --disable-symver
-  --enable-swresample --extra-ldexeflags=-pie --disable-v4l2-m2m --disable-vulkan
+  --enable-swresample --enable-encoder=ac3,eac3
+  --extra-ldexeflags=-pie --disable-v4l2-m2m --disable-vulkan
   --enable-pic --disable-autodetect)
 for decoder in "${DECODERS[@]}"; do COMUM+=("--enable-decoder=$decoder"); done
-AAR_ARGS=("$ORIGINAL" "$SAIDA" "$EST/lib")
+# A interface que as classes do app (FfmpegLibrary, FfmpegAudioDecoder) chamam.
+SIMBOLOS=(JNI_OnLoad
+  Java_androidx_media3_decoder_ffmpeg_FfmpegLibrary_ffmpegGetVersion
+  Java_androidx_media3_decoder_ffmpeg_FfmpegLibrary_ffmpegGetInputBufferPaddingSize
+  Java_androidx_media3_decoder_ffmpeg_FfmpegLibrary_ffmpegHasDecoder
+  Java_androidx_media3_decoder_ffmpeg_FfmpegLibrary_ffmpegHasEncoder
+  Java_androidx_media3_decoder_ffmpeg_FfmpegAudioDecoder_ffmpegInitialize
+  Java_androidx_media3_decoder_ffmpeg_FfmpegAudioDecoder_ffmpegDecode
+  Java_androidx_media3_decoder_ffmpeg_FfmpegAudioDecoder_ffmpegGetChannelCount
+  Java_androidx_media3_decoder_ffmpeg_FfmpegAudioDecoder_ffmpegGetSampleRate
+  Java_androidx_media3_decoder_ffmpeg_FfmpegAudioDecoder_ffmpegGetState
+  Java_androidx_media3_decoder_ffmpeg_FfmpegAudioDecoder_ffmpegGetOutputTimeUs
+  Java_androidx_media3_decoder_ffmpeg_FfmpegAudioDecoder_ffmpegReset
+  Java_androidx_media3_decoder_ffmpeg_FfmpegAudioDecoder_ffmpegRelease)
+AAR_ARGS=("$SAIDA" "$EST/lib")
 for abi in "${ABIS[@]}"; do
+  EXTRA_CFLAGS='-fPIC -D__BIONIC_NO_PAGE_SIZE_MACRO'
+  EXTRA_LDFLAGS='-Wl,-z,max-page-size=16384 -Wl,-z,common-page-size=16384'
+  FF_OPTS=("${COMUM[@]}")
   case "$abi" in
     arm64-v8a) ARCH=aarch64; CPU=armv8-a; TRIPLE=aarch64-linux-android21 ;;
-    x86_64) ARCH=x86_64; CPU=x86-64; TRIPLE=x86_64-linux-android21 ;;
-    armeabi-v7a|x86) continue ;;
+    armeabi-v7a) ARCH=arm; CPU=armv7-a; TRIPLE=armv7a-linux-androideabi21
+      EXTRA_CFLAGS="$EXTRA_CFLAGS -march=armv7-a -mfloat-abi=softfp"
+      EXTRA_LDFLAGS="$EXTRA_LDFLAGS -Wl,--fix-cortex-a8" ;;
+    x86_64) ARCH=x86_64; CPU=x86-64; TRIPLE=x86_64-linux-android21; FF_OPTS+=(--disable-asm) ;;
     *) echo "ffmpeg-android.sh: ABI desconhecida: $abi" >&2; exit 1 ;;
   esac
   AAR_ARGS+=("$abi")
-  FF_OPTS=("${COMUM[@]}")
-  if [ "$abi" = x86_64 ]; then FF_OPTS+=(--disable-asm); fi
   LIB="$EST/lib/$abi/libffmpegJNI.so"
   if [ ! -s "$LIB" ]; then
-    echo "== FFmpeg JNI 1.8.0+1 $abi, paginas 16 KB"
+    echo "== FFmpeg JNI (NuvioTV) $abi, paginas 16 KB"
     mkdir -p "$EST/lib/$abi"
     (
       cd "$FF"
       [ ! -f ffbuild/config.mak ] || make distclean >/dev/null
+      rm -rf "android-libs/$abi"
       ./configure --libdir="android-libs/$abi" --arch="$ARCH" --cpu="$CPU" \
         --cross-prefix="$TC/bin/$TRIPLE-" --cc="$TC/bin/$TRIPLE-clang" --cxx="$TC/bin/$TRIPLE-clang++" \
         --nm="$TC/bin/llvm-nm" --ar="$TC/bin/llvm-ar" \
         --ranlib="$TC/bin/llvm-ranlib" --strip="$TC/bin/llvm-strip" \
-        --extra-cflags='-fPIC -D__BIONIC_NO_PAGE_SIZE_MACRO' \
-        --extra-ldflags='-Wl,-z,max-page-size=16384 -Wl,-z,common-page-size=16384' \
+        --extra-cflags="$EXTRA_CFLAGS" --extra-ldflags="$EXTRA_LDFLAGS" \
         "${FF_OPTS[@]}"
       make -j"$JOBS"
       make install-libs
     ) > "$EST/ffmpeg-$abi.log" 2>&1 || { tail -50 "$EST/ffmpeg-$abi.log"; exit 1; }
+    # O JNI compila logo depois do FFmpeg desta ABI: os cabecalhos gerados
+    # (libavutil/avconfig.h, ffversion.h) sao os desta configuracao.
     B="$EST/build-$abi"
-    "$CMAKE" -S "$JNI" -B "$B" -G Ninja -DCMAKE_MAKE_PROGRAM="$NINJA" \
+    rm -rf "$B"
+    "$CMAKE" -S "$JNI_SRC" -B "$B" -G Ninja -DCMAKE_MAKE_PROGRAM="$NINJA" \
       -DCMAKE_TOOLCHAIN_FILE="$NDK/build/cmake/android.toolchain.cmake" \
       -DANDROID_ABI="$abi" -DANDROID_PLATFORM=android-21 -DANDROID_STL=c++_static \
       -DANDROID_SUPPORT_FLEXIBLE_PAGE_SIZES=ON -DCMAKE_BUILD_TYPE=Release \
+      -DFFMPEG_SOURCE_DIR="$FF" -DFFMPEG_BUILD_DIR="$FF/android-libs" \
       -DCMAKE_LIBRARY_OUTPUT_DIRECTORY="$B" \
       -DCMAKE_SHARED_LINKER_FLAGS='-Wl,-z,max-page-size=16384 -Wl,-z,common-page-size=16384' \
       > "$EST/jni-$abi.log" 2>&1 || { tail -40 "$EST/jni-$abi.log"; exit 1; }
@@ -116,39 +122,49 @@ for abi in "${ABIS[@]}"; do
     cp "$B/libffmpegJNI.so" "$LIB"
     "$TC/bin/llvm-strip" --strip-unneeded "$LIB"
   fi
-  unzip -p "$ORIGINAL" "jni/$abi/libffmpegJNI.so" > "$EST/lib/$abi/original.so"
-  for tipo in original libffmpegJNI; do
-    "$TC/bin/llvm-nm" -D --defined-only "$EST/lib/$abi/$tipo.so" | awk '{print $NF}' | grep -E '^(Java_|JNI_OnLoad$|JNI_OnUnload$)' | sort > "$EST/lib/$abi/$tipo.symbols"
+  # Cada simbolo que as classes do app chamam tem de estar exportado.
+  "$TC/bin/llvm-nm" -D --defined-only "$LIB" | awk '{print $NF}' | sort > "$EST/lib/$abi/libffmpegJNI.symbols"
+  for s in "${SIMBOLOS[@]}"; do
+    grep -qx "$s" "$EST/lib/$abi/libffmpegJNI.symbols" || { echo "ffmpeg-android.sh: $abi sem $s" >&2; exit 1; }
   done
-  cmp "$EST/lib/$abi/original.symbols" "$EST/lib/$abi/libffmpegJNI.symbols" || { echo "ffmpeg-android.sh: interface JNI mudou: $abi" >&2; exit 1; }
 done
-# Copia todas as entradas do AAR publicado; troca apenas os JNI pedidos.
+# AAR so com o JNI: AndroidManifest.xml, classes.jar vazio (e R.txt vazio) e jni/<abi>/.
 python3 - "${AAR_ARGS[@]}" <<'PY'
 import importlib.util
 from pathlib import Path
-import copy, sys, zipfile
+import io, sys, zipfile
 spec = importlib.util.spec_from_file_location('pages', 'tools/android-apk-pages.py')
 pages = importlib.util.module_from_spec(spec); spec.loader.exec_module(pages)
-original, output, libs = map(Path, sys.argv[1:4])
-replacements = {}
-for abi in sys.argv[4:]:
-    data = (libs / abi / 'libffmpegJNI.so').read_bytes()
-    _, _, errors = pages.check_elf(data, abi)
-    if errors:
-        raise SystemExit(f'ffmpeg-android.sh: {abi}: {errors}')
-    replacements[f'jni/{abi}/libffmpegJNI.so'] = data
+output, libs = map(Path, sys.argv[1:3])
+abis = sys.argv[3:]
+if not abis:
+    raise SystemExit('ffmpeg-android.sh: nenhuma ABI pedida')
+FIXED = (1980, 1, 1, 0, 0, 0)   # entradas iguais a cada build (cache do Gradle)
+def put(z, name, data):
+    info = zipfile.ZipInfo(name, FIXED)
+    info.compress_type = zipfile.ZIP_DEFLATED
+    info.external_attr = 0o644 << 16
+    z.writestr(info, data)
+jar = io.BytesIO()
+with zipfile.ZipFile(jar, 'w') as j:
+    put(j, 'META-INF/MANIFEST.MF', b'Manifest-Version: 1.0\r\n\r\n')
+manifest = (b'<?xml version="1.0" encoding="utf-8"?>\n'
+            b'<manifest xmlns:android="http://schemas.android.com/apk/res/android"\n'
+            b'    package="androidx.media3.decoder.ffmpeg.jni">\n'
+            b'    <uses-sdk android:minSdkVersion="21" />\n'
+            b'</manifest>\n')
 temp = output.with_suffix('.aar.part')
-with zipfile.ZipFile(original) as source, zipfile.ZipFile(temp, 'w') as dest:
-    names = source.namelist()
-    if len(names) != len(set(names)) or not replacements.keys() <= set(names):
-        raise SystemExit('ffmpeg-android.sh: entradas do AAR publicado inesperadas')
-    for entry in source.infolist():
-        data = replacements.get(entry.filename)
-        dest.writestr(copy.copy(entry), source.read(entry) if data is None else data)
-with zipfile.ZipFile(original) as source, zipfile.ZipFile(temp) as dest:
-    for entry in source.infolist():
-        if entry.filename not in replacements and source.read(entry) != dest.read(entry.filename):
-            raise SystemExit(f'ffmpeg-android.sh: entrada publicada mudou: {entry.filename}')
+with zipfile.ZipFile(temp, 'w') as dest:
+    put(dest, 'AndroidManifest.xml', manifest)
+    put(dest, 'classes.jar', jar.getvalue())
+    put(dest, 'R.txt', b'')
+    for abi in abis:
+        data = (libs / abi / 'libffmpegJNI.so').read_bytes()
+        if abi in pages.MACHINES:   # 64 bits: paginas de 16 KB (32 bits fica fora da regra)
+            _, _, errors = pages.check_elf(data, abi)
+            if errors:
+                raise SystemExit(f'ffmpeg-android.sh: {abi}: {errors}')
+        put(dest, f'jni/{abi}/libffmpegJNI.so', data)
 temp.replace(output)
-print(f'ffmpeg-android.sh: {output}, JNI 16 KB: {", ".join(sys.argv[4:]) or "nenhum (32 bits)"}')
+print(f'ffmpeg-android.sh: {output}, JNI: {", ".join(abis)}')
 PY

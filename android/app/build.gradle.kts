@@ -192,17 +192,15 @@ dependencies {
     implementation("androidx.media3:media3-exoplayer:1.8.0")
     implementation(files(patchedHls).builtBy(patchHls))
     implementation("androidx.media3:media3-exoplayer-dash:1.8.0")
-    // Decodificador de AUDIO por FFmpeg (DTS, DTS-HD, TrueHD, E-AC-3...) para
-    // quando a TV nao tem o decodificador nem passa o bitstream adiante: sem
-    // ele a fonte toca muda (evento 9). Compilado e publicado pela Jellyfin no
-    // Maven Central, na mesma versao do Media3. So entra quando a plataforma
-    // nao serve (EXTENSION_RENDERER_MODE_ON no NvPlayer).
+    // Decodificador de AUDIO por FFmpeg (DTS, DTS-HD, TrueHD, E-AC-3...) e a
+    // conversao para AC3/E-AC3/LPCM da linha de saida de audio. As classes Java
+    // (do NuvioTV) moram em src/main/java/androidx/media3/decoder/ffmpeg; o AAR
+    // de tools/android/ffmpeg-android.sh traz so o libffmpegJNI.so de cada ABI.
+    // Sem nuvio.ffmpegAar o app compila sem o JNI (FfmpegLibrary.isAvailable()
+    // false: so os decodificadores da plataforma).
+    implementation("androidx.media3:media3-decoder:1.8.0")
     if (ffmpegAar != null) {
-        // Published 1.8.0+1 classes/32-bit JNI; selected 64-bit JNI rebuilt for 16KB pages.
         implementation(files(ffmpegAar))
-        implementation("androidx.media3:media3-decoder:1.8.0")
-    } else {
-        implementation("org.jellyfin.media3:media3-ffmpeg-decoder:1.8.0+1")
     }
     implementation("androidx.core:core-ktx:1.13.1")
     testImplementation("junit:junit:4.13.2")

@@ -48,8 +48,9 @@ enum {
    * GPU-VECTORS-PLAN.md), so one build compares both ways on the TV: */
   AP_INDICE_RAPIDO,  // 1 = the event index takes new/dropped events in place (no full rebuild per batch)
   AP_REUSO,          // 1 = images unchanged since the last frame (and rigid hits) are shared, not copied
-  AP_GPU_FORMAS,     // 1 = no/small-blur shapes drawn by the GPU (Performance: pixels change); fixed per track
-  AP_CONTORNO,       // 1 = libass simplifies 256+ point outlines to 1/8 px once per scale (ass_nv_set_outline_lod)
+  AP_CONTORNO,       // outline LOD (ass_nv_set_outline_lod): 0 off, 1 = 1/8 px, 2 = 1/4 px, 3 = 1/2 px
+  AP_ARESTAS,        // libass edge mode (ass_nv_set_edges): 0 = exact, 1, 2 = faster, pixels change
+  AP_QUADROS,        // 1 = Auto: a busy scene still renders every frame while the average render fits; 0 = newest only
   AP_N
 };
 /* The renderer's test rows are gone (owner 23/11/2026, "we have good values"):

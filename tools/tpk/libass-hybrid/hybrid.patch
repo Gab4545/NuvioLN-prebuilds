@@ -1041,10 +1041,10 @@ index 0000000..fb245ee
 +#undef RESCALE_AB
 +#undef RESCALE_C
 diff --git a/libass/ass.h b/libass/ass.h
-index 851ca7c..056a5a6 100644
+index 851ca7c..39b6f70 100644
 --- a/libass/ass.h
 +++ b/libass/ass.h
-@@ -848,6 +848,92 @@ void *ass_malloc(size_t size);
+@@ -848,6 +848,103 @@ void *ass_malloc(size_t size);
   */
  void ass_free(void *ptr);
  
@@ -1133,6 +1133,17 @@ index 851ca7c..056a5a6 100644
 + */
 +#define ASS_NV_API_OUTLINE_LOD 1
 +void ass_nv_set_outline_lod(ASS_Renderer *priv, int tol);
++
++/*
++ * Nuvio (02/12/2026): mpvNova's edge mode (LIBASS_EXPERIMENTAL_EDGES) set by
++ * the app at run time. 0 = libass as before; 1 and 2 = coarser rasterizer
++ * tolerance, cheaper blur methods, outline simplification and clip shortcuts
++ * (pixels change: S95C test option). The environment variable still sets the
++ * starting level. Changing it empties the caches.
++ */
++#define ASS_NV_API_EDGES 1
++void ass_nv_set_edges(ASS_Renderer *priv, int level);
++int ass_nv_get_edges(ASS_Renderer *priv);
 +
  #undef ASS_DEPRECATED
  #undef ASS_DEPRECATED_ENUM
@@ -1256,10 +1267,28 @@ index c959460..fac8b76 100644
      STRING(text)
  END(EventHashKey)
 diff --git a/libass/ass_render.c b/libass/ass_render.c
-index 022c332..5b695ff 100644
+index 022c332..498722d 100644
 --- a/libass/ass_render.c
 +++ b/libass/ass_render.c
-@@ -267,6 +267,13 @@ void ass_renderer_done(ASS_Renderer *render_priv)
+@@ -125,9 +125,14 @@ static bool render_context_init(RenderContext *state, ASS_Renderer *priv)
+                                          priv->cache.shape_cache)))
+         return false;
+ 
+-    int tolerance = priv->experimental_edges >= 2 ? 4 * RASTERIZER_PRECISION :
+-                    (priv->experimental_edges ? 2 * RASTERIZER_PRECISION : RASTERIZER_PRECISION);
+-    return ass_rasterizer_init(&priv->engine, &state->rasterizer, tolerance);
++    return ass_rasterizer_init(&priv->engine, &state->rasterizer,
++                               ass_nv_edges_tolerance(priv->experimental_edges));
++}
++
++int ass_nv_edges_tolerance(int edges)
++{
++    return edges >= 2 ? 4 * RASTERIZER_PRECISION :
++           (edges ? 2 * RASTERIZER_PRECISION : RASTERIZER_PRECISION);
+ }
+ 
+ static void render_context_done(RenderContext *state)
+@@ -267,6 +272,13 @@ void ass_renderer_done(ASS_Renderer *render_priv)
      free(render_priv);
  }
  
@@ -1273,7 +1302,7 @@ index 022c332..5b695ff 100644
  /**
   * \brief Create a new ASS_Image
   * Parameters are the same as ASS_Image fields.
-@@ -295,6 +302,8 @@ static ASS_Image *my_draw_bitmap(unsigned char *bitmap, int bitmap_w,
+@@ -295,6 +307,8 @@ static ASS_Image *my_draw_bitmap(unsigned char *bitmap, int bitmap_w,
      ass_cache_inc_ref(source);
      img->buffer = source ? NULL : bitmap;
      img->ref_count = 0;
@@ -1282,7 +1311,7 @@ index 022c332..5b695ff 100644
  
      return &img->result;
  }
-@@ -307,6 +316,8 @@ static ASS_Image *clone_image(const ASS_Image *img, void *holder)
+@@ -307,6 +321,8 @@ static ASS_Image *clone_image(const ASS_Image *img, void *holder)
          return NULL;
      clone->result = *img;
      clone->result.next = NULL;
@@ -1291,7 +1320,7 @@ index 022c332..5b695ff 100644
      clone->source = holder;
      ass_cache_inc_ref(holder);
      clone->buffer = NULL;
-@@ -1095,6 +1106,7 @@ static void blend_vector_clip(RenderContext *state, ASS_Image *head)
+@@ -1095,6 +1111,7 @@ static void blend_vector_clip(RenderContext *state, ASS_Image *head)
          priv->buffer = cur->bitmap = nbuffer;
          ass_cache_dec_ref(priv->source);
          priv->source = NULL;
@@ -1299,7 +1328,7 @@ index 022c332..5b695ff 100644
      }
  }
  
-@@ -1102,6 +1114,18 @@ static void blend_vector_clip(RenderContext *state, ASS_Image *head)
+@@ -1102,6 +1119,18 @@ static void blend_vector_clip(RenderContext *state, ASS_Image *head)
   * \brief Convert TextInfo struct to ASS_Image list
   * Splits glyphs in halves when needed (for \kf karaoke).
   */
@@ -1318,7 +1347,7 @@ index 022c332..5b695ff 100644
  static ASS_Image *render_text(RenderContext *state)
  {
      ASS_Image *head;
-@@ -1112,33 +1136,39 @@ static ASS_Image *render_text(RenderContext *state)
+@@ -1112,33 +1141,39 @@ static ASS_Image *render_text(RenderContext *state)
  
      for (unsigned i = 0; i < n_bitmaps; i++) {
          CombinedBitmapInfo *info = &bitmaps[i];
@@ -1361,7 +1390,7 @@ index 022c332..5b695ff 100644
  
          if ((info->effect_type == EF_KARAOKE)
                  || (info->effect_type == EF_KARAOKE_KO)) {
-@@ -1163,6 +1193,7 @@ static ASS_Image *render_text(RenderContext *state)
+@@ -1163,6 +1198,7 @@ static ASS_Image *render_text(RenderContext *state)
                  render_glyph(state, info->bm, info->x, info->y, info->c[0],
                               0, 1000000, tail, IMAGE_TYPE_CHARACTER, info->image);
          }
@@ -1369,7 +1398,7 @@ index 022c332..5b695ff 100644
      }
  
      *tail = 0;
-@@ -1215,7 +1246,7 @@ static ASS_Style *handle_selective_style_overrides(RenderContext *state,
+@@ -1215,7 +1251,7 @@ static ASS_Style *handle_selective_style_overrides(RenderContext *state,
      *new = *rstyle;
  
      state->apply_font_scale =
@@ -1378,7 +1407,7 @@ index 022c332..5b695ff 100644
  
      // On positioned events, do not apply most overrides.
      if (explicit)
-@@ -1450,6 +1481,15 @@ init_render_context(RenderContext *state, ASS_Event *event)
+@@ -1450,6 +1486,15 @@ init_render_context(RenderContext *state, ASS_Event *event)
      }
      state->explicit = state->evt_type != EVENT_NORMAL ||
                        ass_event_has_hard_overrides(event->Text);
@@ -1394,7 +1423,7 @@ index 022c332..5b695ff 100644
  
      ass_reset_render_context(state, NULL);
      state->alignment = state->style->Alignment;
-@@ -2008,11 +2048,13 @@ static bool copy_or_simplify_outline(ASS_Outline *dst, const ASS_Outline *src,
+@@ -2008,11 +2053,13 @@ static bool copy_or_simplify_outline(ASS_Outline *dst, const ASS_Outline *src,
  static const ASS_Outline *select_outline_lod(OutlineHashValue *ov,
                                               const BitmapHashKey *k,
                                               const double m[3][3],
@@ -1410,7 +1439,7 @@ index 022c332..5b695ff 100644
          (ov->outline[0].n_points < 256 && ov->outline[1].n_points < 256))
          return ov->outline;
  
-@@ -2032,7 +2074,7 @@ static const ASS_Outline *select_outline_lod(OutlineHashValue *ov,
+@@ -2032,7 +2079,7 @@ static const ASS_Outline *select_outline_lod(OutlineHashValue *ov,
      if (!(max_scale > 1e-6) || !isfinite(max_scale))
          return ov->outline;
  
@@ -1419,7 +1448,7 @@ index 022c332..5b695ff 100644
      double raw_tol = screen_tol / max_scale;
      if (!(raw_tol >= 8.0) || !isfinite(raw_tol))
          return ov->outline;
-@@ -2082,6 +2124,7 @@ size_t ass_bitmap_construct(void *key, void *value, void *priv)
+@@ -2082,6 +2129,7 @@ size_t ass_bitmap_construct(void *key, void *value, void *priv)
      bool pre_simplified = false;
      const ASS_Outline *src_ol = select_outline_lod(k->outline, k, m,
                                                     state->renderer->experimental_edges,
@@ -1427,7 +1456,7 @@ index 022c332..5b695ff 100644
                                                     &pre_simplified);
  
      ASS_Rect clip = {k->clip_min.x, k->clip_min.y, k->clip_max.x, k->clip_max.y};
-@@ -3135,6 +3178,11 @@ static void set_composite_viewport(RenderContext *state, CombinedBitmapInfo *inf
+@@ -3135,6 +3183,11 @@ static void set_composite_viewport(RenderContext *state, CombinedBitmapInfo *inf
           (has_vector_clip && area >= 16 * 1024 &&
            visible <= area / 2 && area - visible >= 12 * 1024)) &&
          !composite_clip_moving(renderer, info, x0, y0, x1, y1);
@@ -1439,7 +1468,7 @@ index 022c332..5b695ff 100644
      if (giant_worthwhile || clipped_worthwhile) {
          key->viewport = (ASS_Rect){x0, y0, x1, y1};
          key->viewport_align = viewport_align;
-@@ -3188,6 +3236,24 @@ static void render_and_combine_glyphs(RenderContext *state,
+@@ -3188,6 +3241,24 @@ static void render_and_combine_glyphs(RenderContext *state,
                  flags |= FILTER_FILL_IN_BORDER;
  
              if (new_run) {
@@ -1464,7 +1493,7 @@ index 022c332..5b695ff 100644
                  if (nb_bitmaps >= text_info->max_bitmaps) {
                      size_t new_size = 2 * text_info->max_bitmaps;
                      if (!ASS_REALLOC_ARRAY(text_info->combined_bitmaps, new_size))
-@@ -3206,6 +3272,10 @@ static void render_and_combine_glyphs(RenderContext *state,
+@@ -3206,6 +3277,10 @@ static void render_and_combine_glyphs(RenderContext *state,
                  current_info->effect_timing = info->effect_timing;
                  current_info->leftmost_x = OUTLINE_MAX;
  
@@ -1475,7 +1504,7 @@ index 022c332..5b695ff 100644
                  FilterDesc *filter = &current_info->filter;
                  filter->flags = flags;
                  filter->be = info->be;
-@@ -3240,8 +3310,17 @@ static void render_and_combine_glyphs(RenderContext *state,
+@@ -3240,8 +3315,17 @@ static void render_and_combine_glyphs(RenderContext *state,
              ASS_Vector pos, pos_o;
              info->pos.x = double_to_d6(device_x + d6_to_double(info->pos.x) * render_priv->par_scale_x);
              info->pos.y = double_to_d6(device_y) + info->pos.y;
@@ -1494,7 +1523,7 @@ index 022c332..5b695ff 100644
  
              if (!info->bm && !info->bm_o)
                  continue;
-@@ -3484,6 +3563,7 @@ size_t ass_composite_construct(void *key, void *value, void *priv)
+@@ -3484,6 +3568,7 @@ size_t ass_composite_construct(void *key, void *value, void *priv)
      CompositeHashKey *k = key;
      CompositeHashValue *v = value;
      memset(v, 0, sizeof(*v));
@@ -1502,7 +1531,7 @@ index 022c332..5b695ff 100644
  
      if (ctx->base) {
          const CompositeHashValue *base = ctx->base;
-@@ -3663,6 +3743,7 @@ static void add_background(RenderContext *state, EventImages *event_images)
+@@ -3663,6 +3748,7 @@ static void add_background(RenderContext *state, EventImages *event_images)
      ASS_Image *img = my_draw_bitmap(nbuffer, w, h, w, left, top,
                                      clr, NULL);
      if (img) {
@@ -1510,7 +1539,7 @@ index 022c332..5b695ff 100644
          img->next = event_images->imgs;
          event_images->imgs = img;
      }
-@@ -3745,6 +3826,12 @@ render_event(RenderContext *state, ASS_Event *event,
+@@ -3745,6 +3831,12 @@ render_event(RenderContext *state, ASS_Event *event,
      init_render_context(state, event);
      FLE_START;
  
@@ -1523,7 +1552,7 @@ index 022c332..5b695ff 100644
      if (!parse_events(state, event))
          return false;
  
-@@ -3949,10 +4036,23 @@ render_event(RenderContext *state, ASS_Event *event,
+@@ -3949,10 +4041,23 @@ render_event(RenderContext *state, ASS_Event *event,
      event_images->event = event;
      event_images->imgs = render_text(state);
  
@@ -1548,7 +1577,7 @@ index 022c332..5b695ff 100644
      ass_shaper_cleanup(state->shaper, text_info);
      free_render_context(state);
      FLE_PHASE(5);
-@@ -3972,13 +4072,15 @@ struct event_construct {
+@@ -3972,13 +4077,15 @@ struct event_construct {
  static void update_timed_plateau_hint(ASS_Renderer *render_priv, ASS_Event *event,
                                        const RenderContext *state)
  {
@@ -1569,7 +1598,7 @@ index 022c332..5b695ff 100644
      known->timed_text = event->Text;
      known->timed_look = render_priv->look_generation;
      known->transparent_from = 0;
-@@ -4102,7 +4204,8 @@ ass_render_event(RenderContext *state, ASS_Event *event,
+@@ -4102,7 +4209,8 @@ ass_render_event(RenderContext *state, ASS_Event *event,
                   EventImages *event_images)
  {
      ASS_Renderer *render_priv = state->renderer;
@@ -1579,7 +1608,7 @@ index 022c332..5b695ff 100644
      if (!event->Text || event->Duration < EVENT_CACHE_MIN_MS)
          return render_event(state, event, event_images);
  
-@@ -4146,6 +4249,7 @@ ass_render_event(RenderContext *state, ASS_Event *event,
+@@ -4146,6 +4254,7 @@ ass_render_event(RenderContext *state, ASS_Event *event,
          .margin_v = event->MarginV,
          .plateau_from = key_from,
          .plateau_until = key_until,
@@ -1587,7 +1616,7 @@ index 022c332..5b695ff 100644
          .effect = { effect, strlen(effect) },
          .text = { event->Text, text_len },
      };
-@@ -4396,6 +4500,13 @@ static void update_look(ASS_Renderer *priv)
+@@ -4396,6 +4505,13 @@ static void update_look(ASS_Renderer *priv)
      look_append_style(priv, &priv->user_override_style, false);
      look_append_int(priv, priv->render_id);
      look_append_int(priv, priv->experimental_edges);
@@ -1601,7 +1630,7 @@ index 022c332..5b695ff 100644
      look_append_size(priv, priv->num_emfonts);
      look_append_u32(priv, ass_fontselect_generation(priv->fontselect));
      look_append_double(priv, priv->par_scale_x);
-@@ -5447,29 +5558,33 @@ static int cmp_event_layer(const void *p1, const void *p2)
+@@ -5447,29 +5563,33 @@ static int cmp_event_layer(const void *p1, const void *p2)
  static ASS_RenderPriv *get_render_priv(ASS_Renderer *render_priv,
                                         ASS_Event *event)
  {
@@ -1655,7 +1684,7 @@ index 022c332..5b695ff 100644
  
  static int overlap(Rect *s1, Rect *s2)
 diff --git a/libass/ass_render.h b/libass/ass_render.h
-index 7b0b92e..456ec25 100644
+index 7b0b92e..ea43f41 100644
 --- a/libass/ass_render.h
 +++ b/libass/ass_render.h
 @@ -65,6 +65,8 @@ typedef struct {
@@ -1697,8 +1726,16 @@ index 7b0b92e..456ec25 100644
  };
  
  typedef struct render_priv {
+@@ -459,4 +470,7 @@ void ass_event_pool_cache_limits(ASS_Renderer *renderer);
+ // XXX: this is actually in ass.c, includes should be fixed later on
+ void ass_lazy_track_init(ASS_Library *lib, ASS_Track *track);
+ 
++/* Nuvio: rasterizer tolerance of an edge level (ass_nv_set_edges). */
++int ass_nv_edges_tolerance(int edges);
++
+ #endif /* LIBASS_RENDER_H */
 diff --git a/libass/ass_render_api.c b/libass/ass_render_api.c
-index 7912119..de159bc 100644
+index 7912119..05487ad 100644
 --- a/libass/ass_render_api.c
 +++ b/libass/ass_render_api.c
 @@ -25,6 +25,7 @@
@@ -1709,7 +1746,7 @@ index 7912119..de159bc 100644
  
  static void ass_reconfigure(ASS_Renderer *priv)
  {
-@@ -303,6 +304,102 @@ bool ass_clone_render_settings(ASS_Renderer *dst, const ASS_Renderer *src,
+@@ -303,6 +304,123 @@ bool ass_clone_render_settings(ASS_Renderer *dst, const ASS_Renderer *src,
      dst->settings.shaper = src->settings.shaper;
      dst->settings.use_margins = src->settings.use_margins;
      dst->render_id = src->render_id;
@@ -1726,6 +1763,12 @@ index 7912119..de159bc 100644
 +    dst->nv_slot = src->nv_slot;
 +    dst->nv_skip_dialogue = src->nv_skip_dialogue;
 +    dst->nv_lod_tol = src->nv_lod_tol;
++    if (dst->experimental_edges != src->experimental_edges) {
++        /* ass_nv_set_edges on the owner: its reconfigure above already
++         * emptied this worker's caches. */
++        dst->experimental_edges = src->experimental_edges;
++        dst->state.rasterizer.outline_error = ass_nv_edges_tolerance(dst->experimental_edges);
++    }
      return true;
  }
  #endif
@@ -1764,6 +1807,21 @@ index 7912119..de159bc 100644
 +void ass_nv_set_skip_dialogue(ASS_Renderer *priv, int skip)
 +{
 +    priv->nv_skip_dialogue = skip ? 1 : 0;
++}
++
++void ass_nv_set_edges(ASS_Renderer *priv, int level)
++{
++    level = level < 0 ? 0 : level > 2 ? 2 : level;
++    if (priv->experimental_edges == level)
++        return;
++    priv->experimental_edges = level;
++    priv->state.rasterizer.outline_error = ass_nv_edges_tolerance(level);
++    ass_reconfigure(priv);
++}
++
++int ass_nv_get_edges(ASS_Renderer *priv)
++{
++    return priv->experimental_edges;
 +}
 +
 +void ass_nv_set_outline_lod(ASS_Renderer *priv, int tol)

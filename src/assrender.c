@@ -378,6 +378,7 @@ static long long assAgoraUiMs = LLONG_MIN;     // o quadro em tela agora (desenh
 static unsigned assAgoraUiGeracao;
 static int assPedidoForcado;                   // documento/tela mudou: nada de pular pela validade
 static double assRenderPico;                   // ms: pico recente do render (cai 5 % por render), __atomic
+static double assRenderMedia;                  // ms: average of the recent renders (10 % per render), __atomic
 static int assAdianteMax;                      // ms: largest render-ahead asked in the 10 s window ("[ass] 10s tv"), __atomic
 static int assEventos, assFontes, assResolucaoFonte;
 static long long assCoberturaIni, assCoberturaFim;
@@ -870,10 +871,6 @@ static unsigned long long ass_chave_bitmap(const unsigned char *b, int w, int h,
 #else
 #define ASS_REUSO_OK 0
 #endif
-/* GPU shapes (AP_GPU_FORMAS) as decided when the track loaded: the mode stays
- * fixed to the end of the track (owner 01/12/2026, no switching mid-file). */
-static int assGpuFormasTrilha;
-static int ass_gpu_formas_trilha(void) { return __atomic_load_n(&assGpuFormasTrilha, __ATOMIC_RELAXED); }
 typedef struct { unsigned long long id; int w, h; unsigned char *buf; } AssReusoEnt;
 static AssReusoEnt *reusoAnt, *reusoNovo;
 static int reusoAntN, reusoNovoN, reusoAntCap, reusoNovoCap;
@@ -1501,6 +1498,13 @@ static int ass_estilo_autor_locked(void) {
  * the dialogue opacity. Under assTrava, on the worker, when the options
  * change (assperf_versao). Elsewhere nothing. */
 static unsigned assApVersao = ~0u;
+/* Simplify outlines level -> libass tolerance, 1/64 px (0 off, 1/8, 1/4, 1/2). */
+static __attribute__((unused)) int ass_lod_tol(void) {
+  static const int tol[4] = { 0, 8, 16, 32 };
+  int v = assperf_get(AP_CONTORNO);
+  return tol[v < 0 ? 0 : v > 3 ? 3 : v];
+}
+static double ass_render_media(void) { double m; __atomic_load(&assRenderMedia, &m, __ATOMIC_RELAXED); return m; }
 static int assApSimples = -1;
 static void ass_aplicar_assperf_locked(void) {
   unsigned v = assperf_versao();
@@ -1581,13 +1585,28 @@ static void ass_aplicar_assperf_locked(void) {
    * largest pixel change 10/255. A change empties libass's caches, and the
    * rigid layers drawn the old way get a new key. */
   { static int lod = -1;
-    int l2 = assperf_get(AP_CONTORNO) ? 8 : 0;
+    int l2 = ass_lod_tol();
     if (l2 != lod) {
       if (lod != -1) assTrackStyleVer++;
       lod = l2;
       ass_nv_set_outline_lod(assRenderer, l2);
 #if ASS_DIVIDIR
       if (assRendererB) ass_nv_set_outline_lod(assRendererB, l2);
+#endif
+    } }
+#endif
+#ifdef ASS_NV_API_EDGES
+  /* Edge mode (02/12/2026, plan 5h): mpvNova's LIBASS_EXPERIMENTAL_EDGES as
+   * a Style option. x86: Fate OP 1.46-1.56x, Kaguya 1.4-1.6x, Apothecary OP
+   * 3.5-3.8x; 2-9 % of the subtitle pixels change by more than 16/255. */
+  { static int ar = -1;
+    int a2 = assperf_get(AP_ARESTAS);
+    if (a2 != ar) {
+      if (ar != -1) assTrackStyleVer++;
+      ar = a2;
+      ass_nv_set_edges(assRenderer, a2);
+#if ASS_DIVIDIR
+      if (assRendererB) ass_nv_set_edges(assRendererB, a2);
 #endif
     } }
 #endif
@@ -1889,7 +1908,10 @@ static void ass_b_criar_locked(void) {
 #endif
   ass_nv_set_split(assRendererB, 2, 1);
 #ifdef ASS_NV_API_OUTLINE_LOD
-  ass_nv_set_outline_lod(assRendererB, assperf_get(AP_CONTORNO) ? 8 : 0);
+  ass_nv_set_outline_lod(assRendererB, ass_lod_tol());
+#endif
+#ifdef ASS_NV_API_EDGES
+  ass_nv_set_edges(assRendererB, assperf_get(AP_ARESTAS));
 #endif
   layBW = layBH = 0;
   printf("[ass] custom auto: second renderer (soft pass) created\n");
@@ -3324,7 +3346,10 @@ static void *ass_worker_loop(void *unused) {
       { double puro = ass_ms_entre(&c0, &b), pico;   // render without the wait for the lock
         __atomic_load(&assRenderPico, &pico, __ATOMIC_RELAXED);
         pico = puro > pico ? puro : pico * 0.95;
-        __atomic_store(&assRenderPico, &pico, __ATOMIC_RELAXED); }
+        __atomic_store(&assRenderPico, &pico, __ATOMIC_RELAXED);
+        { double med; __atomic_load(&assRenderMedia, &med, __ATOMIC_RELAXED);
+          med = med > 0.0 ? med * 0.9 + puro * 0.1 : puro;
+          __atomic_store(&assRenderMedia, &med, __ATOMIC_RELAXED); } }
       assMed.renders++; assMed.renderSomaUs += us;
       if (divOk) {   /* Split frame: under assFilaTrava, like the log that reads it */
         assDiv.quadros++; assDiv.msA += msPassA; assDiv.msB += msPassB;
@@ -4785,10 +4810,10 @@ static void ass_medir_locked(long long agora, int temTexto, long long inicioMax)
       }
       /* The A/B switches of 01/12/2026 (Subtitles > Style), so every log says
        * which way it ran, and what each one did in these 10 s. */
-      printf("[ass] 10s switches: fast index=%d reuse=%d gpu shapes=%d simple outlines=%d%s | reuse: shared=%ld rigid shared=%ld copied=%ld "
+      printf("[ass] 10s switches: fast index=%d reuse=%d simple outlines=%d edges=%d every frame=%d | reuse: shared=%ld rigid shared=%ld copied=%ld "
              "(%.1f MB not copied)%s\n",
-             assperf_get(AP_INDICE_RAPIDO), assperf_get(AP_REUSO), assperf_get(AP_GPU_FORMAS), assperf_get(AP_CONTORNO),
-             ass_gpu_formas_trilha() ? " (this track: on)" : "",
+             assperf_get(AP_INDICE_RAPIDO), assperf_get(AP_REUSO), assperf_get(AP_CONTORNO),
+             assperf_get(AP_ARESTAS), assperf_get(AP_QUADROS),
              reusoAcertos, reusoRigid, reusoCopias, reusoBytesPoupados / (1024.0 * 1024.0),
              ASS_REUSO_OK ? "" : " [libass without ids: rigid only]");
       reusoAcertos = reusoRigid = reusoCopias = 0; reusoBytesPoupados = 0;
@@ -4810,11 +4835,12 @@ static void ass_medir_locked(long long agora, int temTexto, long long inicioMax)
       if (dt > 0.0)
         printf("[ass] 10s tv: position readings=%d (%.1f/s, %d dropped) query avg=%.1fms max=%dms | "
                "free RAM=%ldMB | queue=%d frames %.1fMB | textures=%d %.1fMB | scale=%d%% busy=%d "
-               "(now %s) | ahead up to %dms (Tizen 4-6 %s)\n",
+               "(now %s, render avg %.1fms) | ahead up to %dms (Tizen 4-6 %s)\n",
                n, n / dt, fora, n ? (double)somaMs / n : 0.0, maxMs, memlog_livre_mb(),
                assFilaN, ass_fila_bytes_locked() / 1048576.0, assTcN, assTcBytes / 1048576.0,
                (int)(assperf_escala() * 100.0 + 0.5), assperf_pesado(),
                !assperf_pesado() ? "quiet" : ass_so_o_mais_novo() ? "newest only" : "every frame",
+               ass_render_media(),
                __atomic_exchange_n(&assAdianteMax, 0, __ATOMIC_RELAXED), assperf_tv_lenta() ? "yes" : "no");
       /* Render resolution (owner 19/11/2026): the mode, the scales in use
        * now, and what each pass cost on the split (busy) frames. */
@@ -4887,8 +4913,21 @@ void assrender_definir_fps(double fps) {
 }
 static double ass_fps(void) { double v; __atomic_load(&assFps, &v, __ATOMIC_RELAXED); return v; }
 /* Busy scene: only the newest frame is rendered (owner 23/11/2026: Every
- * frame Off, the row is gone). */
-static int ass_so_o_mais_novo(void) { return assperf_pesado(); }
+ * frame Off, the row is gone). Every frame Auto (owner 02/12/2026, "the
+ * animation going down isn't smooth", Kaguya S03E02 phone scene): the S95C
+ * rendered that scene in ~20 ms a frame, but busy = 300 ms of work a second,
+ * so it showed 154-174 of 240 frames and moving signs jumped. While the
+ * average render takes under 70 % of a video frame, every frame is rendered
+ * (the queue of up to 4 frames ahead takes the spikes); above it, the newest
+ * only, as before. */
+static int ass_so_o_mais_novo(void) {
+  double med, fps;
+  if (!assperf_pesado()) return 0;
+  if (!assperf_get(AP_QUADROS)) return 1;
+  fps = ass_fps();
+  __atomic_load(&assRenderMedia, &med, __ATOMIC_RELAXED);
+  return !(fps > 0.0 && med > 0.0 && med < 0.7 * 1000.0 / fps);
+}
 static long long ass_na_grade(long long ms) {
   /* O meio do quadro que contem `ms`. Folga de 0,02 quadro (<1 ms: o PTS
    * arredondado ao ms). Era 0,1 (4 ms): o letreiro trocava um tico ANTES do

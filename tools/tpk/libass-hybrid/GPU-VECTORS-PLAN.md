@@ -449,6 +449,55 @@ x86, 1 thread, `step0/lod/cmp.c` (every frame blended over grey, base vs LOD):
 - Expected on the S95C: Apothecary OP libass ~2x less (TV pass A was 18-58
   ms). Not expected to move Fate or Kaguya.
 
+## 5h. One build, every option (02/12/2026)
+
+Owner: options are cheaper than test builds; pixel error is fine for a real
+gain (the TV already draws blur at 50 %). Kaguya's problem is smoothness:
+"the animation of it going down isn't smooth" (S03E02 phone scene).
+
+**Why Kaguya stutters (log 3, 22:00-22:20):** the picture changed 154-174
+times per 10 s (240 = every frame) although renders took 7.6-19.8 ms on
+average. `busy` (assperf.c: > 300 ms of libass work per second) switches the
+worker to **newest only** (`ass_so_o_mais_novo`), and the old "Every frame"
+row that kept busy scenes on every frame was removed on 23/11. A moving sign
+then skips about one frame in three.
+
+Style rows on an ASS track now (all live, logged in `[ass] 10s switches:
+... simple outlines=N edges=N every frame=N`, and `[ass] 10s tv: ... (now
+every frame|newest only, render avg X ms)`):
+
+| Row | Values (default first) | What |
+|---|---|---|
+| Todos os quadros / Every frame | **Auto**, Off | Auto: a busy scene renders every frame while the average render (EWMA 10 %) is under 70 % of a video frame; Off = newest only, as since 23/11 |
+| Simplificar contornos | **1/8 px**, 1/4, 1/2, Off | `ass_nv_set_outline_lod` 8/16/32 (5g); Apothecary OP 1.87x / 2.37x / 2.72x |
+| Modo de arestas / Edge mode | **Off**, 1, 2 | `ass_nv_set_edges` = mpvNova `LIBASS_EXPERIMENTAL_EDGES` set live |
+| Índice rápido, Reaproveitar imagens | On, Off | fixes 1-2 |
+
+"Formas na GPU" (the stub) is gone; GPU rendering comes back as a real
+setting under Settings > Subtitles when it exists.
+
+Edge mode on x86 (`step0/lod/cmp.c`, base vs mode, every frame of the window):
+
+| Window | edges 1 | edges 2 | px > 16/255 (1 / 2) |
+|---|---|---|---|
+| Fate OP | 1.46x | 1.56x | 4.3 % / 6.6 % |
+| Fate ED | 1.46x | 1.61x | 3.4 % / 10.9 % |
+| Kaguya 22:13 | 1.49x | 1.64x | 2.0 % / 3.5 % |
+| Kaguya 4:40 | 1.39x | 1.58x | 5.9 % / 9.1 % |
+| Apothecary OP | 3.49x | 3.81x | 8.8 % / 19.5 % |
+
+By eye (`step0/lod/png/`, worst frame of each window, 2x): edges 1 = borders
+a touch thinner, blurs a little different; **edges 2 breaks borders** on the
+big kana in the Kaguya phone scene (ガ, "skills lol"). Default stays Off.
+
+Edge mode is not repeatable to the byte run to run (89 of 334 Kaguya frames,
+also with the environment variable and one thread), but by at most 1/255:
+invisible. `ass_nv_set_edges` = the environment variable otherwise.
+
+Not in this build: the flatten limit (the same 300-image limit also sends
+the next frame to one pass at blur resolution, so it is not a plain switch)
+and sticky event lanes in libass.
+
 ## 6. Open items from the 6a7c6c9 update (same branch)
 
 - Performance mode slowdown in upstream `5583460` (moving clip re-blurs a

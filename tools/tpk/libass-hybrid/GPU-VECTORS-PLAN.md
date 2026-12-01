@@ -152,6 +152,155 @@ Kill criteria at every step (what removed the GPU blur): if on the S95C or
 the armv7 Android TV the GPU path is not better on worst frame **and** app fps
 **and** RAM in the logged heavy scenes, remove it and record why here.
 
+## 5b. Step 0 results, real fansub files (01/12/2026)
+
+Corpus (owner's files): [Kaleido] Fate/strange Fake S01E02 signs, [GJM] My
+Dress-Up Darling S01E08, [FLE] Apothecary Diaries S02E02 signs, [MTBB]
+Kaguya-sama S03E02. Hybrid (6a7c6c9 + hybrid.patch) on x86_64, `-O3`,
+`LIBASS_RENDER_THREADS=1`, 1 blur thread, 1080p, 24 fps grid, embedded fonts.
+Counters: debug-only `ASS_NV_STATS` wrappers around `ass_outline_construct`,
+`ass_bitmap_construct`, `ass_composite_construct` and `blend_vector_clip`
+(tooling: `step0/add_stats.py`, `prof.c`, `build.sh` next to the .mks files;
+not in the repo). "small blur" = `\be` only or gaussian sigma^2 <= 1.62 px^2
+(`\blur` <= 1.5 at 1:1); the composite time includes the copy/combine.
+
+Heaviest 60 s window of each file (and a second one), % of libass time:
+
+| Window | mean / worst ms | glyph raster | drawing raster | small blur | big blur | vector clip | rest (parse, layout, cache) | **(b)+(e)** | **(b)+(c)+(e)** upper bound |
+|---|---|---|---|---|---|---|---|---|---|
+| Fate OP 2:02-3:02 | 10.1 / 56 | 28 % | 4 % | 0 % | 14 % | 0 % | 55 % | 0 % | 4 % |
+| Fate ED 22:33 | 5.8 / 30 | 8 % | 15 % | 5 % | 10 % | 0 % | 62 % | 0 % | 17 % |
+| Dress-Up 13:42 | 1.2 / 45 | 9 % | 5 % | 2 % | 56 % | 12 % | 16 % | 12 % | 19 % |
+| Apothecary OP 0:27-1:27 | 14.5 / 64 | **78 %** | 0 % | 4 % | 1 % | 0 % | 16 % | 0 % | 0 % |
+| Apothecary ED 22:40 | 3.4 / 36 | 2 % | 4 % | 1 % | 11 % | 1 % | 82 % | 1 % | 5 % |
+| Kaguya 22:13 | 2.4 / 35 | 15 % | 9 % | 33 % | 5 % | 2 % | 35 % | 2 % | **35 %** |
+| Kaguya 4:40 | 1.4 / 23 | 13 % | 5 % | 21 % | 5 % | 13 % | 43 % | 13 % | 23 % |
+
+Findings:
+- **(b) unblurred drawings is ~0 in every file.** Fansubbers blur nearly
+  everything: across all 4 full episodes only 391 of ~324 k drawing
+  composites (and ~2.5 k of ~1.17 M composites overall) had no blur.
+  Target B as written has nothing to accelerate.
+- **(e) vector clips: 0-13 %.** Never near the gate.
+- **(c) small-blur drawings** only pass the gate in one window (Kaguya 22:13,
+  35 % upper bound: drawing raster counted whole). Elsewhere 0-23 %.
+- **Glyph rasterization is the biggest vector cost** where it hurts most:
+  Apothecary OP rasterizes ~208 glyph bitmaps per frame (animated text, cache
+  misses every frame) = 78 % of libass time, the worst window of all. The
+  plan keeps glyphs on the CPU, so A/B/C don't touch it.
+- Big blur is the largest bucket only in Dress-Up (56 %); small blur 0-33 %.
+- Uploads (8-bit image bytes not present in the previous frame): 225-946 KB
+  per frame in these windows; not yet split by category.
+- On the S95C (owner log 1, Kaguya S03E02 at 22:12, 01/12/2026): libass 3-7 ms per frame,
+  the app's `copy` 4.6-7.8 ms, i.e. libass is under half of the subtitle cost.
+
+**Go / no-go (x86 shares, armv7 not yet measured): no-go for A and B.**
+(Superseded for C by 5c: with glyph outlines included, C passes in 3 windows.)
+Only C on drawings in one Kaguya scene reaches 30 %. Better next targets from
+this data: (1) the app-side `copy` on the S95C; (2) why animated glyphs miss
+the bitmap cache every frame (Apothecary OP); (3) big blur on Dress-Up-style
+glows (CPU, already threaded).
+Not covered: armv7 shares (this image's qemu has no plugin support; qemu
+timings are not CPU timings), per-category upload bytes, Android armv7 TV.
+
+## 5c. "Vectors on the GPU" measured as the idea says: shapes, not blur (01/12/2026)
+
+The idea is not "blur on the GPU" (that was 0005 + assgpublur, section 1)
+but "the GPU draws the vectors; the CPU keeps the blur where a blur is
+really needed". So the candidate is every run with **no or small blur**
+(`\be`, `\blur` <= 1.5), glyphs **and** drawings: the GPU fills its outline
+(fill, border stroke, shadow offset), small blur = feathered edge. Big blurs
+(glows, soft shadows) stay on the CPU. Same counters, plus: libass ms of each
+run incl. the raster of its bitmaps, image bytes by run class, and how many
+rebuilt bitmaps were of an outline shape already rasterized before.
+
+| Window | GPU-candidate share of libass time (glyph + drawing) | share of new image bytes | same shape rebuilt |
+|---|---|---|---|
+| Fate OP | 0 % (all big glows) | 0 % | 98-100 % |
+| Fate ED | 22 % (4 + 18) | 48 % | 97-100 % |
+| Dress-Up | 6 % | 9 % | 84-99 % |
+| Apothecary OP | **78 %** (all glyphs) | **65 %** | 100 % |
+| Apothecary ED | 1 % | 3 % | 97-100 % |
+| Kaguya 22:13 | **42 %** (12 + 30) | **74 %** | 53-98 % |
+| Kaguya 4:40 | **34 %** (26 + 9) | **70 %** | 73-99 % |
+
+- **"Same shape rebuilt" is the core finding:** 84-100 % of the bitmaps libass
+  builds in these scenes are outlines it already rasterized; only the
+  position (subpixel), scale or rotation changed. That is the work a GPU does
+  for free: keep the outline as geometry, change a matrix per frame. On the
+  CPU every such frame costs a rasterize + composite + copy + upload.
+- With glyphs included, 3 of 7 heavy windows pass the 30 % gate on time and
+  the same 3 pass it on upload bytes (65-74 %). Drawings alone pass only in
+  Kaguya 22:13. So the plan's "glyph text stays on the CPU" (section 3) is
+  what made A/B look small: **target C must include glyph outlines**.
+- Fate OP shows the limit: when everything has a big glow, a GPU shape still
+  needs the CPU glow, so nothing moves to the GPU. "Blur only where needed"
+  means those stay as today.
+- Geometry is small: 5-600 outline points per run (2 k for Apothecary's
+  karaoke lines) vs 0.1-0.6 MB of bitmap per frame.
+
+What the GPU side must reproduce per run (libass semantics, not only fills):
+nonzero fill of the outline (glyph curves included, so analytic AA, no MSAA
+on the TV window: depth/stencil/msaa = 0 in the log), border = stroked
+outline (libass gives it, also an outline), the `ass_fix_outline` rule
+(border under the fill), shadow = offset copy, overlapping glyphs of a run
+combined before colour (MAX blend into a small alpha target, then colourize),
+and the stacking key. Small blur only as a feather approximation ->
+Performance mode only. Exact mode stays CPU.
+
+## 5d. The app's copy path (`ass_frame_merge_rigid`, `[ass] cost ... copy=`)
+
+Every frame it mallocs and row-copies **every** image of pass A and pass B,
+plus every rigid-cache hit (`memcpy(out->bitmap, rim->bitmap, sz)`), under
+`assRigidTrava`; then `ass_frame_chaves` hashes every byte again to find the
+texture (`keys=`). Most of those images are the same as last frame: the GL
+texture cache (`ass_tc_obter`, by content key) already skips their upload,
+so the copy and the hash are pure CPU waste.
+
+Host simulation of that copy on the same windows (x86, ms per frame):
+copy all 0.24-1.38 ms vs copy only images not in the last frame 0.06-0.53 ms
+(40-90 % less; Apothecary ED: 5.4 MB/frame of images, 0.46 MB new).
+On the S95C the same stage is 4.6-7.8 ms (more than libass), so the win
+there should be bigger in ms.
+
+Fix, app side only except one small libass hook:
+1. Rigid hits: share the cached bitmap (refcount), don't copy; `rim->chave`
+   is already known.
+2. libass images: a stable id per composite (hybrid.patch: serial in
+   `CompositeHashValue`, `ass_nv_image_id(img)` = serial + offset). Same id +
+   w/h as last frame -> reuse last frame's buffer and texture key: no malloc,
+   no memcpy, no hash, no upload.
+3. Hold `assRigidTrava` only for the lookups, not for the copies.
+This also makes the later GPU-vector path cheaper: candidates never enter
+the copy at all.
+
+## 5e. S95C baseline, current build (owner log 2, 01/12/2026)
+
+Same scenes on the TV (`[ass] cost` per subtitle frame, avg / max ms; trocas =
+subtitle pictures shown per 10 s, 240 = full 24 fps):
+
+| Scene | libass A+B | copy | flat | scan | render avg / max | trocas / 10 s | nv-assrender |
+|---|---|---|---|---|---|---|---|
+| Kaguya S03E02 ~22:12 | 6.5-13 | **5-10** | 0-0.2 | 0.5-1.5 | 16-30 / 142 | 94-203 | 12-30 % |
+| Apothecary S02E02 OP (FLE BD, Cytox) | **27-58** / 355 | 3-6 | 5-13 | 1-3 | 36-80 / 405 | **26-144** | 43-136 % |
+| Fate strange Fake S01E02 OP (PMR) | **20-32** / 251 | 3-6 | 7-10 | **7-18** | 38-74 / 363 | 71-209 | 43-134 % |
+
+- **Apothecary OP is the visible problem**: the subtitle animation reaches
+  only 3-14 pictures/s (trocas 26-144 of 240), with 87-131 of ~130 frames
+  over the image limit (flattened on the CPU, 570 images/frame). On the host
+  this window is 78 % small-blur glyph raster with 100 % same-shape rebuilds:
+  the exact case for GPU vectors (5c).
+- **Fate OP**: libass time is big glows (CPU stays), plus the app's event
+  `scan` growing with the harvested events (7.6 ms at 4 k events -> 17.8 ms
+  at 75 k; 20-24 full index rebuilds per 10 s in `ass_idx_*`, O(n) each as
+  mkvass adds events). App-side fix: append/merge into the index instead of
+  a full rebuild per harvest batch.
+- **Kaguya**: libass is small; `copy` is as large as libass -> 5d.
+- `flat` (CPU flatten of overloaded frames) is 5-13 ms in both OPs; fewer
+  images per frame (GPU vectors) would avoid it too.
+- The TV is ~3-4x slower than one x86 thread here even with 4 event threads:
+  Apothecary OP host mean 14.5 ms vs TV pass A 27-58 ms.
+
 ## 6. Open items from the 6a7c6c9 update (same branch)
 
 - Performance mode slowdown in upstream `5583460` (moving clip re-blurs a

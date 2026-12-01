@@ -44,6 +44,11 @@ enum {
   AP_LIBASS,       // 1 = libass draws ASS/SSA; 0 = dialogue only, as plain text
   AP_ASSTAM,       // dialogue size, %: 50..200 (100)
   AP_ASSOPAC,      // dialogue opacity, %: 20..100 (100)
+  /* A/B switches for the 01/12/2026 work (tools/tpk/libass-hybrid/
+   * GPU-VECTORS-PLAN.md), so one build compares both ways on the TV: */
+  AP_INDICE_RAPIDO,  // 1 = the event index takes new/dropped events in place (no full rebuild per batch)
+  AP_REUSO,          // 1 = images unchanged since the last frame (and rigid hits) are shared, not copied
+  AP_GPU_FORMAS,     // 1 = no/small-blur shapes drawn by the GPU (Performance: pixels change); fixed per track
   AP_N
 };
 /* The renderer's test rows are gone (owner 23/11/2026, "we have good values"):

@@ -1041,10 +1041,10 @@ index 0000000..fb245ee
 +#undef RESCALE_AB
 +#undef RESCALE_C
 diff --git a/libass/ass.h b/libass/ass.h
-index 851ca7c..889ffe3 100644
+index 851ca7c..93a0268 100644
 --- a/libass/ass.h
 +++ b/libass/ass.h
-@@ -848,6 +848,71 @@ void *ass_malloc(size_t size);
+@@ -848,6 +848,81 @@ void *ass_malloc(size_t size);
   */
  void ass_free(void *ptr);
  
@@ -1106,6 +1106,16 @@ index 851ca7c..889ffe3 100644
 + * images of the two passes by it (stable) gives libass's own order.
 + */
 +unsigned long long ass_nv_image_key(const ASS_Image *img);
++
++/*
++ * Nuvio (01/12/2026): an id of the image's PIXELS. Two images with the same id
++ * and the same w/h hold the same bytes, also across frames and renderers: the
++ * pixels belong to a cache entry that never changes while it lives, and a
++ * rebuilt entry gets a new id. The app reuses its own copy of the last frame's
++ * picture instead of copying it again. 0 = no bitmap.
++ */
++#define ASS_NV_API_IMAGE_ID 1
++unsigned long long ass_nv_image_id(const ASS_Image *img);
 +
 +/*
 + * 1 = dialogue lines are not drawn (the app draws them as its own text);
@@ -1210,6 +1220,18 @@ index 6a71267..99d23ed 100644
  #endif
      ASS_CPU_FLAG_ALL           = 0x0FFF,
      ASS_FLAG_LARGE_TILES       = 0x1000,
+diff --git a/libass/ass_cache.h b/libass/ass_cache.h
+index c16bd40..b2d521e 100644
+--- a/libass/ass_cache.h
++++ b/libass/ass_cache.h
+@@ -32,6 +32,7 @@ typedef uint64_t ass_hashcode;
+ 
+ typedef struct {
+     Bitmap bm, bm_o, bm_s;
++    uint64_t nv_serial;   // Nuvio: unique per built composite (ass_nv_image_id)
+ } CompositeHashValue;
+ 
+ typedef struct {
 diff --git a/libass/ass_cache_template.h b/libass/ass_cache_template.h
 index c959460..fac8b76 100644
 --- a/libass/ass_cache_template.h
@@ -1223,26 +1245,50 @@ index c959460..fac8b76 100644
      STRING(text)
  END(EventHashKey)
 diff --git a/libass/ass_render.c b/libass/ass_render.c
-index 022c332..79dc71b 100644
+index 022c332..70161d9 100644
 --- a/libass/ass_render.c
 +++ b/libass/ass_render.c
-@@ -295,6 +295,7 @@ static ASS_Image *my_draw_bitmap(unsigned char *bitmap, int bitmap_w,
+@@ -267,6 +267,13 @@ void ass_renderer_done(ASS_Renderer *render_priv)
+     free(render_priv);
+ }
+ 
++// Nuvio: serials for ass_nv_image_id, unique in the process.
++static uint64_t nv_serial_seq;
++static uint64_t nv_serial_next(void)
++{
++    return __atomic_add_fetch(&nv_serial_seq, 1, __ATOMIC_RELAXED);
++}
++
+ /**
+  * \brief Create a new ASS_Image
+  * Parameters are the same as ASS_Image fields.
+@@ -295,6 +302,8 @@ static ASS_Image *my_draw_bitmap(unsigned char *bitmap, int bitmap_w,
      ass_cache_inc_ref(source);
      img->buffer = source ? NULL : bitmap;
      img->ref_count = 0;
 +    img->nv_key = 0;
++    img->nv_serial = source ? source->nv_serial : nv_serial_next();
  
      return &img->result;
  }
-@@ -307,6 +308,7 @@ static ASS_Image *clone_image(const ASS_Image *img, void *holder)
+@@ -307,6 +316,8 @@ static ASS_Image *clone_image(const ASS_Image *img, void *holder)
          return NULL;
      clone->result = *img;
      clone->result.next = NULL;
 +    clone->nv_key = ((const ASS_ImagePriv *) img)->nv_key;   // Nuvio 0004
++    clone->nv_serial = ((const ASS_ImagePriv *) img)->nv_serial;
      clone->source = holder;
      ass_cache_inc_ref(holder);
      clone->buffer = NULL;
-@@ -1102,6 +1104,18 @@ static void blend_vector_clip(RenderContext *state, ASS_Image *head)
+@@ -1095,6 +1106,7 @@ static void blend_vector_clip(RenderContext *state, ASS_Image *head)
+         priv->buffer = cur->bitmap = nbuffer;
+         ass_cache_dec_ref(priv->source);
+         priv->source = NULL;
++        priv->nv_serial = nv_serial_next();   // new pixels
+     }
+ }
+ 
+@@ -1102,6 +1114,18 @@ static void blend_vector_clip(RenderContext *state, ASS_Image *head)
   * \brief Convert TextInfo struct to ASS_Image list
   * Splits glyphs in halves when needed (for \kf karaoke).
   */
@@ -1261,7 +1307,7 @@ index 022c332..79dc71b 100644
  static ASS_Image *render_text(RenderContext *state)
  {
      ASS_Image *head;
-@@ -1112,33 +1126,39 @@ static ASS_Image *render_text(RenderContext *state)
+@@ -1112,33 +1136,39 @@ static ASS_Image *render_text(RenderContext *state)
  
      for (unsigned i = 0; i < n_bitmaps; i++) {
          CombinedBitmapInfo *info = &bitmaps[i];
@@ -1304,7 +1350,7 @@ index 022c332..79dc71b 100644
  
          if ((info->effect_type == EF_KARAOKE)
                  || (info->effect_type == EF_KARAOKE_KO)) {
-@@ -1163,6 +1183,7 @@ static ASS_Image *render_text(RenderContext *state)
+@@ -1163,6 +1193,7 @@ static ASS_Image *render_text(RenderContext *state)
                  render_glyph(state, info->bm, info->x, info->y, info->c[0],
                               0, 1000000, tail, IMAGE_TYPE_CHARACTER, info->image);
          }
@@ -1312,7 +1358,7 @@ index 022c332..79dc71b 100644
      }
  
      *tail = 0;
-@@ -1215,7 +1236,7 @@ static ASS_Style *handle_selective_style_overrides(RenderContext *state,
+@@ -1215,7 +1246,7 @@ static ASS_Style *handle_selective_style_overrides(RenderContext *state,
      *new = *rstyle;
  
      state->apply_font_scale =
@@ -1321,7 +1367,7 @@ index 022c332..79dc71b 100644
  
      // On positioned events, do not apply most overrides.
      if (explicit)
-@@ -1450,6 +1471,15 @@ init_render_context(RenderContext *state, ASS_Event *event)
+@@ -1450,6 +1481,15 @@ init_render_context(RenderContext *state, ASS_Event *event)
      }
      state->explicit = state->evt_type != EVENT_NORMAL ||
                        ass_event_has_hard_overrides(event->Text);
@@ -1337,7 +1383,7 @@ index 022c332..79dc71b 100644
  
      ass_reset_render_context(state, NULL);
      state->alignment = state->style->Alignment;
-@@ -3135,6 +3165,11 @@ static void set_composite_viewport(RenderContext *state, CombinedBitmapInfo *inf
+@@ -3135,6 +3175,11 @@ static void set_composite_viewport(RenderContext *state, CombinedBitmapInfo *inf
           (has_vector_clip && area >= 16 * 1024 &&
            visible <= area / 2 && area - visible >= 12 * 1024)) &&
          !composite_clip_moving(renderer, info, x0, y0, x1, y1);
@@ -1349,7 +1395,7 @@ index 022c332..79dc71b 100644
      if (giant_worthwhile || clipped_worthwhile) {
          key->viewport = (ASS_Rect){x0, y0, x1, y1};
          key->viewport_align = viewport_align;
-@@ -3188,6 +3223,24 @@ static void render_and_combine_glyphs(RenderContext *state,
+@@ -3188,6 +3233,24 @@ static void render_and_combine_glyphs(RenderContext *state,
                  flags |= FILTER_FILL_IN_BORDER;
  
              if (new_run) {
@@ -1374,7 +1420,7 @@ index 022c332..79dc71b 100644
                  if (nb_bitmaps >= text_info->max_bitmaps) {
                      size_t new_size = 2 * text_info->max_bitmaps;
                      if (!ASS_REALLOC_ARRAY(text_info->combined_bitmaps, new_size))
-@@ -3206,6 +3259,10 @@ static void render_and_combine_glyphs(RenderContext *state,
+@@ -3206,6 +3269,10 @@ static void render_and_combine_glyphs(RenderContext *state,
                  current_info->effect_timing = info->effect_timing;
                  current_info->leftmost_x = OUTLINE_MAX;
  
@@ -1385,7 +1431,7 @@ index 022c332..79dc71b 100644
                  FilterDesc *filter = &current_info->filter;
                  filter->flags = flags;
                  filter->be = info->be;
-@@ -3240,8 +3297,17 @@ static void render_and_combine_glyphs(RenderContext *state,
+@@ -3240,8 +3307,17 @@ static void render_and_combine_glyphs(RenderContext *state,
              ASS_Vector pos, pos_o;
              info->pos.x = double_to_d6(device_x + d6_to_double(info->pos.x) * render_priv->par_scale_x);
              info->pos.y = double_to_d6(device_y) + info->pos.y;
@@ -1404,7 +1450,15 @@ index 022c332..79dc71b 100644
  
              if (!info->bm && !info->bm_o)
                  continue;
-@@ -3663,6 +3729,7 @@ static void add_background(RenderContext *state, EventImages *event_images)
+@@ -3484,6 +3560,7 @@ size_t ass_composite_construct(void *key, void *value, void *priv)
+     CompositeHashKey *k = key;
+     CompositeHashValue *v = value;
+     memset(v, 0, sizeof(*v));
++    v->nv_serial = nv_serial_next();
+ 
+     if (ctx->base) {
+         const CompositeHashValue *base = ctx->base;
+@@ -3663,6 +3740,7 @@ static void add_background(RenderContext *state, EventImages *event_images)
      ASS_Image *img = my_draw_bitmap(nbuffer, w, h, w, left, top,
                                      clr, NULL);
      if (img) {
@@ -1412,7 +1466,7 @@ index 022c332..79dc71b 100644
          img->next = event_images->imgs;
          event_images->imgs = img;
      }
-@@ -3745,6 +3812,12 @@ render_event(RenderContext *state, ASS_Event *event,
+@@ -3745,6 +3823,12 @@ render_event(RenderContext *state, ASS_Event *event,
      init_render_context(state, event);
      FLE_START;
  
@@ -1425,7 +1479,7 @@ index 022c332..79dc71b 100644
      if (!parse_events(state, event))
          return false;
  
-@@ -3949,10 +4022,23 @@ render_event(RenderContext *state, ASS_Event *event,
+@@ -3949,10 +4033,23 @@ render_event(RenderContext *state, ASS_Event *event,
      event_images->event = event;
      event_images->imgs = render_text(state);
  
@@ -1450,7 +1504,7 @@ index 022c332..79dc71b 100644
      ass_shaper_cleanup(state->shaper, text_info);
      free_render_context(state);
      FLE_PHASE(5);
-@@ -3972,13 +4058,15 @@ struct event_construct {
+@@ -3972,13 +4069,15 @@ struct event_construct {
  static void update_timed_plateau_hint(ASS_Renderer *render_priv, ASS_Event *event,
                                        const RenderContext *state)
  {
@@ -1471,7 +1525,7 @@ index 022c332..79dc71b 100644
      known->timed_text = event->Text;
      known->timed_look = render_priv->look_generation;
      known->transparent_from = 0;
-@@ -4102,7 +4190,8 @@ ass_render_event(RenderContext *state, ASS_Event *event,
+@@ -4102,7 +4201,8 @@ ass_render_event(RenderContext *state, ASS_Event *event,
                   EventImages *event_images)
  {
      ASS_Renderer *render_priv = state->renderer;
@@ -1481,7 +1535,7 @@ index 022c332..79dc71b 100644
      if (!event->Text || event->Duration < EVENT_CACHE_MIN_MS)
          return render_event(state, event, event_images);
  
-@@ -4146,6 +4235,7 @@ ass_render_event(RenderContext *state, ASS_Event *event,
+@@ -4146,6 +4246,7 @@ ass_render_event(RenderContext *state, ASS_Event *event,
          .margin_v = event->MarginV,
          .plateau_from = key_from,
          .plateau_until = key_until,
@@ -1489,7 +1543,7 @@ index 022c332..79dc71b 100644
          .effect = { effect, strlen(effect) },
          .text = { event->Text, text_len },
      };
-@@ -4396,6 +4486,12 @@ static void update_look(ASS_Renderer *priv)
+@@ -4396,6 +4497,12 @@ static void update_look(ASS_Renderer *priv)
      look_append_style(priv, &priv->user_override_style, false);
      look_append_int(priv, priv->render_id);
      look_append_int(priv, priv->experimental_edges);
@@ -1502,7 +1556,7 @@ index 022c332..79dc71b 100644
      look_append_size(priv, priv->num_emfonts);
      look_append_u32(priv, ass_fontselect_generation(priv->fontselect));
      look_append_double(priv, priv->par_scale_x);
-@@ -5447,29 +5543,33 @@ static int cmp_event_layer(const void *p1, const void *p2)
+@@ -5447,29 +5554,33 @@ static int cmp_event_layer(const void *p1, const void *p2)
  static ASS_RenderPriv *get_render_priv(ASS_Renderer *render_priv,
                                         ASS_Event *event)
  {
@@ -1556,18 +1610,19 @@ index 022c332..79dc71b 100644
  
  static int overlap(Rect *s1, Rect *s2)
 diff --git a/libass/ass_render.h b/libass/ass_render.h
-index 7b0b92e..fcb4f6c 100644
+index 7b0b92e..823eab2 100644
 --- a/libass/ass_render.h
 +++ b/libass/ass_render.h
-@@ -65,6 +65,7 @@ typedef struct {
+@@ -65,6 +65,8 @@ typedef struct {
      void *source;               // the cache value its bitmap belongs to, held
      unsigned char *buffer;
      size_t ref_count;
 +    unsigned long long nv_key;      // ass_nv_image_key (0004)
++    uint64_t nv_serial;             // Nuvio: its pixels' owner (composite serial, or its own)
  } ASS_ImagePriv;
  
  typedef struct {
-@@ -127,6 +128,7 @@ typedef struct {
+@@ -127,6 +129,7 @@ typedef struct {
      int x, y;
      Bitmap *bm, *bm_o, *bm_s;   // glyphs, outline, shadow bitmaps
      CompositeHashValue *image;
@@ -1575,7 +1630,7 @@ index 7b0b92e..fcb4f6c 100644
  } CombinedBitmapInfo;
  
  typedef struct {
-@@ -309,6 +311,8 @@ struct render_context {
+@@ -309,6 +312,8 @@ struct render_context {
      int apply_font_scale;
      // whether this is assumed to be explicitly positioned
      int explicit;
@@ -1584,7 +1639,7 @@ index 7b0b92e..fcb4f6c 100644
  
      double screen_scale_x;
      double screen_scale_y;
-@@ -410,6 +414,11 @@ struct ass_renderer {
+@@ -410,6 +415,11 @@ struct ass_renderer {
      uint64_t last_event_render_ns;
      ClipMemoEntry clip_memo[CLIP_MEMO_SIZE];
      ClipMemoEntry composite_clip_memo[CLIP_MEMO_SIZE];
@@ -1597,7 +1652,7 @@ index 7b0b92e..fcb4f6c 100644
  
  typedef struct render_priv {
 diff --git a/libass/ass_render_api.c b/libass/ass_render_api.c
-index 7912119..82c1106 100644
+index 7912119..25d460b 100644
 --- a/libass/ass_render_api.c
 +++ b/libass/ass_render_api.c
 @@ -25,6 +25,7 @@
@@ -1608,7 +1663,7 @@ index 7912119..82c1106 100644
  
  static void ass_reconfigure(ASS_Renderer *priv)
  {
-@@ -303,6 +304,80 @@ bool ass_clone_render_settings(ASS_Renderer *dst, const ASS_Renderer *src,
+@@ -303,6 +304,90 @@ bool ass_clone_render_settings(ASS_Renderer *dst, const ASS_Renderer *src,
      dst->settings.shaper = src->settings.shaper;
      dst->settings.use_margins = src->settings.use_margins;
      dst->render_id = src->render_id;
@@ -1647,6 +1702,16 @@ index 7912119..82c1106 100644
 +unsigned long long ass_nv_image_key(const ASS_Image *img)
 +{
 +    return img ? ((const ASS_ImagePriv *) img)->nv_key : 0;
++}
++
++unsigned long long ass_nv_image_id(const ASS_Image *img)
++{
++    if (!img || !img->bitmap)
++        return 0;
++    uint64_t s = ((const ASS_ImagePriv *) img)->nv_serial;
++    uint64_t h = s * 0x9E3779B97F4A7C15ULL ^ (uint64_t) (uintptr_t) img->bitmap * 0xC2B2AE3D27D4EB4FULL;
++    h ^= h >> 29;
++    return h ? h : 1;
 +}
 +
 +void ass_nv_set_skip_dialogue(ASS_Renderer *priv, int skip)

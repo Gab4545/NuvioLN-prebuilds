@@ -251,7 +251,40 @@ typedef struct {
   unsigned long long chave;   // assperf: conteudo (bitmap + w + h); 0 = nao calculada
   float esc;                  // the soft (blur) pass: its own pixels per layout unit; 0 = the frame's
   float subX, subY;           // fractional offset in this image's pixel space (rigid cache)
+  int compart;                // 1 = `bitmap` is a shared buffer (ass_buf_*), else plain malloc
 } AssCpuImage;
+
+/* SHARED BITMAPS (AP_REUSO, 01/12/2026). The worker copied every image of every
+ * subtitle frame (malloc + row memcpy), then hashed every byte for the texture
+ * cache, although most images had not changed since the last frame (S95C:
+ * `copy` 5-10 ms per frame in Kaguya S03E02, as much as libass). An image the
+ * last frame had (same libass id, ass_nv_image_id) and a rigid-cache hit now
+ * point at the same buffer: a reference, no copy, the texture key kept. The
+ * buffers are never written after they are filled, so sharing is safe across
+ * the worker, the queue and the GL thread. */
+typedef struct { int ref; int pad; unsigned long long chave; } AssBufCab;   // 16 bytes: the data stays aligned
+static unsigned char *ass_buf_novo(size_t n) {
+  AssBufCab *c = (AssBufCab *)malloc(sizeof *c + (n ? n : 1));
+  if (!c) return NULL;
+  c->ref = 1; c->pad = 0; c->chave = 0;
+  return (unsigned char *)(c + 1);
+}
+static unsigned char *ass_buf_ref(unsigned char *p) {
+  __atomic_add_fetch(&((AssBufCab *)p - 1)->ref, 1, __ATOMIC_RELAXED);
+  return p;
+}
+static void ass_buf_soltar(unsigned char *p) {
+  AssBufCab *c;
+  if (!p) return;
+  c = (AssBufCab *)p - 1;
+  if (__atomic_sub_fetch(&c->ref, 1, __ATOMIC_ACQ_REL) == 0) free(c);
+}
+static unsigned long long ass_buf_chave(const unsigned char *p) { return ((const AssBufCab *)p - 1)->chave; }
+static void ass_buf_chave_definir(unsigned char *p, unsigned long long k) { ((AssBufCab *)p - 1)->chave = k; }
+static void ass_img_soltar(AssCpuImage *im) {
+  if (im->compart) ass_buf_soltar(im->bitmap); else free(im->bitmap);
+  im->bitmap = NULL; im->compart = 0;
+}
 
 typedef struct {
   AssCpuImage *images;
@@ -770,7 +803,7 @@ static void ass_iniciar_locked(int sistema) {
 
 static void ass_frame_liberar(AssCpuFrame *frame) {
   int i;
-  for (i = 0; i < frame->count; i++) free(frame->images[i].bitmap);
+  for (i = 0; i < frame->count; i++) ass_img_soltar(&frame->images[i]);
   free(frame->images);
   memset(frame, 0, sizeof *frame);
 }
@@ -830,6 +863,113 @@ static unsigned long long ass_chave_bitmap(const unsigned char *b, int w, int h,
   return hsh ? hsh : 1;
 }
 
+/* The last frame's images by libass id (AP_REUSO): worker thread only. Each
+ * entry holds a reference on its buffer until the next frame is copied. */
+#if defined(ASS_NV_API_IMAGE_ID)
+#define ASS_REUSO_OK 1
+#else
+#define ASS_REUSO_OK 0
+#endif
+/* GPU shapes (AP_GPU_FORMAS) as decided when the track loaded: the mode stays
+ * fixed to the end of the track (owner 01/12/2026, no switching mid-file). */
+static int assGpuFormasTrilha;
+static int ass_gpu_formas_trilha(void) { return __atomic_load_n(&assGpuFormasTrilha, __ATOMIC_RELAXED); }
+typedef struct { unsigned long long id; int w, h; unsigned char *buf; } AssReusoEnt;
+static AssReusoEnt *reusoAnt, *reusoNovo;
+static int reusoAntN, reusoNovoN, reusoAntCap, reusoNovoCap;
+static int *reusoHash, reusoHashCap;
+static long reusoAcertos, reusoCopias, reusoRigid;   // 10 s counters ([ass] 10s switches)
+static double reusoBytesPoupados;
+static unsigned ass_reuso_h(unsigned long long id) { id *= 0x9E3779B97F4A7C15ULL; return (unsigned)(id >> 32); }
+static unsigned char *ass_reuso_achar(unsigned long long id, int w, int h) {
+  unsigned i;
+  if (!reusoHashCap) return NULL;
+  for (i = ass_reuso_h(id) & (unsigned)(reusoHashCap - 1); reusoHash[i] >= 0; i = (i + 1) & (unsigned)(reusoHashCap - 1)) {
+    const AssReusoEnt *e = &reusoAnt[reusoHash[i]];
+    if (e->id == id && e->w == w && e->h == h) return e->buf;
+  }
+  return NULL;
+}
+static void ass_reuso_anotar(unsigned long long id, int w, int h, unsigned char *buf) {
+  if (reusoNovoN == reusoNovoCap) {
+    int nc = reusoNovoCap ? reusoNovoCap * 2 : 256;
+    AssReusoEnt *nv = (AssReusoEnt *)realloc(reusoNovo, (size_t)nc * sizeof *nv);
+    if (!nv) return;   // not remembered: copied again next frame
+    reusoNovo = nv; reusoNovoCap = nc;
+  }
+  reusoNovo[reusoNovoN].id = id; reusoNovo[reusoNovoN].w = w; reusoNovo[reusoNovoN].h = h;
+  reusoNovo[reusoNovoN].buf = ass_buf_ref(buf);
+  reusoNovoN++;
+}
+/* Start of a frame's copy: what an aborted copy noted goes. */
+static void ass_reuso_comecar(void) {
+  int i;
+  for (i = 0; i < reusoNovoN; i++) ass_buf_soltar(reusoNovo[i].buf);
+  reusoNovoN = 0;
+}
+/* End of a frame's copy: it becomes "the last frame". */
+static void ass_reuso_virar(void) {
+  AssReusoEnt *t; int tc, i, hc;
+  for (i = 0; i < reusoAntN; i++) ass_buf_soltar(reusoAnt[i].buf);
+  t = reusoAnt; tc = reusoAntCap;
+  reusoAnt = reusoNovo; reusoAntN = reusoNovoN; reusoAntCap = reusoNovoCap;
+  reusoNovo = t; reusoNovoCap = tc; reusoNovoN = 0;
+  for (hc = 64; hc < 2 * reusoAntN + 2; hc *= 2) {}
+  if (hc != reusoHashCap) {
+    int *nh = (int *)realloc(reusoHash, (size_t)hc * sizeof *nh);
+    if (!nh) { reusoHashCap = 0; return; }
+    reusoHash = nh; reusoHashCap = hc;
+  }
+  for (i = 0; i < reusoHashCap; i++) reusoHash[i] = -1;
+  for (i = 0; i < reusoAntN; i++) {
+    unsigned h = ass_reuso_h(reusoAnt[i].id) & (unsigned)(reusoHashCap - 1);
+    while (reusoHash[h] >= 0) h = (h + 1) & (unsigned)(reusoHashCap - 1);
+    reusoHash[h] = i;
+  }
+}
+/* `dst` gets the picture of `im`: the last frame's buffer when libass says it
+ * is the same one, else a copy. hashear: the texture key now (else later, in
+ * ass_frame_chaves). 0 = no memory. */
+static int ass_img_encher(AssCpuImage *dst, const ASS_Image *im, int hashear) {
+  size_t bytes = (size_t)im->w * (size_t)im->h;
+  unsigned char *b;
+  int y;
+#if ASS_REUSO_OK
+  unsigned long long id = 0;
+  if (assperf_get(AP_REUSO)) {
+    id = ass_nv_image_id(im);
+    b = id ? ass_reuso_achar(id, im->w, im->h) : NULL;
+    if (b) {
+      dst->bitmap = ass_buf_ref(b); dst->compart = 1;
+      dst->chave = ass_buf_chave(b);
+      if (!dst->chave && hashear) { dst->chave = ass_chave_bitmap(b, im->w, im->h, 0u); ass_buf_chave_definir(b, dst->chave); }
+      ass_reuso_anotar(id, im->w, im->h, b);
+      reusoAcertos++; reusoBytesPoupados += (double)bytes;
+      return 1;
+    }
+    b = ass_buf_novo(bytes);
+    if (!b) return 0;
+    for (y = 0; y < im->h; y++)
+      memcpy(b + (size_t)y * (size_t)im->w, im->bitmap + (size_t)y * (size_t)im->stride, (size_t)im->w);
+    dst->bitmap = b; dst->compart = 1;
+    dst->chave = hashear ? ass_chave_bitmap(b, im->w, im->h, 0u) : 0;
+    if (dst->chave) ass_buf_chave_definir(b, dst->chave);
+    if (id) ass_reuso_anotar(id, im->w, im->h, b);
+    reusoCopias++;
+    return 1;
+  }
+#endif
+  b = (unsigned char *)malloc(bytes ? bytes : 1);
+  if (!b) return 0;
+  for (y = 0; y < im->h; y++)
+    memcpy(b + (size_t)y * (size_t)im->w, im->bitmap + (size_t)y * (size_t)im->stride, (size_t)im->w);
+  dst->bitmap = b; dst->compart = 0;
+  /* Texture cache key (new engine). Alpha 8-bit is tinted at draw time:
+   * the same bitmap serves any colour. */
+  dst->chave = hashear ? ass_chave_bitmap(b, im->w, im->h, 0u) : 0;
+  return 1;
+}
+
 
 /* Split frames (owner 19/11/2026): the sharp pass `a` and the soft pass `b`
  * merged in libass's stacking order (ass_nv_image_key, libass-nv 0004: both
@@ -840,6 +980,7 @@ static int ass_frame_copiar2(ASS_Image *a, ASS_Image *b, float escB, AssCpuFrame
   int n = 0, i = 0;
   size_t total = 0;
   memset(out, 0, sizeof *out);
+  ass_reuso_comecar();
   for (p = a; p; p = p->next) {
     if (p->bitmap && p->w > 0 && p->h > 0 && p->stride >= p->w) n++;
     if (n > 4096) return 0;
@@ -858,7 +999,7 @@ static int ass_frame_copiar2(ASS_Image *a, ASS_Image *b, float escB, AssCpuFrame
     AssCpuImage *dst;
     ASS_Image *im;
     size_t bytes;
-    int y, doB;
+    int doB;
 #if ASS_DIVIDIR
     doB = q && (!p || ass_nv_image_key(q) < ass_nv_image_key(p));
 #else
@@ -875,21 +1016,15 @@ static int ass_frame_copiar2(ASS_Image *a, ASS_Image *b, float escB, AssCpuFrame
       ass_frame_liberar(out); return 0;
     }
     dst = &out->images[i];
-    dst->bitmap = malloc(bytes);
-    if (!dst->bitmap) { ass_frame_liberar(out); return 0; }
+    if (!ass_img_encher(dst, im, hashear)) { ass_frame_liberar(out); return 0; }
     dst->x = im->dst_x; dst->y = im->dst_y;
     dst->w = im->w; dst->h = im->h; dst->stride = im->w;
     dst->type = im->type; dst->color = im->color;
     dst->esc = doB ? escB : 0.0f;
-    for (y = 0; y < im->h; y++)
-      memcpy(dst->bitmap + (size_t)y * (size_t)im->w,
-             im->bitmap + (size_t)y * (size_t)im->stride, (size_t)im->w);
-    /* Texture cache key (new engine). Alpha 8-bit is tinted at draw time:
-     * the same bitmap serves any colour. */
-    dst->chave = hashear ? ass_chave_bitmap(dst->bitmap, im->w, im->h, 0u) : 0;
     total += bytes; i++;
   }
   out->count = i; out->bytes = total;
+  ass_reuso_virar();
   return 1;
 }
 
@@ -1096,7 +1231,7 @@ static AssRigidCtx assRigidCtx;
 static void ass_rigid_entry_free(AssRigidEntry *e) {
   int i;
   if (!e->imgs) return;
-  for (i = 0; i < e->count; i++) free(e->imgs[i].bitmap);
+  for (i = 0; i < e->count; i++) ass_buf_soltar(e->imgs[i].bitmap);
   free(e->imgs);
   if (assRigidBytes >= e->bytes) assRigidBytes -= e->bytes;
   else assRigidBytes = 0;
@@ -1256,14 +1391,14 @@ static void ass_rigid_store(uint64_t sig, unsigned gen, unsigned styleVer,
       sz = (size_t)cur->w * (size_t)cur->h;
       if (bytes + sz > 4u * 1024u * 1024u) {
         int j;
-        for (j = 0; j < idx; j++) free(imgs[j].bitmap);
+        for (j = 0; j < idx; j++) ass_buf_soltar(imgs[j].bitmap);
         free(imgs);
         return;
       }
-      imgs[idx].bitmap = (unsigned char *)malloc(sz);
+      imgs[idx].bitmap = ass_buf_novo(sz);
       if (!imgs[idx].bitmap) {
         int j;
-        for (j = 0; j < idx; j++) free(imgs[j].bitmap);
+        for (j = 0; j < idx; j++) ass_buf_soltar(imgs[j].bitmap);
         free(imgs);
         return;
       }
@@ -1293,7 +1428,7 @@ static void ass_rigid_store(uint64_t sig, unsigned gen, unsigned styleVer,
   pthread_mutex_lock(&assRigidTrava);
   if (ass_rigid_lookup_locked(sig, gen, styleVer, lw, lh, lwB, lhB, vw, vh, dividir, esc)) {
     pthread_mutex_unlock(&assRigidTrava);
-    for (i = 0; i < idx; i++) free(imgs[i].bitmap);
+    for (i = 0; i < idx; i++) ass_buf_soltar(imgs[i].bitmap);
     free(imgs);
     return;
   }
@@ -1321,7 +1456,7 @@ static void ass_rigid_store(uint64_t sig, unsigned gen, unsigned styleVer,
     assRigidBytes += bytes;
     assRigidMisses++;
   } else {
-    for (i = 0; i < idx; i++) free(imgs[i].bitmap);
+    for (i = 0; i < idx; i++) ass_buf_soltar(imgs[i].bitmap);
     free(imgs);
   }
   pthread_mutex_unlock(&assRigidTrava);
@@ -1521,6 +1656,111 @@ static int ass_idx_ordenar_runs(int n) {
   if (a != idxOrd) memcpy(idxOrd, a, (size_t)n * sizeof *idxOrd);
   return 1;
 }
+/* Per track position at the last index: Text pointer, Start and ReadOrder of
+ * events[i] (01/12/2026). An event is the same one later when all three match. */
+static const char **idxTxtA; static long long *idxStA; static int *idxRoA, idxACap;
+static int *idxMapaV, idxMapaVCap, *idxNovos, idxNovosCap;
+static long idxIncrementais;
+static int ass_idx_cresce_ll(long long **p, int *cap, int n, int capAntes) {
+  long long *nv;
+  if (n <= capAntes) { *cap = capAntes; return 1; }
+  nv = (long long *)realloc(*p, (size_t)n * sizeof *nv);
+  if (!nv) return 0;
+  *p = nv; *cap = n;
+  return 1;
+}
+/* The tail of every (re)build: Start and prefix sums in sorted order, the
+ * long list, and who sits where for the next incremental update. */
+static int ass_idx_fechar(int n) {
+  int i, capT = idxACap;
+  idxPre[0] = 0;
+  idxLongoN = 0; idxCurtoMax = 0;
+  for (i = 0; i < n; i++) {
+    const ASS_Event *e = &assTrack->events[idxOrd[i]];
+    idxIni[i] = e->Start;
+    idxPre[i + 1] = idxPre[i] + idxLen[idxOrd[i]];
+  }
+  for (i = 0; i < n; i++) {
+    const ASS_Event *e = &assTrack->events[i];
+    if (e->Duration > ASS_IDX_CURTO) idxLongo[idxLongoN++] = i;
+    else if (e->Duration > idxCurtoMax) idxCurtoMax = e->Duration;
+  }
+  if (n + 1 > idxACap) {
+    int nc = idxACap ? idxACap : 1024;
+    const char **t; int *r;
+    while (nc < n + 1) nc *= 2;
+    t = (const char **)realloc((void *)idxTxtA, (size_t)nc * sizeof *t);
+    if (!t) { idxACap = 0; free((void *)idxTxtA); idxTxtA = NULL; return 0; }
+    idxTxtA = t;
+    if (!ass_idx_cresce_ll(&idxStA, &capT, nc, 0)) { idxACap = 0; return 0; }
+    r = (int *)realloc(idxRoA, (size_t)nc * sizeof *r);
+    if (!r) { idxACap = 0; return 0; }
+    idxRoA = r; idxACap = nc;
+  }
+  for (i = 0; i < n; i++) {
+    const ASS_Event *e = &assTrack->events[i];
+    idxTxtA[i] = e->Text; idxStA[i] = e->Start; idxRoA[i] = e->ReadOrder;
+  }
+  idxTrack = assTrack; idxEvs = assTrack->events; idxN = n;
+  idxMut = __atomic_load_n(&assTrackMut, __ATOMIC_ACQUIRE);
+  return 1;
+}
+/* INCREMENTAL UPDATE (AP_INDICE_RAPIDO, 01/12/2026; owner log 2: the Fate OP's
+ * scan went 7.6 -> 17.8 ms per frame as mkvass brought in 75 k events, 20-24
+ * full rebuilds per 10 s). Every change of the track keeps the events that
+ * stay in their relative order (a prune compacts, a batch or a pruned line
+ * coming back is appended), so: match the survivors in one pass, carry their
+ * lengths and their sorted order, sort only the new events and merge. No
+ * hashing, no strlen of old events. 0 = do the full rebuild. */
+static int ass_idx_incremental(int n) {
+  const ASS_Event *ev = assTrack->events;
+  int oldN = idxN, i, j = 0, k, w = 0, nNovos = 0, sobrevive = 1, a, b;
+  if (oldN <= 0 || idxTrack != assTrack || !idxTxtA || idxACap < oldN) return 0;
+  if (!ass_idx_cresce(&idxMapaV, &idxMapaVCap, oldN + 1) || !ass_idx_cresce(&idxNovos, &idxNovosCap, n + 1) ||
+      !ass_idx_cresce(&idxTmp, &idxTmpCap, n + 1)) return 0;
+  for (k = 0; k < oldN; k++) idxMapaV[k] = -1;
+  /* Survivors first, in their old order; the first event that is not one
+   * starts the appended tail (everything after it is new). */
+  for (i = 0; i < n; i++) {
+    const ASS_Event *e = &ev[i];
+    if (sobrevive) {
+      int jj = j;
+      while (jj < oldN && !(idxTxtA[jj] == e->Text && idxStA[jj] == e->Start && idxRoA[jj] == e->ReadOrder)) jj++;
+      if (jj < oldN) {
+        idxMapaV[jj] = i;
+        idxLen[i] = idxLen[jj];   // i <= jj: a compaction only moves down
+        j = jj + 1;
+        continue;
+      }
+      sobrevive = 0;
+    }
+    idxNovos[nNovos++] = i;
+  }
+  if (nNovos > n / 2 + 256) return 0;   // mostly new: the full rebuild is as cheap
+  for (k = 0; k < nNovos; k++) {
+    const ASS_Event *e = &ev[idxNovos[k]];
+    idxLen[idxNovos[k]] = e->Text ? (int)strlen(e->Text) : 0;
+  }
+  /* Survivors keep their sorted order under the new positions (the mapping
+   * only moves them down and keeps their order, so ties stay by position). */
+  for (k = 0; k < oldN; k++) { int m = idxMapaV[idxOrd[k]]; if (m >= 0) idxOrd[w++] = m; }
+  idxCmpEv = ev;
+  if (nNovos > 1) qsort(idxNovos, (size_t)nNovos, sizeof *idxNovos, ass_idx_cmp);
+  /* Merge the two sorted lists into idxTmp, back into idxOrd. */
+  a = 0; b = 0; k = 0;
+  while (a < w && b < nNovos) {
+    const ASS_Event *x = &ev[idxOrd[a]], *y = &ev[idxNovos[b]];
+    if (x->Start < y->Start || (x->Start == y->Start && idxOrd[a] < idxNovos[b])) idxTmp[k++] = idxOrd[a++];
+    else idxTmp[k++] = idxNovos[b++];
+  }
+  while (a < w) idxTmp[k++] = idxOrd[a++];
+  while (b < nNovos) idxTmp[k++] = idxNovos[b++];
+  if (k != n) return 0;   // the track changed some other way: full rebuild
+  memcpy(idxOrd, idxTmp, (size_t)n * sizeof *idxOrd);
+  if (!ass_idx_fechar(n)) return 0;
+  idxIncrementais++;
+  return 1;
+}
 /* 1 = the index matches assTrack. 0 = no memory: callers fall back to a walk. */
 static int ass_idx_garantir(void) {
   int n, i, mc;
@@ -1529,15 +1769,16 @@ static int ass_idx_garantir(void) {
   n = assTrack->n_events;
   if (idxTrack == assTrack && idxEvs == assTrack->events && idxN == n &&
       idxMut == __atomic_load_n(&assTrackMut, __ATOMIC_ACQUIRE)) return 1;
-  idxN = -1;
   if (!ass_idx_cresce(&idxOrd, &idxCap, n + 1) || !ass_idx_cresce(&idxLen, &idxLenCap, n + 1) ||
-      !ass_idx_cresce(&idxLongo, &idxLongoCap, n + 1)) return 0;
+      !ass_idx_cresce(&idxLongo, &idxLongoCap, n + 1)) { idxN = -1; return 0; }
   { long long *a = (long long *)realloc(idxIni, (size_t)(n + 1) * sizeof *a);
-    if (!a) return 0;
+    if (!a) { idxN = -1; return 0; }
     idxIni = a;
     a = (long long *)realloc(idxPre, (size_t)(n + 2) * sizeof *a);
-    if (!a) return 0;
+    if (!a) { idxN = -1; return 0; }
     idxPre = a; }
+  if (assperf_get(AP_INDICE_RAPIDO) && ass_idx_incremental(n)) return 1;
+  idxN = -1;
   /* Lengths: reuse the previous rebuild's (same Text pointer, Start and
    * ReadOrder), strlen only what is new. */
   for (mc = 1024; mc < 2 * n + 2; mc *= 2) {}
@@ -1559,25 +1800,16 @@ static int ass_idx_garantir(void) {
     novo[h].txt = e->Text; novo[h].ini = e->Start; novo[h].ro = e->ReadOrder; novo[h].len = len;
   }
   free(idxMapa); idxMapa = novo; idxMapaCap = mc;
-  idxLongoN = 0; idxCurtoMax = 0;
-  for (i = 0; i < n; i++) {
-    const ASS_Event *e = &assTrack->events[i];
-    idxOrd[i] = i;
-    if (e->Duration > ASS_IDX_CURTO) idxLongo[idxLongoN++] = i;
-    else if (e->Duration > idxCurtoMax) idxCurtoMax = e->Duration;
-  }
+  for (i = 0; i < n; i++) idxOrd[i] = i;
   idxCmpEv = assTrack->events;
   /* Owner 22/11/2026 (log 1): rebuilds after a seek cost 12-18 ms per frame.
    * The track is a few runs already in Start order (each mkvass batch is), so
    * a natural merge sort (runs merged pairwise) replaces qsort. */
   if (!ass_idx_ordenar_runs(n)) qsort(idxOrd, (size_t)n, sizeof *idxOrd, ass_idx_cmp);
-  idxPre[0] = 0;
-  for (i = 0; i < n; i++) {
-    idxIni[i] = assTrack->events[idxOrd[i]].Start;
-    idxPre[i + 1] = idxPre[i] + idxLen[idxOrd[i]];
-  }
-  idxTrack = assTrack; idxEvs = assTrack->events; idxN = n;
-  idxMut = __atomic_load_n(&assTrackMut, __ATOMIC_ACQUIRE);
+  /* The incremental update can't follow a rebuild that had no room for the
+   * positions: the next change rebuilds in full (idxACap stays 0). */
+  if (!ass_idx_fechar(n)) { idxTrack = assTrack; idxEvs = assTrack->events; idxN = n;
+                            idxMut = __atomic_load_n(&assTrackMut, __ATOMIC_ACQUIRE); }
   idxReconstrucoes++;
   return 1;
 }
@@ -2179,6 +2411,7 @@ static int ass_frame_merge_rigid(AssRigidCtx *w, unsigned generation,
                    : ass_frame_copiar(headA, dst, ASS_NOVO);
   }
   ass_frame_liberar(dst);
+  ass_reuso_comecar();
   for (cur = headA; cur; cur = cur->next) if (cur->w > 0 && cur->h > 0 && cur->bitmap) count++;
   for (cur = headB; cur; cur = cur->next) if (cur->w > 0 && cur->h > 0 && cur->bitmap) count++;
   pthread_mutex_lock(&assRigidTrava);
@@ -2240,19 +2473,15 @@ static int ass_frame_merge_rigid(AssRigidCtx *w, unsigned generation,
       if (totalBytes + sz > 32u * 1024u * 1024u) {
         free(items); pthread_mutex_unlock(&assRigidTrava); ass_frame_liberar(dst); return 0;
       }
-      out->bitmap = (unsigned char *)malloc(sz);
-      if (!out->bitmap) {
+      if (!ass_img_encher(out, im, 0)) {
         free(items); pthread_mutex_unlock(&assRigidTrava); ass_frame_liberar(dst); return 0;
       }
-      { int y;
-        for (y = 0; y < im->h; y++)
-          memcpy(out->bitmap + (size_t)y * (size_t)im->w,
-                 im->bitmap + (size_t)y * (size_t)im->stride, (size_t)im->w); }
       out->w = im->w; out->h = im->h; out->stride = im->w;
       out->x = im->dst_x; out->y = im->dst_y;
       out->subX = 0.0f; out->subY = 0.0f;
       out->color = im->color; out->type = im->type; out->esc = items[i].esc;
-      out->chave = 0;   /* after the flatten decision: ass_frame_chaves (22/11/2026) */
+      /* after the flatten decision: ass_frame_chaves (22/11/2026); a shared
+       * buffer may already carry it (ass_img_encher) */
       totalBytes += sz;
     } else {
       const AssRigidImg *rim = items[i].rim;
@@ -2260,11 +2489,18 @@ static int ass_frame_merge_rigid(AssRigidCtx *w, unsigned generation,
       if (totalBytes + sz > 32u * 1024u * 1024u) {
         free(items); pthread_mutex_unlock(&assRigidTrava); ass_frame_liberar(dst); return 0;
       }
-      out->bitmap = (unsigned char *)malloc(sz);
-      if (!out->bitmap) {
-        free(items); pthread_mutex_unlock(&assRigidTrava); ass_frame_liberar(dst); return 0;
+      if (assperf_get(AP_REUSO)) {
+        /* A rigid hit is the cached picture moved: share it (the entry's
+         * buffer outlives its eviction while a frame holds it). */
+        out->bitmap = ass_buf_ref(rim->bitmap); out->compart = 1;
+        reusoRigid++; reusoBytesPoupados += (double)sz;
+      } else {
+        out->bitmap = (unsigned char *)malloc(sz);
+        if (!out->bitmap) {
+          free(items); pthread_mutex_unlock(&assRigidTrava); ass_frame_liberar(dst); return 0;
+        }
+        memcpy(out->bitmap, rim->bitmap, sz);
       }
-      memcpy(out->bitmap, rim->bitmap, sz);
       out->w = rim->w; out->h = rim->h; out->stride = rim->w;
       { int ix = (int)llround(items[i].dx), iy = (int)llround(items[i].dy);
         out->x = rim->x + ix;
@@ -2279,6 +2515,7 @@ static int ass_frame_merge_rigid(AssRigidCtx *w, unsigned generation,
   dst->bytes = totalBytes;
   free(items);
   pthread_mutex_unlock(&assRigidTrava);
+  ass_reuso_virar();
   return 1;
 }
 
@@ -2536,7 +2773,7 @@ static int ass_frame_flatten(AssCpuFrame *f, int frameW, int frameH, int corAtiv
     free(idx);
     if (!plano.bitmap) return 0;
     plano.stride = plano.w * 4; plano.rgba = 1; }
-  for (i = 0; i < f->count; i++) free(f->images[i].bitmap);
+  for (i = 0; i < f->count; i++) ass_img_soltar(&f->images[i]);
   f->images[0] = plano; f->count = 1; f->bytes = (size_t)plano.w * (size_t)plano.h * 4u;
   { AssCpuImage *novo = (AssCpuImage *)realloc(f->images, sizeof *novo);
     if (novo) f->images = novo; }
@@ -2550,8 +2787,11 @@ static void ass_frame_chaves(AssCpuFrame *f) {
   int i;
   for (i = 0; i < f->count; i++) {
     AssCpuImage *im = &f->images[i];
-    if (!im->chave && !im->rgba && im->bitmap && im->w > 0 && im->h > 0)
+    if (!im->chave && !im->rgba && im->bitmap && im->w > 0 && im->h > 0) {
       im->chave = ass_chave_bitmap(im->bitmap, im->w, im->h, 0u);
+      /* A shared buffer keeps it: the next frame that reuses it skips the hash. */
+      if (im->compart) ass_buf_chave_definir(im->bitmap, im->chave);
+    }
   }
 }
 #endif
@@ -4515,16 +4755,25 @@ static void ass_medir_locked(long long agora, int temTexto, long long inicioMax)
         for (ci = 0; ci < CU_N; ci++)
           o += snprintf(b + o, sizeof b - (size_t)o, "%s %s=%.1f/%.1f", ci ? "" : "", cuNome[ci],
                         cuSoma[ci] / (double)cuQuadros, cuMax[ci]);
-        printf("[ass] cost (ms avg/max per frame, %ld frames):%s | events=%ld active avg=%.0f index rebuilds=%ld | "
+        printf("[ass] cost (ms avg/max per frame, %ld frames):%s | events=%ld active avg=%.0f index rebuilds=%ld in place=%ld | "
                "flat=%ld of %ld busy frames | overload=%ld of %ld frames (images avg/max %ld/%ld) | "
                "images left out=%ld | sig cache hits=%ld parses=%ld\n",
-               cuQuadros, b, cuEventos, (double)cuAtivos / (double)cuQuadros, idxReconstrucoes,
+               cuQuadros, b, cuEventos, (double)cuAtivos / (double)cuQuadros, idxReconstrucoes, idxIncrementais,
                assFlatFeitos, assFlatQuadros, assSobreQuadros, cuQuadros,
                assSobreQuadros ? assSobreImgsSoma / assSobreQuadros : 0L, assSobreImgsMax,
                __atomic_exchange_n(&assTcFora, 0L, __ATOMIC_RELAXED), assSigAcertos, assSigCalculos);
       }
+      /* The A/B switches of 01/12/2026 (Subtitles > Style), so every log says
+       * which way it ran, and what each one did in these 10 s. */
+      printf("[ass] 10s switches: fast index=%d reuse=%d gpu shapes=%d%s | reuse: shared=%ld rigid shared=%ld copied=%ld "
+             "(%.1f MB not copied)%s\n",
+             assperf_get(AP_INDICE_RAPIDO), assperf_get(AP_REUSO), assperf_get(AP_GPU_FORMAS),
+             ass_gpu_formas_trilha() ? " (this track: on)" : "",
+             reusoAcertos, reusoRigid, reusoCopias, reusoBytesPoupados / (1024.0 * 1024.0),
+             ASS_REUSO_OK ? "" : " [libass without ids: rigid only]");
+      reusoAcertos = reusoRigid = reusoCopias = 0; reusoBytesPoupados = 0;
       memset(cuSoma, 0, sizeof cuSoma); memset(cuMax, 0, sizeof cuMax);
-      cuQuadros = 0; cuAtivos = 0; idxReconstrucoes = 0;
+      cuQuadros = 0; cuAtivos = 0; idxReconstrucoes = 0; idxIncrementais = 0;
       assFlatFeitos = assFlatQuadros = 0; assSigAcertos = assSigCalculos = 0;
       assSobreQuadros = assSobreImgsSoma = assSobreImgsMax = 0;
 #endif

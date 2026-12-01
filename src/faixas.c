@@ -1201,6 +1201,9 @@ enum { EST_FONTE = 1, EST_COR = 2, EST_RESTAURAR = 9, EST_COR_BORDA = 10,
         * defaults (always the last cell). With libass off it is the ordinary
         * column plus the libass row, Restore defaults last. */
        EST_LIBASS, EST_ASS_TAM, EST_ASS_OPAC, EST_CONTRASTE, EST_GAMA, EST_ESCALA, EST_SINC,
+       /* A/B switches of 01/12/2026 (assperf.h AP_INDICE_RAPIDO, AP_REUSO,
+        * AP_GPU_FORMAS): one build compares both ways on the TV. */
+       EST_INDICE, EST_REUSO, EST_GPU,
        /* The renderer test rows (Custom auto's text / blur, Every frame,
         * Renderer preset and the KeijoMika rows) are gone: fixed values
         * since 23/11/2026 (assperf.h). */
@@ -1219,6 +1222,7 @@ static const char *const EST_ROT[EST_TOTAL] = {
   "Negrito", "Restaurar padrão", "Cor da borda"
 #if ASS_NOVO
   , "libass", "Tamanho", "Opacidade", "Contraste", "Gama", "Resolução das legendas", "Sincronia com a imagem"
+  , "Índice rápido de eventos", "Reaproveitar imagens", "Formas na GPU"
 #endif
   , "Editar",
   "Tamanho", "Fonte da legenda", "Cor", "Opacidade", "Fundo", "Posição", "Posição da segunda legenda",
@@ -1278,7 +1282,7 @@ static void estMapa(void) {
 #ifdef NV_TPK
                                EST_SINC,
 #endif
-                               EST_LIBASS, EST_RESTAURAR };
+                               EST_INDICE, EST_REUSO, EST_GPU, EST_LIBASS, EST_RESTAURAR };
       int nL = (int)(sizeof L / sizeof L[0]);
       for (i = 0; i < nL; i++) estLinhas[estNLinhas++] = L[i];
       return;
@@ -1366,6 +1370,9 @@ static void valorEstilo(int linha, char *dst, size_t tam) {
       break; }
 #if ASS_NOVO
     case EST_LIBASS: snprintf(dst, tam, "%s", i18n(assperf_get(AP_LIBASS) ? "Ligado" : "Desligado")); break;
+    case EST_INDICE: snprintf(dst, tam, "%s", i18n(assperf_get(AP_INDICE_RAPIDO) ? "Ligado" : "Desligado")); break;
+    case EST_REUSO: snprintf(dst, tam, "%s", i18n(assperf_get(AP_REUSO) ? "Ligado" : "Desligado")); break;
+    case EST_GPU: snprintf(dst, tam, "%s", i18n(assperf_get(AP_GPU_FORMAS) ? "Ligado" : "Desligado")); break;
     case EST_ASS_TAM: snprintf(dst, tam, "%d%%", assperf_get(AP_ASSTAM)); break;
     case EST_ASS_OPAC: snprintf(dst, tam, "%d%%", assperf_get(AP_ASSOPAC)); break;
     case EST_CONTRASTE: snprintf(dst, tam, "%d", 30 + assperf_get(AP_CONTRASTE)); break;
@@ -1427,6 +1434,19 @@ static void ciclarEstilo(int linha) {
       assperf_definir(AP_ESCALA, v == AP_RES_BAIXO ? AP_RES_MEDIO : v == AP_RES_MEDIO ? AP_RES_ALTO : AP_RES_BAIXO);
       foco[FX_COL_ESTILO] = estPos(EST_ESCALA);
       return; }
+    case EST_INDICE: case EST_REUSO: {   // live: the next frame / the next index change
+      int id = linha == EST_INDICE ? AP_INDICE_RAPIDO : AP_REUSO;
+      assperf_definir(id, !assperf_get(id));
+      foco[FX_COL_ESTILO] = estPos(linha);
+      return; }
+    case EST_GPU:
+      /* Never switched in the middle of a track (owner 01/12/2026: the old GPU
+       * blur's switches redrew everything at once): the track loads again,
+       * once, and keeps this mode to its end. */
+      assperf_definir(AP_GPU_FORMAS, !assperf_get(AP_GPU_FORMAS));
+      escolherLegenda(legendaAtiva());
+      foco[FX_COL_ESTILO] = estPos(EST_GPU);
+      return;
     case EST_LIBASS:
       /* The same track again, so libass takes it (or lets it go). */
       assperf_definir(AP_LIBASS, !assperf_get(AP_LIBASS));

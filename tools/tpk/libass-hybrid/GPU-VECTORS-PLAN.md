@@ -525,9 +525,15 @@ it counts how far the picture on screen steps each time it changes.
   0.3 s early: 14 jumps, 2 backward steps, up to 94 ms late (was 230-283).
 - Batch under `assTrava`: prune at most every 5 s, covered span from the new
   lines: ~1.5 -> ~0.8 ms per batch on x86.
-- **Open:** the first batch after a full load rebuilds the whole track under
-  `assTrava` (337-353 ms on x86 for 35 k lines, seconds on the TV): build the
-  incremental state in `ass_carregar` so the first batch is incremental too.
+- First batch after a full load: it rebuilt the whole track under `assTrava`
+  (337-353 ms on x86 for 35 k lines, seconds on the TV). `ass_inc_base` now
+  fills the incremental state (line hashes, counts, ReadOrder base) from the
+  full load; if libass parsed a different number of lines, the old rebuild
+  stays. First batch: <= 4.4 ms. That rebuild had also hidden a stale
+  "render only on changes" span: a partly loaded track's frame could be
+  valid forever, so new lines never showed; a batch now ends the span at its
+  earliest new line. Lines 2 s early: 344 changes, never late (whole file:
+  343).
 
 ## 6. Open items from the 6a7c6c9 update (same branch)
 

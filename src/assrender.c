@@ -4237,6 +4237,12 @@ static int ass_inc_lote(const char *corpo, size_t tamanho, unsigned geracao) {
   pthread_mutex_unlock(&assTrava);
   if (reconstruir || aceitas) {
     pthread_mutex_lock(&assFilaTrava);
+    /* "Render only on changes" knew only the old lines: the last render's
+     * valid span ended at the next KNOWN start, or never (none known yet).
+     * A new line from minNewStart on ends it there (02/12/2026: with the
+     * first batch incremental, a partly loaded track showed nothing new). */
+    if (aceitas && minNewStart < assValidoAte)
+      assValidoAte = minNewStart > assValidoDe ? minNewStart : assValidoDe;
     if (reconstruir || minNewStart <= (long long)assPedidoMs + 100) {
       assTemUltimoPedido = 0;   // o worker ve o documento novo mesmo pausado
       /* From where the queued frames need the new lines (02/12/2026);
@@ -4258,6 +4264,7 @@ fim:
   return ok;
 }
 
+static void ass_inc_base(const char *corpo, size_t tamanho, unsigned geracao, ASS_Track *track);
 static int ass_carregar(const char *corpo, size_t tamanho, unsigned geracao, int manter, int simples) {
   ASS_Track *track;
   char *copia;
@@ -4353,7 +4360,56 @@ static int ass_carregar(const char *corpo, size_t tamanho, unsigned geracao, int
     assTexResetar = 1;
   }
   pthread_mutex_unlock(&assFilaTrava);
+  if (!simples) ass_inc_base(corpo, tamanho, geracao, track);
   return 1;
+}
+
+/* The base of the incremental load from a full one (02/12/2026). Without it
+ * the first mkvass batch after a load found incPronto = 0 and REBUILT the
+ * track: every line flushed and parsed again under assTrava (Kaguya S03E02,
+ * 35 k lines: 337-353 ms on x86, seconds on the TV, the render worker waiting
+ * the whole time). The full load already has those events, one per
+ * "Dialogue:" line in document order (libass ReadOrder = index): their
+ * hashes and counts here are what that rebuild would have made. If the
+ * counts do not match (a line libass refused), the old rebuild stays. */
+static void ass_inc_base(const char *corpo, size_t tamanho, unsigned geracao, ASS_Track *track) {
+  unsigned long long *hs = NULL;
+  int nH = 0, cap = 0, ok = 1;
+  size_t i = ass_inc_cabecalho(corpo, tamanho);
+  while (i < tamanho) {   /* the same lines and hashes as ass_inc_lote, outside the locks */
+    const char *l = corpo + i, *nl = (const char *)memchr(l, '\n', tamanho - i);
+    size_t n = nl ? (size_t)(nl - l) : tamanho - i;
+    i += n + (nl ? 1 : 0);
+    if (n > 0 && l[n - 1] == '\r') n--;
+    if (n < 10 || memcmp(l, "Dialogue:", 9)) continue;
+    if (nH == cap) {
+      int nc = cap ? cap * 2 : 1024;
+      unsigned long long *nv = (unsigned long long *)realloc(hs, (size_t)nc * sizeof *nv);
+      if (!nv) { free(hs); return; }
+      hs = nv; cap = nc;
+    }
+    hs[nH++] = ass_hash_bytes(l, n);
+  }
+  pthread_mutex_lock(&incTrava);
+  pthread_mutex_lock(&assTrava);
+  ok = assTrack == track && track->n_events == nH && incGeracao == geracao && !incPronto && incEvN == 0;
+  if (ok && assLeituraSeq < nH) assLeituraSeq = nH;
+  pthread_mutex_unlock(&assTrava);
+  if (ok && nH && !ass_inc_ev_por(nH)) ok = 0;
+  if (ok) {
+    int k;
+    mapa_limpar(&incAdd);
+    for (k = 0; k < nH; k++) {
+      int *a = mapa_conta(&incAdd, hs[k]);
+      if (!a) { ok = 0; break; }
+      (*a)++;
+      incEv[k] = hs[k];
+    }
+    if (ok) { incEvN = nH; incPronto = 1; }
+    else { mapa_limpar(&incAdd); incEvN = 0; }
+  }
+  pthread_mutex_unlock(&incTrava);
+  free(hs);
 }
 
 int assrender_carregar(const char *corpo, size_t tamanho, unsigned geracao) {

@@ -2525,6 +2525,10 @@ static int doadorErroPlayer(void) {
 }
 // Each frame (video_bombear's end): the menu's picks, "Scan again", the donor.
 static void doaBombearTudo(void) {
+  // What the engine's threads left for the player (the merge once the
+  // session is ready, a follow shift, a stretch's refine): the hooks run
+  // here, on this thread, before the controller reads the engine's state.
+  doa_android_bombear();
   { unsigned g = audioext_pedido_geracao();
     if (g != extPedidoVisto) { extPedidoVisto = g; extReabrirPend = 1; } }
   if (extReabrirPend) extReabrir();

@@ -25,6 +25,7 @@ static const struct { const char *chave; int min, max, padrao; } PESSOA[AP_N] __
   [AP_INDICE_RAPIDO] = { "indice_rapido", 1, 1, 1 }, [AP_REUSO] = { "reuso", 1, 1, 1 },
   [AP_CONTORNO] = { "contorno_simples", 1, 1, 1 }, [AP_ARESTAS] = { "arestas", 1, 1, 1 },
   [AP_QUADROS] = { "todo_quadro", 0, 1, 1 },
+  [AP_ATLAS] = { "atlas", 0, 1, 1 }, [AP_GPU] = { "gpu_legendas", 0, 1, 0 },
 };
 
 static int val[AP_N] __attribute__((unused));   // read off the .tpk only by the tests
@@ -41,7 +42,7 @@ static int valido(int id, int v) {
 #if ASS_NOVO && !defined(NV_ASSPERF_TESTE)
 
 static void gravar(void) {
-  char b[256]; size_t o = 0;
+  char b[384]; size_t o = 0;
   int i;
   for (i = 0; i < AP_N && o < sizeof b; i++)
     o += (size_t)snprintf(b + o, sizeof b - o, "%s=%d\n", PESSOA[i].chave, val[i]);

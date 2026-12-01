@@ -924,6 +924,7 @@
   T("Atividade para amigos", "Hoạt động cho bạn bè"),
   T("Atividade privada ou não compartilhada", "Hoạt động riêng tư hoặc không chia sẻ"),
   T("Atividade recente", "Hoạt động gần đây"),
+  T("Atlas de texturas", "Tập bản đồ kết cấu"),
   T("Atraso", "Độ trễ"),
   T("Atraso da expansão", "Độ trễ phóng to"),
   T("Atrás de você", "Đi sau bạn"),

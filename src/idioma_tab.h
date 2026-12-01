@@ -923,6 +923,7 @@
   { "Atividade para amigos", "Activity for friends" },
   { "Atividade privada ou não compartilhada", "Private or unshared activity" },
   { "Atividade recente", "Recent activity" },
+  { "Atlas de texturas", "Texture atlas" },
   { "Atraso", "Delay" },
   { "Atraso da expansão", "Expansion delay" },
   { "Atrás de você", "Behind you" },

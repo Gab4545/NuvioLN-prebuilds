@@ -924,6 +924,7 @@
   T("Atividade para amigos", "Arkadaşlara etkinlik"),
   T("Atividade privada ou não compartilhada", "Özel veya paylaşılmamış etkinlik"),
   T("Atividade recente", "Son etkinlik"),
+  T("Atlas de texturas", "Doku atlası"),
   T("Atraso", "Gecikme"),
   T("Atraso da expansão", "Genişleme gecikmesi"),
   T("Atrás de você", "Senden geride"),

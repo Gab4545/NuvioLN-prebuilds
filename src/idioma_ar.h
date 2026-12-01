@@ -924,6 +924,7 @@
   T("Atividade para amigos", "النشاط للأصدقاء"),
   T("Atividade privada ou não compartilhada", "نشاط خاص أو غير مشارك"),
   T("Atividade recente", "النشاط الأخير"),
+  T("Atlas de texturas", "أطلس الخامات"),
   T("Atraso", "التأخير"),
   T("Atraso da expansão", "تأخير التكبير"),
   T("Atrás de você", "خلفك"),

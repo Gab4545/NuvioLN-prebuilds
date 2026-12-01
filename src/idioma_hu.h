@@ -924,6 +924,7 @@
   T("Atividade para amigos", "Aktivitás az ismerősöknek"),
   T("Atividade privada ou não compartilhada", "Privát vagy meg nem osztott aktivitás"),
   T("Atividade recente", "Legutóbbi aktivitás"),
+  T("Atlas de texturas", "Textúraatlasz"),
   T("Atraso", "Késleltetés"),
   T("Atraso da expansão", "Nagyítás késleltetése"),
   T("Atrás de você", "Mögötted"),

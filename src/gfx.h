@@ -496,6 +496,22 @@ void gfx_mini_esvanecer(GfxRect r, float alfa);   // drawable real, para restaur
 // never shows through them. comecar returns 1 when it composes (draw at
 // alpha 1) and 0 when it doesn't (alpha ~1, already inside a miniature, or
 // no FBO: draw at `alpha` as before); always pair it with terminar.
+/* Batched GFX_MARCA quads (subtitle texture atlas, 02/12/2026). Each quad is
+ * a layout rect, its texture window (0..1) and its colour, drawn like
+ * gfx_rect(r, tex, GFX_MARCA, 0, 0, 0, 0, r, g, b, a): same group transform,
+ * interface scale, player brightness, HDR UI, group opacity, ambient flush.
+ * gfx_lote_carregar takes every quad of a picture (one buffer upload, skipped
+ * when `versao` is nonzero and equal to the last call's with the same state);
+ * gfx_lote_desenhar draws quads [primeiro, primeiro + n) in one call; each
+ * quad reads tex[pag] (up to gfx_lote_unidades() textures a call).
+ * carregar returns 0 when the batch cannot be used (group rotation, no
+ * program): draw with gfx_rect then. */
+typedef struct { float x, y, w, h, u0, v0, u1, v1, r, g, b, a, pag; } GfxLoteQuad;
+int  gfx_lote_disponivel(void);   /* 1 = the batch program links here (GL thread) */
+int  gfx_lote_unidades(void);
+int  gfx_lote_carregar(const GfxLoteQuad *q, int n, unsigned versao);
+void gfx_lote_desenhar(const GLuint *tex, int nTex, int primeiro, int n);
+extern long gfx_lote_chamadas, gfx_lote_quads, gfx_lote_envios;   // counters for the [ass] log (GL thread)
 typedef struct { GfxMini m; float x0, y0, esc, grupoAnt; int ativo; } GfxGrupo;
 int  gfx_grupo_comecar(GfxGrupo *g, GfxRect caixa, float alpha);
 void gfx_grupo_terminar(GfxGrupo *g, float alpha);

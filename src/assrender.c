@@ -2791,6 +2791,7 @@ static unsigned char *ass_flat_compor(const AssCpuFrame *f, const int *idx, int 
  * busy scenes (Kaguya ED: 12-57 images) never reach it, so their per-image
  * path is unchanged. */
 static long assSobreQuadros, assSobreImgsSoma, assSobreImgsMax;   // [ass] cost (under assFilaTrava when read)
+static int assAtAtivo;   // __atomic: the GL thread draws from the texture atlas (AP_ATLAS): no flatten
 static long assTcFora;   // images left out: every texture slot was drawn in the last frames (GL thread, __atomic)
 static int ass_frame_flatten(AssCpuFrame *f, int frameW, int frameH, int corAtiva) {
   int i, minX, minY, maxX, maxY, outW, outH, sobrecarga;
@@ -2799,6 +2800,9 @@ static int ass_frame_flatten(AssCpuFrame *f, int frameW, int frameH, int corAtiv
   float escF;
   AssCpuImage plano;
   if (!f || f->count <= 16 || !f->images || frameW <= 0 || frameH <= 0) return 0;
+  /* Texture atlas on (AP_ATLAS): many images cost the GL thread a few calls,
+   * so the frame stays per image (Fate OP: 6-10 ms a frame here). */
+  if (__atomic_load_n(&assAtAtivo, __ATOMIC_ACQUIRE)) return 0;
   sobrecarga = f->count > ASS_FLAT_SOBRECARGA;
   escF = f->esc > 0.01f ? f->esc : 1.0f;
   minX = frameW; minY = frameH; maxX = 0; maxY = 0;
@@ -3678,6 +3682,7 @@ static int ass_flat_bucket(int v) {
 }
 
 static size_t ass_tc_tam(int w, int h) { return (size_t)w * (size_t)h; }
+static void ass_at_liberar(void);   /* the texture atlas, below */
 
 static void ass_tc_apagar(void) {
   int i;
@@ -3690,6 +3695,7 @@ static void ass_tc_apagar(void) {
   }
   assFlatCur = 0;
   assMainEnviado = 0;
+  ass_at_liberar();
 }
 
 static void ass_main_soltar(void) {
@@ -3785,6 +3791,415 @@ static void ass_cor_final(const AssCpuImage *im, int corAtiva, int cr, int cg, i
   *r = (float)v[0]; *g = (float)v[1]; *b = (float)v[2];
 }
 
+/* ===== SUBTITLE TEXTURE ATLAS (02/12/2026) =================================
+ * Apothecary S02E02 OP on the S95C: UI at 20-30 fps from the GL thread alone,
+ * 100-150 texture uploads (one per new image) and ~250 gfx_rect draws per new
+ * picture; Fate's OP: every frame over 300 images, flattened into one RGBA
+ * picture on the worker (6-10 ms a frame). Here every image goes into a few
+ * big alpha pages (shelf-packed, keyed by the texture key like ass_tc_obter)
+ * and a picture is drawn with one call per page (gfx_lote_*). The many new
+ * images of a frame go up as ONE band per page; a few go up one by one.
+ *
+ * Mali copies a texture that is written while a queued draw still reads it,
+ * so a page is only written when it was not drawn in the last ASS_TC_RECICLA
+ * GL frames (or was already written this frame); otherwise the images go to
+ * another page, a reset page or a new one. Each image keeps a 1 texel border
+ * copied from its own edge: linear filtering then reads what CLAMP_TO_EDGE
+ * read on its own texture, so the pixels are the per-image path's.
+ * Images wider than a page, RGBA (flattened) images and anything the atlas
+ * has no room for go through the old per-image textures (counted).
+ * Style row "Texture atlas" (AP_ATLAS): On by default; Off = the old path,
+ * including the worker's flatten of overloaded frames. */
+#define ASS_AT_LADO 1024
+#define ASS_AT_PAGINAS 16             /* 16 x 1 MB at most */
+#define ASS_AT_SOLO 6                 /* up to this many new images: one upload each */
+typedef struct { int y, h, x; } AssAtPrat;   /* a shelf: its rows, height, next free column */
+typedef struct {
+  GLuint tex;
+  unsigned ger;          /* bumped on reset: entries of an older generation are gone */
+  unsigned desenho;      /* assGlQuadro of the last draw that used it */
+  unsigned escrita;      /* assGlQuadro of the last write */
+  unsigned fixa;         /* assGlQuadro of the last frame that found an image in it */
+  int topo;              /* first row no shelf has */
+  AssAtPrat *prat; int pratN, pratCap;
+} AssAtPag;
+typedef struct { unsigned long long chave; int w, h, x, y; short pag; unsigned ger; } AssAtEnt;
+static AssAtPag assAt[ASS_AT_PAGINAS];
+static int assAtN;                     /* pages created */
+static AssAtEnt *assAtTab; static int assAtCap, assAtUsadas;
+static int assAtLigado = -1;           /* GL thread: -1 = not decided yet */
+static unsigned char *assAtBuf; static size_t assAtBufCap;
+static unsigned assAtVersao = 1;
+/* Per image of assMain: its page (-1 = per-image texture or left out) and texture window. */
+static short *assMainPag; static float *assMainUv; static int assMainAtCap;
+static GfxLoteQuad *assMainQuad; static int assMainQuadCap;
+/* Draw runs of the picture: first image, quads, pages (ASS_AT_PAGINAS slots each). */
+static int *assRunImg, *assRunQ0, *assRunQn, *assRunNTex; static GLuint *assRunTex;
+/* [ass] 10s atlas (GL thread, __atomic where the report reads them) */
+static long atAcertos, atNovas, atBandas, atSolos, atFora, atResets, atGrandes, atChamadas, atSolto, atEsvaziadas;
+static int assAtEscrita = -1;          /* the page the last new images went to */
+static long long atBytes;
+static int atPicoPag;
+
+static unsigned ass_at_h(unsigned long long k, int w, int h) {
+  unsigned long long x = k ^ ((unsigned long long)(unsigned)w << 40) ^ ((unsigned long long)(unsigned)h << 20);
+  x ^= x >> 33; x *= 0xff51afd7ed558ccdULL; x ^= x >> 33;
+  return (unsigned)x;
+}
+static int ass_at_vivo(const AssAtEnt *e) {
+  return e->chave && e->pag >= 0 && e->pag < assAtN && assAt[e->pag].ger == e->ger;
+}
+static AssAtEnt *ass_at_achar(unsigned long long k, int w, int h) {
+  unsigned i;
+  if (!assAtCap) return NULL;
+  for (i = ass_at_h(k, w, h) & (unsigned)(assAtCap - 1); assAtTab[i].chave; i = (i + 1) & (unsigned)(assAtCap - 1)) {
+    AssAtEnt *e = &assAtTab[i];
+    if (e->chave == k && e->w == w && e->h == h && ass_at_vivo(e)) return e;
+  }
+  return NULL;
+}
+/* The table again with live entries only (pages reset leave dead ones). */
+static int ass_at_tabela(int precisa) {
+  int cap = 4096, i;
+  AssAtEnt *nt;
+  int vivas = 0;
+  for (i = 0; i < assAtCap; i++) if (ass_at_vivo(&assAtTab[i])) vivas++;
+  while (cap < (vivas + precisa) * 2) cap *= 2;
+  nt = (AssAtEnt *)calloc((size_t)cap, sizeof *nt);
+  if (!nt) return 0;
+  for (i = 0; i < assAtCap; i++) {
+    const AssAtEnt *e = &assAtTab[i];
+    unsigned j;
+    if (!ass_at_vivo(e)) continue;
+    for (j = ass_at_h(e->chave, e->w, e->h) & (unsigned)(cap - 1); nt[j].chave; j = (j + 1) & (unsigned)(cap - 1)) {}
+    nt[j] = *e;
+  }
+  free(assAtTab); assAtTab = nt; assAtCap = cap; assAtUsadas = vivas;
+  return 1;
+}
+static void ass_at_guardar(unsigned long long k, int w, int h, int pag, int x, int y) {
+  unsigned j;
+  if ((assAtUsadas + 1) * 2 > assAtCap && !ass_at_tabela(1)) return;
+  for (j = ass_at_h(k, w, h) & (unsigned)(assAtCap - 1); assAtTab[j].chave; j = (j + 1) & (unsigned)(assAtCap - 1)) {}
+  assAtTab[j].chave = k; assAtTab[j].w = w; assAtTab[j].h = h; assAtTab[j].x = x; assAtTab[j].y = y;
+  assAtTab[j].pag = (short)pag; assAtTab[j].ger = assAt[pag].ger;
+  assAtUsadas++;
+}
+static void ass_at_liberar(void) {
+  int i;
+  for (i = 0; i < assAtN; i++) {
+    if (assAt[i].tex) { gfx_tex_esquecer(assAt[i].tex); glDeleteTextures(1, &assAt[i].tex); }
+    free(assAt[i].prat);
+  }
+  memset(assAt, 0, sizeof assAt); assAtN = 0; assAtEscrita = -1;
+  free(assAtTab); assAtTab = NULL; assAtCap = assAtUsadas = 0;
+  free(assAtBuf); assAtBuf = NULL; assAtBufCap = 0;
+  assAtVersao++;
+}
+static int ass_at_alt(int h) {   /* shelf height for an image of h rows (+2 border) */
+  h += 2;
+  if (h <= 32) return (h + 3) & ~3;
+  if (h <= 128) return (h + 7) & ~7;
+  return (h + 15) & ~15;
+}
+/* May page p take writes now? Not drawn in the last frames, or already written this frame. */
+static int ass_at_gravavel(const AssAtPag *p) {
+  return p->escrita == assGlQuadro || assGlQuadro - p->desenho >= ASS_TC_RECICLA;
+}
+static int ass_at_nova_pagina(void) {
+  AssAtPag *p;
+  if (assAtN >= ASS_AT_PAGINAS) return -1;
+  p = &assAt[assAtN];
+  memset(p, 0, sizeof *p);
+  glGenTextures(1, &p->tex);
+  if (!p->tex) return -1;
+  glBindTexture(GL_TEXTURE_2D, p->tex);
+  glTexImage2D(GL_TEXTURE_2D, 0, GL_ALPHA, ASS_AT_LADO, ASS_AT_LADO, 0, GL_ALPHA, GL_UNSIGNED_BYTE, NULL);
+  glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
+  glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+  glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+  glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+  p->ger = 1; p->desenho = assGlQuadro - 1000u; p->escrita = p->fixa = assGlQuadro - 1000u;
+  if (++assAtN > atPicoPag) atPicoPag = assAtN;
+  return assAtN - 1;
+}
+/* A page to write `alt` rows into now (shelves of new images): one that can be
+ * written and has the room, else a reset one (the least recently drawn of
+ * those nobody drew lately and no image of this frame is in), else a new
+ * one; -1 when none (the images use the per-image path). */
+static int ass_at_pagina_livre(int alt, int ultima) {
+  int i, velha = -1;
+  if (ultima >= 0 && ultima < assAtN && ass_at_gravavel(&assAt[ultima]) && assAt[ultima].topo + alt <= ASS_AT_LADO) return ultima;
+  for (i = 0; i < assAtN; i++)
+    if (ass_at_gravavel(&assAt[i]) && assAt[i].topo + alt <= ASS_AT_LADO) return i;
+  for (i = 0; i < assAtN; i++) {
+    const AssAtPag *p = &assAt[i];
+    if (p->fixa == assGlQuadro || p->escrita == assGlQuadro || assGlQuadro - p->desenho < ASS_TC_RECICLA) continue;
+    if (velha < 0 || (int)(p->desenho - assAt[velha].desenho) < 0) velha = i;
+  }
+  /* A page nobody shows any more is reused before a new one is made (RAM). */
+  if (velha >= 0) {
+    AssAtPag *p = &assAt[velha];
+    p->ger++; p->topo = 0; p->pratN = 0;
+    atResets++;
+    return velha;
+  }
+  return ass_at_nova_pagina();
+}
+/* A page to be emptied: its images of this frame go up again elsewhere (they
+ * are counted as new), it is not drawn from now on, and once the GPU is done
+ * with it (ASS_TC_RECICLA frames) it takes writes again. */
+static void ass_at_esvaziar(AssAtPag *p) {
+  p->ger++; p->topo = 0; p->pratN = 0;
+  p->fixa = assGlQuadro - 1000u;
+  atEsvaziadas++;
+}
+static int ass_at_prateleira(AssAtPag *p, int alt) {
+  if (p->topo + alt > ASS_AT_LADO) return -1;
+  if (p->pratN == p->pratCap) {
+    int nc = p->pratCap ? p->pratCap * 2 : 32;
+    AssAtPrat *np = (AssAtPrat *)realloc(p->prat, (size_t)nc * sizeof *np);
+    if (!np) return -1;
+    p->prat = np; p->pratCap = nc;
+  }
+  p->prat[p->pratN].y = p->topo; p->prat[p->pratN].h = alt; p->prat[p->pratN].x = 0;
+  p->topo += alt;
+  return p->pratN++;
+}
+/* Image + its 1 texel edge copy into dst (row pitch `passo`) at its top-left border texel. */
+static void ass_at_copiar(unsigned char *dst, int passo, const AssCpuImage *im) {
+  int y;
+  for (y = -1; y <= im->h; y++) {
+    const unsigned char *s = im->bitmap + (size_t)(y < 0 ? 0 : y >= im->h ? im->h - 1 : y) * (size_t)im->w;
+    unsigned char *d = dst + (size_t)(y + 1) * (size_t)passo;
+    d[0] = s[0];
+    memcpy(d + 1, s, (size_t)im->w);
+    d[im->w + 1] = s[im->w - 1];
+  }
+}
+static unsigned char *ass_at_buf(size_t n) {
+  if (n > assAtBufCap) {
+    unsigned char *nb = (unsigned char *)realloc(assAtBuf, n);
+    if (!nb) return NULL;
+    assAtBuf = nb; assAtBufCap = n;
+  }
+  return assAtBuf;
+}
+static int ass_at_lado_ok(void) {
+  static int ok = -1;
+  if (ok < 0) { GLint m = 0; glGetIntegerv(GL_MAX_TEXTURE_SIZE, &m); ok = m >= ASS_AT_LADO; }
+  return ok;
+}
+/* The test programs stub gfx_* by hand (no gfx.c): these weak ones say "no
+ * batched draw" there, so the atlas stays off and they test the per-image
+ * path as before. The app links gfx.c's. */
+__attribute__((weak)) int gfx_lote_disponivel(void) { return 0; }
+__attribute__((weak)) int gfx_lote_carregar(const GfxLoteQuad *q, int n, unsigned versao) { (void)q; (void)n; (void)versao; return 0; }
+__attribute__((weak)) int gfx_lote_unidades(void) { return 1; }
+__attribute__((weak)) void gfx_lote_desenhar(const GLuint *tex, int nTex, int primeiro, int n) { (void)tex; (void)nTex; (void)primeiro; (void)n; }
+__attribute__((weak)) long gfx_lote_chamadas, gfx_lote_quads, gfx_lote_envios;
+static int assAtFalhou, assMainAtlas;
+/* AP_ATLAS (Style row, live) and what this GL context can do. Fio GL. */
+static int ass_at_usar(void) {
+  int quer;
+  if (!assAtFalhou && assperf_get(AP_ATLAS) && !gfx_lote_disponivel()) {
+    assAtFalhou = 1;
+    printf("[ass] atlas off: the batched draw program did not link here\n");
+  }
+  quer = !assAtFalhou && assperf_get(AP_ATLAS) && ass_at_lado_ok();
+  if (quer != assAtLigado) {
+    if (!quer && assAtLigado > 0) ass_at_liberar();
+    if (quer) {   /* the flattened pictures' RGBA ring (up to 3 x 8 MB at 1080p) is not needed any more */
+      int s, c;
+      for (s = 0; s < ASS_FLAT_RING; s++) for (c = 0; c < ASS_FLAT_CAMADAS; c++) {
+        if (assFlatTex[s][c]) { gfx_tex_esquecer(assFlatTex[s][c]); glDeleteTextures(1, &assFlatTex[s][c]); assFlatTex[s][c] = 0; }
+        assFlatW[s][c] = assFlatH[s][c] = 0;
+      }
+      assMainEnviado = 0;   /* a flattened picture on screen now goes up again */
+    }
+    assAtLigado = quer;
+    __atomic_store_n(&assAtAtivo, quer, __ATOMIC_RELEASE);
+    printf("[ass] atlas %s (pages of %dx%d, at most %d)\n", quer ? "on" : "off", ASS_AT_LADO, ASS_AT_LADO, ASS_AT_PAGINAS);
+  }
+  return quer;
+}
+static int ass_cmp_alt_desc(const void *a, const void *b) {
+  const int *x = (const int *)a, *y = (const int *)b;
+  return y[1] != x[1] ? y[1] - x[1] : x[0] - y[0];
+}
+/* Places the images of assMain in the atlas (uploads the new ones). Returns
+ * how many went per image (assMainPag -1). Fio GL. */
+static int ass_at_enviar(void) {
+  int i, n = assMain.count, nNovas = 0, fora = 0, ultima = assAtEscrita;
+  int *novas;
+  long vivo[ASS_AT_PAGINAS];
+  memset(vivo, 0, sizeof vivo);
+  if (n > assMainAtCap) {
+    short *np = (short *)realloc(assMainPag, (size_t)n * sizeof *np);
+    float *nu;
+    if (!np) return -1;
+    assMainPag = np;
+    nu = (float *)realloc(assMainUv, (size_t)n * 4u * sizeof *nu);
+    if (!nu) return -1;
+    assMainUv = nu; assMainAtCap = n;
+  }
+  novas = (int *)malloc((size_t)(n ? n : 1) * 2u * sizeof *novas);
+  if (!novas) return -1;
+  /* 1. What is already there: those pages stay this frame. */
+  for (i = 0; i < n; i++) {
+    AssCpuImage *im = &assMain.images[i];
+    AssAtEnt *e;
+    assMainPag[i] = -1;
+    if (im->rgba || !im->bitmap || im->w <= 0 || im->h <= 0) continue;
+    if (im->w + 2 > ASS_AT_LADO || ass_at_alt(im->h) > ASS_AT_LADO) { atGrandes++; continue; }
+    if (!im->chave) im->chave = ass_chave_bitmap(im->bitmap, im->w, im->h, 0u);
+    e = ass_at_achar(im->chave, im->w, im->h);
+    if (e) {
+      assMainPag[i] = e->pag;
+      assMainUv[i * 4 + 0] = (float)e->x / ASS_AT_LADO; assMainUv[i * 4 + 1] = (float)e->y / ASS_AT_LADO;
+      assMainUv[i * 4 + 2] = (float)(e->x + im->w) / ASS_AT_LADO; assMainUv[i * 4 + 3] = (float)(e->y + im->h) / ASS_AT_LADO;
+      assAt[e->pag].fixa = assGlQuadro;
+      vivo[e->pag] += (long)(im->w + 2) * ass_at_alt(im->h);
+      atAcertos++;
+      continue;
+    }
+    novas[nNovas * 2] = i; novas[nNovas * 2 + 1] = ass_at_alt(im->h);
+    nNovas++;
+  }
+  /* 1b. Reclaim (copying, like a GC): a page this frame still shows only a
+   * little of (under a quarter of what it holds) pins the whole page. When
+   * half the pages exist, its images of this frame go up again with the new
+   * ones and the page frees up in ASS_TC_RECICLA frames. At most two a frame,
+   * never the page being filled. Apothecary OP: without this, every page kept
+   * a few long-lived images and the atlas ran out in 2 s. */
+  if (assAtN >= ASS_AT_PAGINAS / 2) {
+    int vez;
+    for (vez = 0; vez < 2; vez++) {
+      int p, alvo = -1;
+      for (p = 0; p < assAtN; p++) {
+        long usado = (long)assAt[p].topo * ASS_AT_LADO;
+        if (p == ultima || assAt[p].fixa != assGlQuadro || usado <= 0 || vivo[p] * 4 >= usado) continue;
+        if (alvo < 0 || vivo[p] * (long)assAt[alvo].topo < vivo[alvo] * (long)assAt[p].topo) alvo = p;
+      }
+      if (alvo < 0) break;
+      for (i = 0; i < n; i++)
+        if (assMainPag[i] == alvo) {
+          assMainPag[i] = -1;
+          novas[nNovas * 2] = i; novas[nNovas * 2 + 1] = ass_at_alt(assMain.images[i].h);
+          nNovas++; atAcertos--;
+        }
+      ass_at_esvaziar(&assAt[alvo]);
+      vivo[alvo] = 0;
+    }
+  }
+  glPixelStorei(GL_UNPACK_ALIGNMENT, 1);
+  if (nNovas > 0 && nNovas <= ASS_AT_SOLO) {
+    /* 2a. A few: each into a shelf of its height, one upload each. */
+    for (i = 0; i < nNovas; i++) {
+      AssCpuImage *im = &assMain.images[novas[i * 2]];
+      int alt = novas[i * 2 + 1], w2 = im->w + 2, pg = -1, s = -1, k;
+      unsigned char *b;
+      for (k = -1; k < assAtN && s < 0; k++) {   /* an open shelf of this height in a writable page */
+        int c = k < 0 ? ultima : k, j;
+        if (c < 0 || c >= assAtN || !ass_at_gravavel(&assAt[c])) continue;
+        for (j = assAt[c].pratN - 1; j >= 0; j--)
+          if (assAt[c].prat[j].h == alt && assAt[c].prat[j].x + w2 <= ASS_AT_LADO) { pg = c; s = j; break; }
+      }
+      if (s < 0) {
+        pg = ass_at_pagina_livre(alt, ultima);
+        if (pg >= 0) s = ass_at_prateleira(&assAt[pg], alt);
+      }
+      if (pg < 0 || s < 0 || !(b = ass_at_buf((size_t)w2 * (size_t)(im->h + 2)))) { fora++; continue; }
+      { AssAtPag *p = &assAt[pg];
+        int x = p->prat[s].x, y = p->prat[s].y;
+        ass_at_copiar(b, w2, im);
+        glBindTexture(GL_TEXTURE_2D, p->tex);
+        glTexSubImage2D(GL_TEXTURE_2D, 0, x, y, w2, im->h + 2, GL_ALPHA, GL_UNSIGNED_BYTE, b);
+        p->prat[s].x += w2; p->escrita = assGlQuadro; ultima = pg;
+        ass_at_guardar(im->chave, im->w, im->h, pg, x + 1, y + 1);
+        atSolos++; atBytes += (long long)w2 * (im->h + 2); }
+    }
+  } else if (nNovas > 0) {
+    /* 2b. Many: tallest first into new shelves of one band per page, one upload per band. */
+    int q = 0;
+    qsort(novas, (size_t)nNovas, 2u * sizeof *novas, ass_cmp_alt_desc);
+    while (q < nNovas) {
+      int pg = ass_at_pagina_livre(novas[q * 2 + 1], ultima), y0, pr = -1, r0 = q, s0;
+      AssAtPag *p;
+      unsigned char *b;
+      if (pg < 0) break;
+      p = &assAt[pg];
+      y0 = p->topo; s0 = p->pratN;
+      if (!(b = ass_at_buf((size_t)ASS_AT_LADO * (size_t)(ASS_AT_LADO - y0)))) break;
+      for (; q < nNovas; q++) {   /* new shelves from row y0 down; they stay open for later single uploads */
+        const AssCpuImage *im = &assMain.images[novas[q * 2]];
+        int alt = novas[q * 2 + 1], w2 = im->w + 2, x, y;
+        if (pr < 0 || p->prat[pr].x + w2 > ASS_AT_LADO) {
+          if (p->topo + alt > ASS_AT_LADO || (pr = ass_at_prateleira(p, alt)) < 0) break;
+          memset(b + (size_t)(p->prat[pr].y - y0) * ASS_AT_LADO, 0, (size_t)alt * ASS_AT_LADO);
+        }
+        x = p->prat[pr].x; y = p->prat[pr].y;
+        ass_at_copiar(b + (size_t)(y - y0) * ASS_AT_LADO + (size_t)x, ASS_AT_LADO, im);
+        novas[q * 2 + 1] = (y << 16) | x;   /* where it went (its height is not needed any more) */
+        p->prat[pr].x += w2;
+      }
+      if (q == r0) break;
+      glBindTexture(GL_TEXTURE_2D, p->tex);
+      /* One upload of the whole rows, or (few shelves, much of them empty:
+       * Kaguya's big signs) one per shelf of only its used width, rows packed
+       * tight first (GLES2 has no UNPACK_ROW_LENGTH). */
+      { int s, usado = 0, nS = p->pratN - s0;
+        for (s = s0; s < p->pratN; s++) usado += p->prat[s].x * p->prat[s].h;
+        if (nS <= 8 && (long long)usado * 10 < (long long)ASS_AT_LADO * (p->topo - y0) * 6) {
+          for (s = s0; s < p->pratN; s++) {
+            const AssAtPrat *pr2 = &p->prat[s];
+            int yy;
+            unsigned char *t;
+            if (pr2->x <= 0) continue;
+            t = b + (size_t)(pr2->y - y0) * ASS_AT_LADO;   /* rows of this shelf, packed in place */
+            for (yy = 1; yy < pr2->h; yy++) memmove(t + (size_t)yy * pr2->x, t + (size_t)yy * ASS_AT_LADO, (size_t)pr2->x);
+            glTexSubImage2D(GL_TEXTURE_2D, 0, 0, pr2->y, pr2->x, pr2->h, GL_ALPHA, GL_UNSIGNED_BYTE, t);
+            atBytes += (long long)pr2->x * pr2->h;
+          }
+        } else {
+          glTexSubImage2D(GL_TEXTURE_2D, 0, 0, y0, ASS_AT_LADO, p->topo - y0, GL_ALPHA, GL_UNSIGNED_BYTE, b);
+          atBytes += (long long)ASS_AT_LADO * (p->topo - y0);
+        } }
+      p->escrita = assGlQuadro; ultima = pg;
+      atBandas++;
+      { int j;
+        for (j = r0; j < q; j++) {
+          const AssCpuImage *im = &assMain.images[novas[j * 2]];
+          int pos = novas[j * 2 + 1];
+          ass_at_guardar(im->chave, im->w, im->h, pg, (pos & 0xFFFF) + 1, (pos >> 16) + 1);
+        } }
+    }
+    fora += nNovas - q;
+  }
+  glPixelStorei(GL_UNPACK_ALIGNMENT, 4);
+  gfx_tex_esquecer(0);
+  atNovas += nNovas; assAtEscrita = ultima;
+  free(novas);
+  /* 3. Where each new one (and each repeat) went. */
+  for (i = 0; i < n; i++) {
+    const AssCpuImage *im = &assMain.images[i];
+    AssAtEnt *e;
+    if (assMainPag[i] >= 0 || im->rgba || !im->bitmap || im->w <= 0 || im->h <= 0) continue;
+    if (im->w + 2 > ASS_AT_LADO || ass_at_alt(im->h) > ASS_AT_LADO) continue;
+    assMainPag[i] = -1;
+    e = ass_at_achar(im->chave, im->w, im->h);
+    if (!e) continue;
+    assMainPag[i] = e->pag;
+    assMainUv[i * 4 + 0] = (float)e->x / ASS_AT_LADO; assMainUv[i * 4 + 1] = (float)e->y / ASS_AT_LADO;
+    assMainUv[i * 4 + 2] = (float)(e->x + im->w) / ASS_AT_LADO; assMainUv[i * 4 + 3] = (float)(e->y + im->h) / ASS_AT_LADO;
+    assAt[e->pag].fixa = assGlQuadro;
+  }
+  atFora += fora;
+  { int perImg = 0;
+    for (i = 0; i < n; i++) if (assMainPag[i] < 0) perImg++;
+    return perImg; }
+}
+
 /* Sobe (se o quadro e novo) e desenha assMain. Fio GL. */
 /* "[ass] 10s tv" (Tizen 4-6 playback damage, 16/11): what drawing the subtitles
  * costs the GL thread per frame (uploads of new frames + the draw calls). */
@@ -3810,9 +4225,11 @@ static int ass_main_desenhar(float x, float y, float alpha, int corAtiva, int cr
 }
 static int ass_main_desenhar_corpo(float x, float y, float alpha, int corAtiva, int cr, int cg, int cb,
                                    int quadroNovo) {
-  int i;
+  int i, usarAt;
   float kk = assMain.k > 1 ? (float)assMain.k : 1.0f, esc = assMain.esc > 0.01f ? assMain.esc : kk;
   assGlQuadro++;
+  /* Before the flattened branch: the worker flattens until it sees the atlas on. */
+  usarAt = ass_at_usar();
   /* Flattened frame: 1 RGBA image. */
   if (assMain.count >= 1 && assMain.count <= ASS_FLAT_CAMADAS && assMain.images[0].rgba) {
     int c, nC = assMain.count;
@@ -3863,6 +4280,7 @@ static int ass_main_desenhar_corpo(float x, float y, float alpha, int corAtiva, 
     }
     return 1;
   }
+  if (usarAt != assMainAtlas) assMainEnviado = 0;   /* the Style row changed: place this picture again */
   if (quadroNovo || !assMainEnviado) {
     struct timespec t0, t1;
     clock_gettime(CLOCK_MONOTONIC, &t0);
@@ -3876,16 +4294,23 @@ static int ass_main_desenhar_corpo(float x, float y, float alpha, int corAtiva, 
       assMainIdx = ni;
       assMainTexCap = assMain.count;
     }
+    if (usarAt && ass_at_enviar() < 0) usarAt = 0;   /* no memory: this frame per image */
+    if (usarAt) assAtVersao++;
     glPixelStorei(GL_UNPACK_ALIGNMENT, 1);
     for (i = 0; i < assMain.count; i++) {
       const AssCpuImage *im = &assMain.images[i];
-      unsigned long long ch = im->chave ? im->chave : ass_chave_bitmap(im->bitmap, im->w, im->h, 0u);
+      unsigned long long ch;
+      assMainTex[i] = 0; assMainIdx[i] = -1;
+      if (usarAt && assMainPag[i] >= 0) continue;
+      ch = im->chave ? im->chave : ass_chave_bitmap(im->bitmap, im->w, im->h, 0u);
       assMainTex[i] = ass_tc_obter(im, ch, &assMainIdx[i]);
+      if (usarAt) atSolto++;
     }
     glPixelStorei(GL_UNPACK_ALIGNMENT, 4);
     gfx_tex_esquecer(0);
     clock_gettime(CLOCK_MONOTONIC, &t1);
     assMainEnviado = 1;
+    assMainAtlas = usarAt;
     /* Busy-scene load (picture sync, Auto): what a new frame cost here. */
     if (quadroNovo) assperf_carga_gl(ass_ms_entre(&t0, &t1));
   } else {
@@ -3894,6 +4319,7 @@ static int ass_main_desenhar_corpo(float x, float y, float alpha, int corAtiva, 
     for (i = 0; i < assMain.count; i++) {
       if (assMainIdx[i] >= 0 && assMainIdx[i] < assTcN) assTc[assMainIdx[i]].uso = assGlQuadro;
     }
+    usarAt = assMainAtlas;
   }
   /* Calibracao para casar com o video (AP_CONTRASTE, AP_GAMA): a imagem da TV
    * so processa o plano de video, nunca a nossa camada. Na mesma ordem da TV:
@@ -3907,7 +4333,7 @@ static int ass_main_desenhar_corpo(float x, float y, float alpha, int corAtiva, 
     for (i = 0; i < assMain.count; i++) {
       const AssCpuImage *im = &assMain.images[i];
       float dx = (x + assMain.ox) + (float)im->x / esc, dy = (y + assMain.oy) + (float)im->y / esc;
-      if (!assMainTex[i]) continue;
+      if (!assMainTex[i] && !(usarAt && assMainPag[i] >= 0)) continue;
       if (dx < x0) x0 = dx;
       if (dy < y0) y0 = dy;
       if (dx + (float)im->w / esc > x1) x1 = dx + (float)im->w / esc;
@@ -3915,6 +4341,91 @@ static int ass_main_desenhar_corpo(float x, float y, float alpha, int corAtiva, 
     }
     if (x1 > x0 && y1 > y0 && gfx_grupo_comecar(&grupo, (GfxRect){ x0 - 2.0f, y0 - 2.0f, x1 - x0 + 4.0f, y1 - y0 + 4.0f }, alpha))
       alpha = 1.0f;
+  }
+  if (usarAt) {
+    /* Atlas: every atlas image of the picture in one vertex buffer, then one
+     * call per run of images that reads at most gfx_lote_unidades() pages, in
+     * libass's order; images on per-image textures end a run and are drawn
+     * between runs, as before. */
+    int nq = 0, nRuns = 0, cur = -1, U = gfx_lote_unidades(), r;
+    int slot[ASS_AT_PAGINAS];
+    static struct { float x, y, alpha, gama, contraste; int cor, cr, cg, cb, n; unsigned at; } ult;
+    if (U > ASS_AT_PAGINAS) U = ASS_AT_PAGINAS;
+    if (assMain.count > assMainQuadCap) {
+      GfxLoteQuad *nq2 = (GfxLoteQuad *)realloc(assMainQuad, (size_t)assMain.count * sizeof *nq2);
+      int *ri, *rq0, *rqn, *rnt;
+      GLuint *rt;
+      if (!nq2) return 0;
+      assMainQuad = nq2;
+      ri = (int *)realloc(assRunImg, (size_t)assMain.count * sizeof *ri); if (!ri) return 0; assRunImg = ri;
+      rq0 = (int *)realloc(assRunQ0, (size_t)assMain.count * sizeof *rq0); if (!rq0) return 0; assRunQ0 = rq0;
+      rqn = (int *)realloc(assRunQn, (size_t)assMain.count * sizeof *rqn); if (!rqn) return 0; assRunQn = rqn;
+      rnt = (int *)realloc(assRunNTex, (size_t)assMain.count * sizeof *rnt); if (!rnt) return 0; assRunNTex = rnt;
+      rt = (GLuint *)realloc(assRunTex, (size_t)assMain.count * ASS_AT_PAGINAS * sizeof *rt); if (!rt) return 0; assRunTex = rt;
+      assMainQuadCap = assMain.count;
+    }
+    for (i = 0; i < assMain.count; i++) {
+      const AssCpuImage *im = &assMain.images[i];
+      GfxLoteQuad *q;
+      int pg = assMainPag[i];
+      float e = im->esc > 0.01f ? im->esc : esc, rr, gg, bb, op;
+      if (pg < 0) { if (assMainTex[i]) cur = -1; continue; }   /* a per-image draw ends the run */
+      if (cur >= 0 && slot[pg] < 0 && assRunNTex[cur] == U) cur = -1;   /* a page more than the units */
+      if (cur < 0) {
+        int k;
+        cur = nRuns++;
+        assRunImg[cur] = i; assRunQ0[cur] = nq; assRunQn[cur] = 0; assRunNTex[cur] = 0;
+        for (k = 0; k < ASS_AT_PAGINAS; k++) slot[k] = -1;
+      }
+      if (slot[pg] < 0) { slot[pg] = assRunNTex[cur]; assRunTex[cur * ASS_AT_PAGINAS + assRunNTex[cur]++] = assAt[pg].tex; }
+      assAt[pg].desenho = assGlQuadro;
+      q = &assMainQuad[nq++];
+      assRunQn[cur]++;
+      ass_cor_final(im, corAtiva, cr, cg, cb, gama, contraste, &rr, &gg, &bb, &op);
+      q->x = roundf((x + assMain.ox) * kk) / kk + ((float)im->x + im->subX) / e;
+      q->y = roundf((y + assMain.oy) * kk) / kk + ((float)im->y + im->subY) / e;
+      q->w = (float)im->w / e; q->h = (float)im->h / e;
+      q->u0 = assMainUv[i * 4 + 0]; q->v0 = assMainUv[i * 4 + 1];
+      q->u1 = assMainUv[i * 4 + 2]; q->v1 = assMainUv[i * 4 + 3];
+      q->r = rr; q->g = gg; q->b = bb; q->a = alpha * op; q->pag = (float)slot[pg];
+    }
+    { int mesmo = ult.x == x && ult.y == y && ult.alpha == alpha && ult.gama == (float)gama &&
+                  ult.contraste == (float)contraste && ult.cor == corAtiva && ult.cr == cr && ult.cg == cg &&
+                  ult.cb == cb && ult.n == nq && ult.at == assAtVersao;
+      if (!mesmo) {
+        assAtVersao++;
+        ult.x = x; ult.y = y; ult.alpha = alpha; ult.gama = (float)gama; ult.contraste = (float)contraste;
+        ult.cor = corAtiva; ult.cr = cr; ult.cg = cg; ult.cb = cb; ult.n = nq; ult.at = assAtVersao;
+      } }
+    if (nq > 0 && !gfx_lote_carregar(assMainQuad, nq, assAtVersao)) {
+      /* No batch (no program, or a rotated group): the old path from now on. */
+      printf("[ass] atlas off: the batched draw is not available here\n");
+      assAtFalhou = 1; assAtLigado = 0; __atomic_store_n(&assAtAtivo, 0, __ATOMIC_RELEASE);
+      ass_at_liberar(); assMainAtlas = 0; assMainEnviado = 0;
+      gfx_grupo_terminar(&grupo, alphaGrupo);
+      return ass_main_desenhar_corpo(x, y, alphaGrupo, corAtiva, cr, cg, cb, 0);
+    }
+    for (i = 0, r = 0; i < assMain.count; i++) {
+      if (r < nRuns && assRunImg[r] == i) {
+        gfx_lote_desenhar(assRunTex + (size_t)r * ASS_AT_PAGINAS, assRunNTex[r], assRunQ0[r], assRunQn[r]);
+        atChamadas++;
+        r++;
+      }
+      if (assMainPag[i] >= 0) continue;
+      { const AssCpuImage *im = &assMain.images[i];
+        GLuint tex = assMainTex[i];
+        float e = im->esc > 0.01f ? im->esc : esc, dx, dy, rr, gg, bb, op;
+        if (!tex) continue;
+        gfx_tex_aspect_atual = 0.0f;
+        dx = roundf((x + assMain.ox) * kk) / kk + ((float)im->x + im->subX) / e;
+        dy = roundf((y + assMain.oy) * kk) / kk + ((float)im->y + im->subY) / e;
+        ass_cor_final(im, corAtiva, cr, cg, cb, gama, contraste, &rr, &gg, &bb, &op);
+        gfx_rect((GfxRect){ dx, dy, (float)im->w / e, (float)im->h / e }, tex, GFX_MARCA,
+                 0, 0, 0, 0, rr, gg, bb, alpha * op); }
+    }
+    gfx_grupo_terminar(&grupo, alphaGrupo);
+    gfx_tex_aspect_atual = 0.0f;
+    return assMain.count;
   }
   for (i = 0; i < assMain.count; i++) {
     const AssCpuImage *im = &assMain.images[i];
@@ -5023,6 +5534,26 @@ static void ass_medir_locked(long long agora, int temTexto, long long inicioMax)
           long long espMx = __atomic_exchange_n(&glTravaMaxUs, 0, __ATOMIC_RELAXED);
           printf("[ass] 10s draw: GL frames with subtitles=%ld (new %ld) avg=%.2fms max=%.1fms | lock waits %ld (max %.1f ms)\n",
                  gn, gnov, gn ? us / 1000.0 / gn : 0.0, mx / 1000.0, esp, espMx / 1000.0);
+#if ASS_NOVO
+          /* Texture atlas (AP_ATLAS, 02/12/2026): its GPU memory now and at
+           * most, what went up (bands = many new images in one upload) and how
+           * many draw calls the pictures took. */
+          { int pg = __atomic_load_n(&assAtN, __ATOMIC_RELAXED), pico = __atomic_exchange_n(&atPicoPag, pg, __ATOMIC_RELAXED);
+            long nov = __atomic_exchange_n(&atNovas, 0L, __ATOMIC_RELAXED), ac = __atomic_exchange_n(&atAcertos, 0L, __ATOMIC_RELAXED);
+            long ba = __atomic_exchange_n(&atBandas, 0L, __ATOMIC_RELAXED), so = __atomic_exchange_n(&atSolos, 0L, __ATOMIC_RELAXED);
+            long ch = __atomic_exchange_n(&atChamadas, 0L, __ATOMIC_RELAXED), sol = __atomic_exchange_n(&atSolto, 0L, __ATOMIC_RELAXED);
+            long gr = __atomic_exchange_n(&atGrandes, 0L, __ATOMIC_RELAXED), fo = __atomic_exchange_n(&atFora, 0L, __ATOMIC_RELAXED);
+            long rs = __atomic_exchange_n(&atResets, 0L, __ATOMIC_RELAXED);
+            long long by = __atomic_exchange_n(&atBytes, 0LL, __ATOMIC_RELAXED);
+            long lq = __atomic_exchange_n(&gfx_lote_quads, 0L, __ATOMIC_RELAXED), le = __atomic_exchange_n(&gfx_lote_envios, 0L, __ATOMIC_RELAXED);
+            __atomic_store_n(&gfx_lote_chamadas, 0L, __ATOMIC_RELAXED);
+            if (assperf_get(AP_ATLAS) || pg)
+              printf("[ass] 10s atlas: %s | pages %d = %.1f MB (peak %d = %.1f MB) | new images %ld (%ld bands, %ld single, %.0f KB up) "
+                     "found %ld | batched draws %ld (%ld quads, %ld vertex uploads), per-image %ld (too big %ld, no room %ld) | page resets %ld\n",
+                     assAtFalhou ? "off (no batched draw)" : assperf_get(AP_ATLAS) ? "on" : "off",
+                     pg, pg * (double)ASS_AT_LADO * ASS_AT_LADO / 1048576.0, pico, pico * (double)ASS_AT_LADO * ASS_AT_LADO / 1048576.0,
+                     nov, ba, so, by / 1024.0, ac, ch, lq, le, sol, gr, fo, rs); }
+#endif
 #ifdef NV_TPK
           printf("[mkvfix] 10s: mode=%s | to the TV %.2f MB/s (%.1f Mbit/s), blocked sending %lldms, waiting on the CDN %lldms, "
                  "connections=%d | Void: %ld block(s) %.1fKB, resync %ld, lost %ld, undecided %ld\n",

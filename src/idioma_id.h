@@ -924,6 +924,7 @@
   T("Atividade para amigos", "Aktivitas untuk teman"),
   T("Atividade privada ou não compartilhada", "Aktivitas pribadi atau tidak dibagikan"),
   T("Atividade recente", "Aktivitas terbaru"),
+  T("Atlas de texturas", "Atlas tekstur"),
   T("Atraso", "Jeda"),
   T("Atraso da expansão", "Jeda perbesaran"),
   T("Atrás de você", "Di belakangmu"),

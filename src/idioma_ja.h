@@ -924,6 +924,7 @@
   T("Atividade para amigos", "フレンド向けアクティビティ"),
   T("Atividade privada ou não compartilhada", "非公開または未共有のアクティビティ"),
   T("Atividade recente", "最近のアクティビティ"),
+  T("Atlas de texturas", "テクスチャアトラス"),
   T("Atraso", "遅延"),
   T("Atraso da expansão", "拡大までの遅延"),
   T("Atrás de você", "あなたより後ろ"),

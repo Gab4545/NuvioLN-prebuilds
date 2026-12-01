@@ -1206,6 +1206,10 @@ enum { EST_FONTE = 1, EST_COR = 2, EST_RESTAURAR = 9, EST_COR_BORDA = 10,
         * Edge mode 1, Simplify outlines 1/8, Fast event index and Reuse
         * images are fixed since 02/12/2026 (owner, logs 4-6): no rows. */
        EST_QUADROS,
+       /* Texture atlas (AP_ATLAS, 02/12/2026): On = subtitle images in a few
+        * big textures, one draw call a picture, no CPU flatten; Off = one
+        * texture per image (and the flatten), as before. Live. */
+       EST_ATLAS,
        /* The renderer test rows (Custom auto's text / blur, Every frame,
         * Renderer preset and the KeijoMika rows) are gone: fixed values
         * since 23/11/2026 (assperf.h). */
@@ -1224,7 +1228,7 @@ static const char *const EST_ROT[EST_TOTAL] = {
   "Negrito", "Restaurar padrão", "Cor da borda"
 #if ASS_NOVO
   , "libass", "Tamanho", "Opacidade", "Contraste", "Gama", "Resolução das legendas", "Sincronia com a imagem"
-  , "Todos os quadros"
+  , "Todos os quadros", "Atlas de texturas"
 #endif
   , "Editar",
   "Tamanho", "Fonte da legenda", "Cor", "Opacidade", "Fundo", "Posição", "Posição da segunda legenda",
@@ -1284,7 +1288,7 @@ static void estMapa(void) {
 #ifdef NV_TPK
                                EST_SINC,
 #endif
-                               EST_QUADROS, EST_LIBASS, EST_RESTAURAR };
+                               EST_QUADROS, EST_ATLAS, EST_LIBASS, EST_RESTAURAR };
       int nL = (int)(sizeof L / sizeof L[0]);
       for (i = 0; i < nL; i++) estLinhas[estNLinhas++] = L[i];
       return;
@@ -1373,6 +1377,7 @@ static void valorEstilo(int linha, char *dst, size_t tam) {
 #if ASS_NOVO
     case EST_LIBASS: snprintf(dst, tam, "%s", i18n(assperf_get(AP_LIBASS) ? "Ligado" : "Desligado")); break;
     case EST_QUADROS: snprintf(dst, tam, "%s", i18n(assperf_get(AP_QUADROS) ? "Automático" : "Desligado")); break;
+    case EST_ATLAS: snprintf(dst, tam, "%s", i18n(assperf_get(AP_ATLAS) ? "Ligado" : "Desligado")); break;
     case EST_ASS_TAM: snprintf(dst, tam, "%d%%", assperf_get(AP_ASSTAM)); break;
     case EST_ASS_OPAC: snprintf(dst, tam, "%d%%", assperf_get(AP_ASSOPAC)); break;
     case EST_CONTRASTE: snprintf(dst, tam, "%d", 30 + assperf_get(AP_CONTRASTE)); break;
@@ -1433,6 +1438,10 @@ static void ciclarEstilo(int linha) {
       int v = assperf_get(AP_ESCALA);
       assperf_definir(AP_ESCALA, v == AP_RES_BAIXO ? AP_RES_MEDIO : v == AP_RES_MEDIO ? AP_RES_ALTO : AP_RES_BAIXO);
       foco[FX_COL_ESTILO] = estPos(EST_ESCALA);
+      return; }
+    case EST_ATLAS: {   // live: the GL thread switches on its next frame
+      assperf_definir(AP_ATLAS, !assperf_get(AP_ATLAS));
+      foco[FX_COL_ESTILO] = estPos(linha);
       return; }
     case EST_QUADROS: {   // live: the next frame
       assperf_definir(AP_QUADROS, !assperf_get(AP_QUADROS));

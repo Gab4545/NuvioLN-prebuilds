@@ -924,6 +924,7 @@
   T("Atividade para amigos", "好友動態"),
   T("Atividade privada ou não compartilhada", "私人或未分享的活動"),
   T("Atividade recente", "近期活動"),
+  T("Atlas de texturas", "紋理圖集"),
   T("Atraso", "延遲"),
   T("Atraso da expansão", "放大延遲"),
   T("Atrás de você", "落後於你"),

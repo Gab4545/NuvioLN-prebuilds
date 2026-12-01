@@ -924,6 +924,7 @@
   T("Atividade para amigos", "Activiteit voor vrienden"),
   T("Atividade privada ou não compartilhada", "Privé- of niet-gedeelde activiteit"),
   T("Atividade recente", "Recente activiteit"),
+  T("Atlas de texturas", "Textuuratlas"),
   T("Atraso", "Vertraging"),
   T("Atraso da expansão", "Uitbreidingsvertraging"),
   T("Atrás de você", "Achter je"),

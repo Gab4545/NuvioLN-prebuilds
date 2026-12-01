@@ -923,6 +923,7 @@
   T("Atividade para amigos", "Activitate pentru prieteni"),
   T("Atividade privada ou não compartilhada", "Activitate privată sau nepartajată"),
   T("Atividade recente", "Activitate recentă"),
+  T("Atlas de texturas", "Atlas de texturi"),
   T("Atraso", "Întârziere"),
   T("Atraso da expansão", "Întârzierea măririi"),
   T("Atrás de você", "În urma ta"),

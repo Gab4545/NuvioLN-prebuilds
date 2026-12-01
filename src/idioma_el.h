@@ -5206,6 +5206,7 @@
   T("Simkl", "Simkl"),
   T("Simkl neste perfil", "Simkl σε αυτό το προφίλ"),
   T("Simkl unido a este perfil", "Το Simkl συνδέθηκε με αυτό το προφίλ"),
+  T("Simplificar contornos", "Απλοποίηση περιγραμμάτων"),
   T("Sincronia automática da legenda", "Αυτόματος συγχρονισμός υποτίτλων"),
   T("Sincronia com a imagem", "Συγχρονισμός με την εικόνα"),
   T("Sincronia da miniatura", "Συγχρονισμός μικρογραφίας"),

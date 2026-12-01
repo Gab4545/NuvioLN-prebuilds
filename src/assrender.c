@@ -1574,6 +1574,23 @@ static void ass_aplicar_assperf_locked(void) {
   if (assRendererB) ass_nv_set_dialogue_alpha(assRendererB, simples ? 255 : (assperf_get(AP_ASSOPAC) * 255 + 50) / 100);
 #endif
 #endif
+#ifdef ASS_NV_API_OUTLINE_LOD
+  /* Outline LOD (02/12/2026, GPU-VECTORS-PLAN 5g): rough/detailed fonts were
+   * rasterized from ~2000 sub-pixel points per glyph every frame of an
+   * animated transform (Apothecary OP: 78 % of libass). 1/8 px: 1.9x there,
+   * largest pixel change 10/255. A change empties libass's caches, and the
+   * rigid layers drawn the old way get a new key. */
+  { static int lod = -1;
+    int l2 = assperf_get(AP_CONTORNO) ? 8 : 0;
+    if (l2 != lod) {
+      if (lod != -1) assTrackStyleVer++;
+      lod = l2;
+      ass_nv_set_outline_lod(assRenderer, l2);
+#if ASS_DIVIDIR
+      if (assRendererB) ass_nv_set_outline_lod(assRendererB, l2);
+#endif
+    } }
+#endif
 }
 
 /* ===== EVENT TIME INDEX (22/11/2026) =========================================
@@ -1871,6 +1888,9 @@ static void ass_b_criar_locked(void) {
                             (assperf_get(AP_ASSOPAC) * 255 + 50) / 100);
 #endif
   ass_nv_set_split(assRendererB, 2, 1);
+#ifdef ASS_NV_API_OUTLINE_LOD
+  ass_nv_set_outline_lod(assRendererB, assperf_get(AP_CONTORNO) ? 8 : 0);
+#endif
   layBW = layBH = 0;
   printf("[ass] custom auto: second renderer (soft pass) created\n");
   fflush(stdout);
@@ -4765,9 +4785,9 @@ static void ass_medir_locked(long long agora, int temTexto, long long inicioMax)
       }
       /* The A/B switches of 01/12/2026 (Subtitles > Style), so every log says
        * which way it ran, and what each one did in these 10 s. */
-      printf("[ass] 10s switches: fast index=%d reuse=%d gpu shapes=%d%s | reuse: shared=%ld rigid shared=%ld copied=%ld "
+      printf("[ass] 10s switches: fast index=%d reuse=%d gpu shapes=%d simple outlines=%d%s | reuse: shared=%ld rigid shared=%ld copied=%ld "
              "(%.1f MB not copied)%s\n",
-             assperf_get(AP_INDICE_RAPIDO), assperf_get(AP_REUSO), assperf_get(AP_GPU_FORMAS),
+             assperf_get(AP_INDICE_RAPIDO), assperf_get(AP_REUSO), assperf_get(AP_GPU_FORMAS), assperf_get(AP_CONTORNO),
              ass_gpu_formas_trilha() ? " (this track: on)" : "",
              reusoAcertos, reusoRigid, reusoCopias, reusoBytesPoupados / (1024.0 * 1024.0),
              ASS_REUSO_OK ? "" : " [libass without ids: rigid only]");

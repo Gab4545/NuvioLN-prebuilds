@@ -5206,6 +5206,7 @@
   T("Simkl", "Simkl"),
   T("Simkl neste perfil", "Simkl šiame profilyje"),
   T("Simkl unido a este perfil", "Simkl susietas su šiuo profiliu"),
+  T("Simplificar contornos", "Supaprastinti kontūrus"),
   T("Sincronia automática da legenda", "Automatinis subtitrų sinchronizavimas"),
   T("Sincronia com a imagem", "Sinchronizavimas su vaizdu"),
   T("Sincronia da miniatura", "Miniatiūros sinchronizacija"),

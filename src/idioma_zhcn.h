@@ -5206,6 +5206,7 @@
   T("Simkl", "Simkl"),
   T("Simkl neste perfil", "此个人资料的 Simkl"),
   T("Simkl unido a este perfil", "Simkl 已关联到此个人资料"),
+  T("Simplificar contornos", "简化轮廓"),
   T("Sincronia automática da legenda", "字幕自动同步"),
   T("Sincronia com a imagem", "画面同步"),
   T("Sincronia da miniatura", "缩略图同步"),

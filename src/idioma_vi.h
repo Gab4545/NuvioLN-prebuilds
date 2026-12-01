@@ -5206,6 +5206,7 @@
   T("Simkl", "Simkl"),
   T("Simkl neste perfil", "Simkl trên hồ sơ này"),
   T("Simkl unido a este perfil", "Simkl đã liên kết với hồ sơ này"),
+  T("Simplificar contornos", "Đơn giản hóa đường viền"),
   T("Sincronia automática da legenda", "Tự động đồng bộ phụ đề"),
   T("Sincronia com a imagem", "Đồng bộ với hình"),
   T("Sincronia da miniatura", "Đồng bộ ảnh thu nhỏ"),

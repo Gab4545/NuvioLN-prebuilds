@@ -5206,6 +5206,7 @@
   T("Simkl", "Simkl"),
   T("Simkl neste perfil", "Simkl في هذا الملف الشخصي"),
   T("Simkl unido a este perfil", "Simkl مرتبط بهذا الملف الشخصي"),
+  T("Simplificar contornos", "تبسيط الحدود الخارجية"),
   T("Sincronia automática da legenda", "مزامنة الترجمة تلقائيًا"),
   T("Sincronia com a imagem", "مزامنة مع الصورة"),
   T("Sincronia da miniatura", "مزامنة الصور المصغرة"),

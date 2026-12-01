@@ -5206,6 +5206,7 @@
   T("Simkl", "Simkl"),
   T("Simkl neste perfil", "このプロフィールのSimkl"),
   T("Simkl unido a este perfil", "Simkl をこのプロフィールに連携済み"),
+  T("Simplificar contornos", "輪郭を簡略化"),
   T("Sincronia automática da legenda", "字幕の自動同期"),
   T("Sincronia com a imagem", "映像との同期"),
   T("Sincronia da miniatura", "サムネイルの同期"),

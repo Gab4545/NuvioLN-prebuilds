@@ -17,7 +17,10 @@ Read **section 0 (handoff)** first.
   (`faixas.c`, `EST_GPU` -> `escolherLegenda`). Inside a frame, big-blur runs
   stay CPU next to GPU runs: a fixed rule per run, not a switch.
 - The idea is **vectors on the GPU, not blur** (section 5c): GPU draws
-  no/small-blur shapes **including glyph text**; big glows stay CPU.
+  no/small-blur shapes **including glyph text**. (Correction 02/12/2026:
+  "big glows stay CPU" was an agent's suggestion, not the owner's decision.
+  Owner: "if you see it fit on GPU do it". The October GPU blur lost on
+  uploads (section 1), so a GPU glow must start from GPU-drawn shapes.)
 - Owner can only send logs of builds (no device-side debugging); S95C only
   (no Tizen 4/5 TV now).
 
@@ -389,6 +392,62 @@ subtitle pictures shown per 10 s, 240 = full 24 fps):
   images per frame (GPU vectors) would avoid it too.
 - The TV is ~3-4x slower than one x86 thread here even with 4 event threads:
   Apothecary OP host mean 14.5 ms vs TV pass A 27-58 ms.
+
+## 5f. Fixes 1-2 on the S95C (owner log 3 vs log 2, 01/12/2026)
+
+Log 3 = build of 01/12 12:42 (fast index + reuse on throughout; only the GPU
+shapes switch flipped, and it is still a stub, so its on/off blocks are the
+same code). Log 2 = 5e (before fixes 1-2). Same scenes, `[ass] cost` avg ms:
+
+| Scene | log 2 (before) | log 3 (fixes 1-2) |
+|---|---|---|
+| Kaguya ~22:00 heavy signs: copy | 5.3-10.0 | **2.1-3.0** (after-stretch 1.1) |
+| Kaguya heavy: render avg / trocas | 16-30 / 65-203 | 14-20 / 154-177 |
+| Fate OP scan at ~48 k events | 13.0 (17.8 at 75 k) | **6.3** (3.5-6.6 to 47 k) |
+| Fate OP render avg / trocas | 38-73 / 131-209 | 34-53 / 167-209 |
+| Apothecary OP render avg / libassA | 36-80 / 19-58 | 36.7 / 18.2 (one block, Cytox) |
+
+- Fix 2 (reuse) cut Kaguya's copy ~3x; fix 1 (index) halved Fate's scan and
+  stops it growing with the harvest. Apothecary is libass-bound: unchanged,
+  as expected; it is the target of GPU shapes (with Fate's `flat` 6-8 ms).
+- Kaguya GPU on/off/on blocks at the same spot: 4.9/4.4, 19.8/16.5/14.4,
+  7.6/8.1/7.7 ms = noise (stub), so the A/B harness itself is fine.
+- Free RAM in Fate OP was 203-308 MB (log 2: 305-462 MB). Other scenes are
+  equal or higher than log 2; system-wide number, different session state.
+  Watch it in the next log before blaming reuse (it only holds the last
+  frame's buffers).
+- No crashes in log 3.
+
+## 5g. Fix 4: outline LOD without edge mode (02/12/2026)
+
+Why the Apothecary OP misses the cache every frame: the karaoke effect
+animates `\fscx/\fscy` over 5.6 s, `\fax` back and forth every 600 ms, `\frz`
+and `\move` per letter, so the transform really is new each frame (coarser
+transform quantization: 13.7 -> 11.3 ms even at 1 px error, not a fix). The
+cost is the font: "Rough Flowers" glyphs have **~2,070 outline points**, and
+libass's raster cost follows segments, not pixels. mpvNova already had an
+outline simplification (`select_outline_lod`, simplified once per scale and
+kept with the outline) but only inside `LIBASS_EXPERIMENTAL_EDGES`, which
+also changes blur and clips (8.8 % of pixels off by > 16/255), and the app
+never turns it on.
+
+`ass_nv_set_outline_lod(r, tol)` (hybrid.patch) = that simplification alone.
+x86, 1 thread, `step0/lod/cmp.c` (every frame blended over grey, base vs LOD):
+
+| Window | tol 1/8 px | largest change | px > 16/255 |
+|---|---|---|---|
+| Apothecary OP (1,429 frames) | **13.5 -> 7.2 ms (1.87x)** | 10/255 | 0 % |
+| same, tol 1/4 px | 5.7 ms (2.35x) | 25/255 | 0.0003 % |
+| Fate OP / ED, Dress-Up, Apothecary ED, Kaguya x2 | 1.00-1.10x | 0-38/255 | 0 % |
+
+- On by default at 1/8 px: switch `AP_CONTORNO` ("Simplificar contornos",
+  Subtitles > Style, all 29 languages), live, logged in `[ass] 10s switches:
+  ... simple outlines=`. A change empties libass's caches (also the event
+  workers') and bumps the rigid cache key.
+- `step0/lod/lodtest.c`: threads 1 == 4 byte for byte; a renderer switched
+  8 -> 0 -> 8 mid-window = a renderer that never switched (0 of 477 frames).
+- Expected on the S95C: Apothecary OP libass ~2x less (TV pass A was 18-58
+  ms). Not expected to move Fate or Kaguya.
 
 ## 6. Open items from the 6a7c6c9 update (same branch)
 

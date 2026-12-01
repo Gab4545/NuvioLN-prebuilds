@@ -5206,6 +5206,7 @@
   T("Simkl", "Simkl"),
   T("Simkl neste perfil", "Simkl di profil ini"),
   T("Simkl unido a este perfil", "Simkl tertaut ke profil ini"),
+  T("Simplificar contornos", "Sederhanakan garis luar"),
   T("Sincronia automática da legenda", "Sinkronisasi subtitel otomatis"),
   T("Sincronia com a imagem", "Sinkron gambar"),
   T("Sincronia da miniatura", "Sinkron thumbnail"),

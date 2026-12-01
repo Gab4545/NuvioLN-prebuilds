@@ -5206,6 +5206,7 @@
   T("Simkl", "Simkl"),
   T("Simkl neste perfil", "Simkl ezen a profilon"),
   T("Simkl unido a este perfil", "A Simkl ehhez a profilhoz kapcsolva"),
+  T("Simplificar contornos", "Körvonalak egyszerűsítése"),
   T("Sincronia automática da legenda", "Automatikus feliratszinkronizálás"),
   T("Sincronia com a imagem", "Képszinkron"),
   T("Sincronia da miniatura", "Miniatűr szinkronja"),

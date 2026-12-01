@@ -5206,6 +5206,7 @@
   T("Simkl", "Simkl"),
   T("Simkl neste perfil", "Simkl su questo profilo"),
   T("Simkl unido a este perfil", "Simkl collegato a questo profilo"),
+  T("Simplificar contornos", "Semplifica i contorni"),
   T("Sincronia automática da legenda", "Sincronizzazione automatica dei sottotitoli"),
   T("Sincronia com a imagem", "Sincronia con l'immagine"),
   T("Sincronia da miniatura", "Sincronia della miniatura"),

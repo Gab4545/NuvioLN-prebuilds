@@ -5205,6 +5205,7 @@
   { "Simkl", "Simkl" },
   { "Simkl neste perfil", "Simkl on this profile" },
   { "Simkl unido a este perfil", "Simkl linked to this profile" },
+  { "Simplificar contornos", "Simplify outlines" },
   { "Sincronia automática da legenda", "Automatic subtitle sync" },
   { "Sincronia com a imagem", "Picture sync" },
   { "Sincronia da miniatura", "Thumbnail sync" },

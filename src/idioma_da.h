@@ -5206,6 +5206,7 @@
   T("Simkl", "Simkl"),
   T("Simkl neste perfil", "Simkl på denne profil"),
   T("Simkl unido a este perfil", "Simkl knyttet til denne profil"),
+  T("Simplificar contornos", "Forenkl konturer"),
   T("Sincronia automática da legenda", "Automatisk undertekstsynkronisering"),
   T("Sincronia com a imagem", "Billedsynk"),
   T("Sincronia da miniatura", "Miniaturesynk"),

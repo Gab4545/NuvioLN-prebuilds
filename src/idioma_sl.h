@@ -5206,6 +5206,7 @@
   T("Simkl", "Simkl"),
   T("Simkl neste perfil", "Simkl v tem profilu"),
   T("Simkl unido a este perfil", "Simkl povezan s tem profilom"),
+  T("Simplificar contornos", "Poenostavi obrise"),
   T("Sincronia automática da legenda", "Samodejna sinhronizacija podnapisov"),
   T("Sincronia com a imagem", "Sinhronizacija s sliko"),
   T("Sincronia da miniatura", "Sinhronizacija sličice"),

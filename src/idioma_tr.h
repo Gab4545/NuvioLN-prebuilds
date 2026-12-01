@@ -5206,6 +5206,7 @@
   T("Simkl", "Simkl"),
   T("Simkl neste perfil", "Bu profilde Simkl"),
   T("Simkl unido a este perfil", "Simkl bu profile bağlı"),
+  T("Simplificar contornos", "Dış hatları basitleştir"),
   T("Sincronia automática da legenda", "Otomatik altyazı senkronizasyonu"),
   T("Sincronia com a imagem", "Görüntü senkronu"),
   T("Sincronia da miniatura", "Küçük resim senkronu"),

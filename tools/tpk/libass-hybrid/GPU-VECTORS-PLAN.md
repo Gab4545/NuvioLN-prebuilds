@@ -1,6 +1,6 @@
 # Plan: vectors on the GPU, blur only where needed (handoff, 02/12/2026)
 
-Status (02/12/2026, late night): **atlas (`01230865f`) + GPU subtitles and
+Status (02/12/2026, late night; NEW AGENT: read "NEW AGENT: start here"): **atlas (`01230865f`) + GPU subtitles and
 the carried line set (`1ad36e8ca`) pushed and sent to Build TPK (NuvioTpk);
 the owner's next log is the first TV run of both.** The owner's log 7 was the
 1 Dec 19:56 build (= `99d43090b`), no atlas. Branch `ccr-47095d5d-b2r5v9`
@@ -9,7 +9,39 @@ Read **"TV build of 02/12 late"** first.
 
 ## 0. Handoff (02/12/2026)
 
-### TV build of 02/12 late (read first)
+### NEW AGENT: start here (handoff 02/12 late, safe point)
+State: everything committed and pushed on `ccr-47095d5d-b2r5v9` (head
+`9b78ce726` + this note). Build TPK run 46752752754 (NuvioTpk only) was
+started for it; check `gh run list --repo Namer03/NuvioLN-prebuilds
+--workflow build-tpk.yml --branch ccr-47095d5d-b2r5v9` (gh is at
+`C:\Program Files\GitHub CLI\gh.exe`; Git Bash has no gh). If it failed,
+read its log, fix, push, re-dispatch with `-f pacotes="NuvioTpk"`.
+Next: wait for the owner's TV log of that build, then compare GPU subtitles
+On vs Off (Kaguya 22:00-22:30, Apothecary OP, Fate OP) by the lines listed
+below; kill criteria at the end of this section. Do not start new features
+before that log.
+Rules: commits author+committer `Namer03 <namer03ira@gmail.com>`, NO
+Co-Authored-By trailer; owner tests only via builds (one build with every
+option); GPU/CPU never switches mid-file; watch free RAM.
+How to work on the PC (Docker image `libass-step0b`, volume `step0work`):
+- harness `...\tizennuvio\step0\lod\0212at\` (README.txt): `ab3.sh`,
+  `run_at.sh <corpus> <start> <secs> <atlas> gpu_legendas=0|1`, SLOW_MS=0
+  for real speed; GPUWORK/NOROOM/CHECK lines; `DUMP_AT` + `cmp_ppm.py` for
+  CPU-vs-GPU pictures; `gpu1.c` one-line libass test.
+- libass edits: `step0\h1edit\libass` -> `libass_h1edit.sh` (rebuilds
+  `/work/prefix`, writes `h1edit\hybrid.patch`) -> copy to
+  `tools/tpk/libass-hybrid/hybrid.patch`; check with `step0\verify.sh`.
+- app tests: `step0\run_tests.sh`; `tests/gfx_lote.sh` (Mesa softpipe).
+- The PC never measures GPU time (no GPU in Docker, mask pass emulated on
+  the CPU) and x86 libass is ~3-10x faster than the S95C: PC numbers are
+  relative only; the TV log decides.
+What "GPU subtitles" draws: text and `\p` shapes with no or small blur.
+libass sends their outlines + a matrix per glyph; the worker turns each
+outline shape into a distance field once; the GPU draws fill and border
+masks from those fields every new picture (any move/scale/rotate costs no
+CPU raster). Big glows (`\blur` > ~1.5) and vector clips stay CPU bitmaps.
+
+### TV build of 02/12 late
 What to test on the S95C (Kaguya 22:00-22:30, Apothecary OP, Fate OP), all in
 one build:
 - **Settings > Language and subtitles > Legendas na GPU / GPU subtitles**

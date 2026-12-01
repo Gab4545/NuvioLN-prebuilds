@@ -73,6 +73,18 @@ whole file; first batch <= 4.4 ms under the lock.
 4-7 on the TV.
 
 ### Next
+0. **New owner report (02/12/2026, after testing): everything is smooth
+   except Kaguya-sama S03E02.** There, libass shows the subtitles, they
+   disappear ("libass shutting down"), then they show again in the correct
+   place. The owner has logs and brings them to a new chat. Start there:
+   find in the log what turns libass off/on or clears the frame (track
+   reload `[ass] render first frame`, `assrender_limpar`, `piscas=`/
+   `vazios=` in `[ass] 10s:`, generation changes, seeks, the 1.5 s jump rule
+   in `assrender_desenhar` that clears the queue, fallback to the plain-text
+   overlay, `[legenda]` lines), and whether the first position was wrong
+   (layout/`assrender_definir_layout` epoch, `PlayResX/Y`, video size known
+   late, the first-batch path `ass_inc_base` of 8c0301904, the batch
+   `assLoteDesde`/`assValidoAte` changes of 1777f03c4/8c0301904).
 1. **Build TPK** on the branch head (manual `workflow_dispatch`, packages
    default `NuvioTpk60 NuvioTpk65 NuvioTpk`; S95C = `NuvioTpk`). Not started:
    ask the owner first. Then a TV log:

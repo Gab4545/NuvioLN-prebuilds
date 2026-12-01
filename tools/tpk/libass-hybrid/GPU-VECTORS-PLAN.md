@@ -10,7 +10,27 @@ logs) not on the TV yet. Still no GPU subtitle rendering.** Branch
 
 ## 0. Handoff (02/12/2026)
 
-### Handoff, night (read first)
+### GPU mode in progress (02/12 late; read first)
+Owner: distance field per shape (optimization first); GPU/CPU fixed per track,
+no mid-file flipping; push + Build TPK only when the GPU mode is done.
+**libass part written, builds, untested, NOT in hybrid.patch yet**: edited
+tree in `...\tizennuvio\step0\h1edit\libass` (copy back into `/work/h1/libass`,
+then `git add -A && git diff --cached` there -> `hybrid.patch`). It adds
+`ass_nv_set_gpu_shapes` / `ass_nv_image_gpu` (ass.h: `ASS_NvGpuRun`,
+`ASS_NvGpuGlyph`): eligible runs (`nv_gpu_run_ok`) skip `get_bitmap_glyph`
+and the composite; `nv_gpu_add_glyph` keeps outline + matrix (px), 
+`nv_gpu_finish` sets box/blur/flags and virtual bitmaps; images hold the run
+(`ASS_ImagePriv.nv_gpu`, `nv_draw_bitmap`, clone/free/unref); copied to event
+workers and into the event-cache look. To do: libass verify/nvcache with the
+switch off; app side (worker: SDF per shape + run copy in `ass_img_encher`,
+rigid cache off in GPU mode; GL: SDFs into the alpha atlas, RGBA8 mask pages
+rendered at frame start (`player.c:6973` `assrender_aplicar_invalidacao` is
+the pre-draw hook), batch shader modes alpha/R/G/fix_outline, shadow
+subpixel via subX/subY), Settings > Language and subtitles row (ajustes.c
+touchpoints: see `AJ_LEG_QUEIMAR`), latch per track + capability log
+(`OES_standard_derivatives`, RGBA8 FBO), PC A/B, then push + Build TPK.
+
+### Handoff, night
 **Owner's request (02/12 night), in order:** (1) texture atlas + one batched
 draw; (2) a real GPU mode on top: the GPU draws text and shapes with no/small
 blur from their outlines, the CPU sends geometry, big glows stay CPU at

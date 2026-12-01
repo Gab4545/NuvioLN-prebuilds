@@ -498,6 +498,37 @@ Not in this build: the flatten limit (the same 300-image limit also sends
 the next frame to one pass at blur resolution, so it is not a plain switch)
 and sticky event lanes in libass.
 
+## 5i. Kaguya smoothness, measured on the app's real path (02/12/2026)
+
+`step0/lod/kagpipe.c` + `kagpipe_main.inc`: `src/assrender.c` itself (worker,
+snapshot, rigid cache, split passes, copy, keys) with a fake GL, a 60 Hz UI
+loop in real time, the Kaguya S03E02 phone scene (22:08-22:30). `SLOW_MS`
+busy-waits after every libass call (5 ms ~ the S95C's ~20 ms frames),
+`LEAD` delivers the lines in mkvass-style batches from their own thread, and
+it counts how far the picture on screen steps each time it changes.
+
+- libass alone renders the scene in < 1 ms/frame on x86, one pass or split
+  (the two passes stay: owner, quality).
+- **Why frames were skipped** (TV speed, whole file): new signs' first
+  frames spike to 127-165 ms, the 3-frame queue could not hold them, and
+  newest-only (busy) jumped. Fix (Every frame Auto): >= 8 frames (1/3 s)
+  ahead whenever Auto, busy or not (the spike comes before the busy flag);
+  newest only only when the AVERAGE render no longer fits a video frame.
+  Jumps of > 1 frame: Off 30 -> Auto 9 (full speed: 7 = frames where nothing
+  changed), never late (Off: up to 51 ms). Stretches heavier than 24 fps on
+  average still drop frames evenly: only speed fixes those (edge mode 1).
+- **Embedded vs external** (owner: embedded waited on every packet): a batch
+  whose new line starts inside the queued window restarted the worker from
+  "now", redoing the queued frames. Now it goes on from the earlier of that
+  line and where it was (`assLoteDesde`); queued frames stay until their
+  redone ones replace them. Lines 2 s early: as smooth as the whole file;
+  0.3 s early: 14 jumps, 2 backward steps, up to 94 ms late (was 230-283).
+- Batch under `assTrava`: prune at most every 5 s, covered span from the new
+  lines: ~1.5 -> ~0.8 ms per batch on x86.
+- **Open:** the first batch after a full load rebuilds the whole track under
+  `assTrava` (337-353 ms on x86 for 35 k lines, seconds on the TV): build the
+  incremental state in `ass_carregar` so the first batch is incremental too.
+
 ## 6. Open items from the 6a7c6c9 update (same branch)
 
 - Performance mode slowdown in upstream `5583460` (moving clip re-blurs a

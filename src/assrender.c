@@ -349,7 +349,7 @@ static unsigned assEpoch;
  * vez; enquanto isso o worker ja faz os seguintes, entao cabe mais de um.
  * Sem hold a fila tem teto 1 e e o comportamento de sempre. Sob assFilaTrava,
  * em ordem de pedido (ms crescente dentro de um epoch). */
-#define ASS_FILA_MAX 4
+#define ASS_FILA_MAX 12   /* 02/12/2026: was 4; busy scenes render up to 0.5 s ahead (Every frame Auto) */
 /* 22/11: 64 MB (was 24; RAM has headroom, 4K-UI flattened frames). */
 #define ASS_FILA_BYTES (64u * 1024u * 1024u)
 static AssCpuFrame assFila[ASS_FILA_MAX];
@@ -377,6 +377,12 @@ static unsigned assSeqEpoch, assSeqGeracao;
 static long long assAgoraUiMs = LLONG_MIN;     // o quadro em tela agora (desenho)
 static unsigned assAgoraUiGeracao;
 static int assPedidoForcado;                   // documento/tela mudou: nada de pular pela validade
+/* An mkvass batch forced the request (02/12/2026): the earliest Start of its
+ * new lines, with the epoch it belongs to. Frames rendered ahead before that
+ * instant are still right; only from it on are they redone. LLONG_MAX = the
+ * force was something else (redo from now). Under assFilaTrava. */
+static long long assLoteDesde = LLONG_MAX;
+static unsigned assLoteEpoch;
 static double assRenderPico;                   // ms: pico recente do render (cai 5 % por render), __atomic
 static double assRenderMedia;                  // ms: average of the recent renders (10 % per render), __atomic
 static int assAdianteMax;                      // ms: largest render-ahead asked in the 10 s window ("[ass] 10s tv"), __atomic
@@ -3004,7 +3010,20 @@ static void *ass_worker_loop(void *unused) {
       /* Salto: o quadro de agora primeiro. Documento novo (lote do mkvass): do
        * PROXIMO quadro, o de agora ja esta na tela. */
       else if (!continua) prox = agoraUi;
-      else if (assPedidoForcado) prox = ass_grade_seguinte(agoraUi);
+      else if (assPedidoForcado) {
+        prox = ass_grade_seguinte(agoraUi);
+        /* A batch of embedded lines (owner 02/12/2026: embedded subtitles
+         * dropped frames on every new packet, external ones did not): the
+         * frames queued before its first new line stay; the sequence goes
+         * on from the earlier of that line and where it was, never before
+         * the screen. Queued frames from that line on stay until their redone
+         * ones replace them (same instant, ass_fila_publicar_locked): no gap. */
+        if (assLoteDesde != LLONG_MAX && assLoteDesde != LLONG_MIN && assLoteEpoch == epoch) {
+          long long d = ass_grade_desde(assLoteDesde), cont = ass_grade_seguinte(assSeqUltMs);
+          long long de = d < cont ? d : cont;
+          if (de > prox) prox = de;
+        }
+      }
       else if (assSeqUltMs < alvo) {
         prox = ass_grade_seguinte(assSeqUltMs);
         /* Nada muda ate assValidoAte (Render only on changes): os quadros do
@@ -3017,6 +3036,7 @@ static void *ass_worker_loop(void *unused) {
       if (prox < alvo) { ms = (double)prox; seq = 1; }
     }
     serial = ++assSerial;   // cada quadro publicado e outro (as texturas sobem de novo)
+    if (assPedidoForcado) assLoteDesde = LLONG_MAX;   // used by this request (or not a batch)
     assPedidoForcado = 0;
     int baseW = layPedW, baseH = layPedH;
     ox = layPedX; oy = layPedY; lw = baseW; lh = baseH; k = layPedK;
@@ -4147,6 +4167,7 @@ static int ass_inc_lote(const char *corpo, size_t tamanho, unsigned geracao) {
     goto fim;
   }
   long long minNewStart = LLONG_MAX;
+  int novosDe = assTrack->n_events;   // the new events are [novosDe, n_events) until a prune
   { int antes = assTrack->n_events, k;
     for (k = 0; k < nNovas; k++) {
       int n0 = assTrack->n_events;
@@ -4168,12 +4189,21 @@ static int ass_inc_lote(const char *corpo, size_t tamanho, unsigned geracao) {
       }
     }
     ass_tailandes_de(assTrack, antes); }
-  /* Drop past events. O playhead e o ultimo pedido do desenho. */
+  /* Drop past events. O playhead e o ultimo pedido do desenho.
+   * At most every 5 s of playback (02/12/2026): this walks every event of the
+   * track under assTrava, and an embedded track sends a batch every ~0.6 s
+   * (Kaguya S03E02: 35 k events, ~8 ms a batch on x86, the render worker
+   * waiting the whole time: frames skipped on every batch, owner's "embedded
+   * waits for every new packet"). Lines 2 min old can wait 5 s more. */
   { long poda = ASSPERF_PODA_MS;
-    if (poda > 0 && !desalinhou && incEvN == assTrack->n_events) {
-      long long playhead, limite;
+    static long long podaUlt = LLONG_MIN;
+    long long playhead;
+    pthread_mutex_lock(&assFilaTrava); playhead = (long long)assPedidoMs; pthread_mutex_unlock(&assFilaTrava);
+    if (poda > 0 && !desalinhou && incEvN == assTrack->n_events &&
+        (reconstruir || podaUlt == LLONG_MIN || playhead < podaUlt || playhead - podaUlt >= 5000)) {
+      long long limite;
       int k, w = 0;
-      pthread_mutex_lock(&assFilaTrava); playhead = (long long)assPedidoMs; pthread_mutex_unlock(&assFilaTrava);
+      podaUlt = playhead;
       limite = playhead - poda;
       for (k = 0; k < assTrack->n_events; k++) {
         ASS_Event *e = &assTrack->events[k];
@@ -4192,9 +4222,13 @@ static int ass_inc_lote(const char *corpo, size_t tamanho, unsigned geracao) {
     } }
   total = assTrack->n_events;
   assEventos = total; __atomic_add_fetch(&assTrackMut, 1, __ATOMIC_RELEASE);
-  assCoberturaIni = LLONG_MAX; assCoberturaFim = LLONG_MIN;
+  /* Covered span: from the new events only, unless a prune or a rebuild
+   * changed the old ones (02/12/2026: the full walk ran on every batch). */
+  if (removidos || reconstruir || desalinhou || assCoberturaIni == LLONG_MAX) {
+    assCoberturaIni = LLONG_MAX; assCoberturaFim = LLONG_MIN; novosDe = 0;
+  }
   { int k;
-    for (k = 0; k < total; k++) {
+    for (k = novosDe < 0 ? 0 : novosDe; k < total; k++) {
       long long ini = assTrack->events[k].Start, fimE = ini + assTrack->events[k].Duration;
       if (ini < assCoberturaIni) assCoberturaIni = ini;
       if (fimE > assCoberturaFim) assCoberturaFim = fimE;
@@ -4203,8 +4237,15 @@ static int ass_inc_lote(const char *corpo, size_t tamanho, unsigned geracao) {
   pthread_mutex_unlock(&assTrava);
   if (reconstruir || aceitas) {
     pthread_mutex_lock(&assFilaTrava);
-    if (reconstruir || minNewStart <= (long long)assPedidoMs + 100)
+    if (reconstruir || minNewStart <= (long long)assPedidoMs + 100) {
       assTemUltimoPedido = 0;   // o worker ve o documento novo mesmo pausado
+      /* From where the queued frames need the new lines (02/12/2026);
+       * a rebuild or a second batch first takes the earlier / from now. */
+      if (reconstruir) assLoteDesde = LLONG_MIN;
+      else if (assLoteEpoch != assEpoch || assLoteDesde == LLONG_MAX) assLoteDesde = minNewStart;
+      else if (assLoteDesde != LLONG_MIN && minNewStart < assLoteDesde) assLoteDesde = minNewStart;
+      assLoteEpoch = assEpoch;
+    }
     pthread_mutex_unlock(&assFilaTrava);
   }
   ok = 1;
@@ -4917,16 +4958,19 @@ static double ass_fps(void) { double v; __atomic_load(&assFps, &v, __ATOMIC_RELA
  * animation going down isn't smooth", Kaguya S03E02 phone scene): the S95C
  * rendered that scene in ~20 ms a frame, but busy = 300 ms of work a second,
  * so it showed 154-174 of 240 frames and moving signs jumped. While the
- * average render takes under 70 % of a video frame, every frame is rendered
- * (the queue of up to 4 frames ahead takes the spikes); above it, the newest
- * only, as before. */
+ * average render fits in a video frame, every frame is rendered (8+ frames
+ * ahead take the spikes, see assrender_desenhar); only a stretch too heavy
+ * for the frame rate on average renders the newest only (even drops).
+ * The app's real path at TV speed (step0/lod/kagpipe.c, Kaguya 22:08-22:30):
+ * skips 41 (Off) -> 13, never late; at 70 % it flipped to newest only on
+ * every spike. */
 static int ass_so_o_mais_novo(void) {
   double med, fps;
   if (!assperf_pesado()) return 0;
   if (!assperf_get(AP_QUADROS)) return 1;
   fps = ass_fps();
   __atomic_load(&assRenderMedia, &med, __ATOMIC_RELAXED);
-  return !(fps > 0.0 && med > 0.0 && med < 0.7 * 1000.0 / fps);
+  return !(fps > 0.0 && med > 0.0 && med < 1000.0 / fps);
 }
 static long long ass_na_grade(long long ms) {
   /* O meio do quadro que contem `ms`. Folga de 0,02 quadro (<1 ms: o PTS
@@ -5002,7 +5046,23 @@ int assrender_desenhar(double posSeg, int atrasoMs, float alpha,
       /* Cena leve com quadros caros (mascaras do polegar: 50-65 ms no log 15):
        * 3 quadros a frente, senao dois seguidos chegam um quadro tarde. */
       { double pico; __atomic_load(&assRenderPico, &pico, __ATOMIC_RELAXED);
-        if (pico > 40.0 && q < 3) q = 3; }
+        if (pico > 40.0 && q < 3) q = 3;
+        /* Every frame Auto in a busy scene (02/12/2026): the averages fit,
+         * the spikes did not. A new sign's first frame (its rigid layers
+         * drawn for the first time) took 127-165 ms at TV speed, the worker
+         * fell 3+ frames behind and skipped them: 152 of 197 changes shown.
+         * At least 8 frames (1/3 s) ahead, busy or not: the spike comes when
+         * a sign first appears, before the peak or the busy flag can say so
+         * (busy only: 28 skips, 153 ms late; always: 13, never late); more
+         * for a recent bigger peak, up to the queue. */
+        if (assperf_get(AP_QUADROS)) {
+          long long qp = (long long)ceil(pico * 1.25 * fps / 1000.0) + 1;
+          if (qp < 8) qp = 8;
+          if (qp > ASS_FILA_MAX - 1) qp = ASS_FILA_MAX - 1;
+          if (qp > q) q = qp;
+          { int ad = (int)llround((double)q * 1000.0 / fps), mx = __atomic_load_n(&assAdianteMax, __ATOMIC_RELAXED);
+            if (ad > mx) __atomic_store_n(&assAdianteMax, ad, __ATOMIC_RELAXED); }
+        } }
       pedido = ass_na_grade(agora + llround((double)q * 1000.0 / fps));
     } else pedido = ass_na_grade(agora + adiante); }
   ass_gl_trava(&assFilaTrava);

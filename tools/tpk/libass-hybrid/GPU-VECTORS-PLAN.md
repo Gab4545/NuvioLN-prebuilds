@@ -1,9 +1,9 @@
 # Plan: vectors on the GPU, blur only where needed (handoff, 02/12/2026)
 
 Status (02/12/2026, evening): **fixes 4-7 are on the TV (logs 4-6, build
-01/12 16:16 = `8c0301904`). The working tree has UNCOMMITTED changes on top
-of `621590125`: four A/B rows fixed, picture-sync glide, TV timing logs
-(list in "Handoff, evening" below). No GPU subtitle path exists.** Branch
+01/12 16:16 = `8c0301904`). Pushed on top: `99d43090b` = four A/B rows
+fixed, picture-sync glide, TV timing logs (list in "Handoff, evening"
+below); not on the TV yet. No GPU subtitle path exists.** Branch
 `ccr-47095d5d-b2r5v9` (off `release/2.0.9`, libass = mpvNova-libass
 `6a7c6c9` + `hybrid.patch`). Read **"Handoff, evening"** first, then the
 rest of section 0.
@@ -11,8 +11,8 @@ rest of section 0.
 ## 0. Handoff (02/12/2026)
 
 ### Handoff, evening (read first)
-**Uncommitted in the working tree** (owner commits; author/committer
-`Namer03`, no Co-Authored-By trailer):
+**Commit `99d43090b` (pushed 02/12 evening; author/committer `Namer03`, no
+Co-Authored-By trailer):**
 - `src/assperf.c/.h`: `AP_ARESTAS` = 1, `AP_CONTORNO` = 1 (1/8 px),
   `AP_INDICE_RAPIDO` = 1, `AP_REUSO` = 1, each `{key, 1, 1, 1}` (a saved
   other value is invalid -> the fixed one). Only `AP_QUADROS` (Every frame
@@ -31,8 +31,8 @@ rest of section 0.
 Checked on these: app libass tests (`step0/run_tests.sh`; `ass_area`/
 `ass_pisca` are macOS-only), `tools/idiomas.py`, `-DNV_TPK -Wall -Wextra` on
 faixas/assperf/assrender/legimagem/player, harness prints the timing line.
-**Not built for the TV yet** (owner was asked: build now, or after the atlas
-+ two workers; no answer yet).
+**Not built for the TV yet.** Ask the owner whether to run Build TPK on it
+now (one Kaguya log answers the glide/judder question) or after the atlas.
 
 **Owner's view now (02/12 evening):** Kaguya still not smooth (moving signs
 judder / dip a little) and signs a little late; busy picture sync went

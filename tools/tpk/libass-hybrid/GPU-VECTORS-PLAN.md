@@ -1,34 +1,78 @@
 # Plan: vectors on the GPU, blur only where needed (handoff, 02/12/2026)
 
-Status (02/12/2026, night): **texture atlas + batched draw committed
-(`01230865f`, local, not pushed, not on the TV). Before it: fixes 4-7 on the
-TV (logs 4-6, build `8c0301904`); `99d43090b` (four rows fixed, glide, timing
-logs) not on the TV yet. Still no GPU subtitle rendering.** Branch
-`ccr-47095d5d-b2r5v9` (off `release/2.0.9`, libass = mpvNova-libass
-`6a7c6c9` + `hybrid.patch`). Read **"Handoff, night"** first, then
-"Handoff, evening".
+Status (02/12/2026, late night): **atlas (`01230865f`) + GPU subtitles and
+the carried line set (`1ad36e8ca`) pushed and sent to Build TPK (NuvioTpk);
+the owner's next log is the first TV run of both.** The owner's log 7 was the
+1 Dec 19:56 build (= `99d43090b`), no atlas. Branch `ccr-47095d5d-b2r5v9`
+(off `release/2.0.9`, libass = mpvNova-libass `6a7c6c9` + `hybrid.patch`).
+Read **"TV build of 02/12 late"** first.
 
 ## 0. Handoff (02/12/2026)
 
-### GPU mode in progress (02/12 late; read first)
-Owner: distance field per shape (optimization first); GPU/CPU fixed per track,
-no mid-file flipping; push + Build TPK only when the GPU mode is done.
-**libass part written, builds, untested, NOT in hybrid.patch yet**: edited
-tree in `...\tizennuvio\step0\h1edit\libass` (copy back into `/work/h1/libass`,
-then `git add -A && git diff --cached` there -> `hybrid.patch`). It adds
-`ass_nv_set_gpu_shapes` / `ass_nv_image_gpu` (ass.h: `ASS_NvGpuRun`,
-`ASS_NvGpuGlyph`): eligible runs (`nv_gpu_run_ok`) skip `get_bitmap_glyph`
-and the composite; `nv_gpu_add_glyph` keeps outline + matrix (px), 
-`nv_gpu_finish` sets box/blur/flags and virtual bitmaps; images hold the run
-(`ASS_ImagePriv.nv_gpu`, `nv_draw_bitmap`, clone/free/unref); copied to event
-workers and into the event-cache look. To do: libass verify/nvcache with the
-switch off; app side (worker: SDF per shape + run copy in `ass_img_encher`,
-rigid cache off in GPU mode; GL: SDFs into the alpha atlas, RGBA8 mask pages
-rendered at frame start (`player.c:6973` `assrender_aplicar_invalidacao` is
-the pre-draw hook), batch shader modes alpha/R/G/fix_outline, shadow
-subpixel via subX/subY), Settings > Language and subtitles row (ajustes.c
-touchpoints: see `AJ_LEG_QUEIMAR`), latch per track + capability log
-(`OES_standard_derivatives`, RGBA8 FBO), PC A/B, then push + Build TPK.
+### TV build of 02/12 late (read first)
+What to test on the S95C (Kaguya 22:00-22:30, Apothecary OP, Fate OP), all in
+one build:
+- **Settings > Language and subtitles > Legendas na GPU / GPU subtitles**
+  (off by default, `.tpk` only, local). Decided when a track starts: change
+  it, then pick the subtitle again (or open the episode again). Log:
+  `[ass] gpu subtitles: this TV can|cannot ...` once, `[ass] gpu subtitles:
+  GPU|CPU for this track (why)` per track, `[ass] 10s gpu: track=... |
+  worker: runs, glyphs, new distance fields (KB, ms), field cache MB | GL:
+  masks in N passes (quads, no room), ms (max) | mask pages N = MB`.
+- **Subtitles > Style > Texture atlas** (On default): `[ass] 10s atlas:`.
+  A GPU track keeps the atlas on whatever the row says.
+- Owner's decisions this round: distance field per shape (optimization
+  first); GPU/CPU fixed per track, **no mid-file flipping**; one build for
+  everything. 2 frame workers NOT built (log 7: TV at 308-343 % of 400 in
+  Fate with nv-assrender at 127-133 %: no core to give it; the atlas alone
+  takes Fate's frame from ~45 to ~36 ms); offered for after this log.
+Kill criteria as before: GPU On not better than Off on the S95C (worst frame,
+app fps, render avg, free RAM) -> remove it and write down why.
+
+**GPU subtitles, how (commit `1ad36e8ca`):**
+- libass (`hybrid.patch`): `ass_nv_set_gpu_shapes` / `ass_nv_image_gpu`
+  (`ASS_NvGpuRun`, `ASS_NvGpuGlyph` in ass.h). `nv_gpu_run_ok`: no vector
+  clip, gaussian variance <= 1.62 px^2 and `\be` <= 2, BorderStyle 1, even
+  border, 2D or a 3D tilt whose linearization (`nv_gpu_affine`, at the
+  glyph's centre) moves no corner over 0.3 px (Apothecary's `\frx +-5`),
+  run box <= `ASS_NV_GPU_BOX_MAX` 1000 px (a 2200 px `\move` line stays
+  CPU). Such runs skip `get_bitmap_glyph` and the composite; their images
+  keep every field, `bitmap` = offset in a virtual mask (never read), the
+  run is refcounted by its images (`ASS_ImagePriv.nv_gpu`; clone, free).
+  Split: pass 1 draws GPU runs whole, pass 2 skips them. Switch off =
+  libass as before (verify.c, nvcache.c bit-identical, 1/4 threads, edges
+  0/1). `LIBASS_NV_GPU_DEBUG=1` prints why the first 60 runs stay CPU.
+- worker (`assrender.c`, "GPU SUBTITLES, worker side"): per glyph shape a
+  signed distance field (texel <= 0.5 screen px, <= 256 texels, spread for
+  border + 3 sigma, nonzero sign by scanline), cached by content hash (memo
+  by libass pointer), 6 MB; rigid layer cache off on a GPU track.
+- GL (`assrender.c` "GPU SUBTITLES, GL side", `gfx.c` `gfx_mascara_*`):
+  fields go into the alpha atlas with the bitmaps (one placement); each
+  run's mask (red fill, green border, saturating add like `add_bitmaps`) is
+  drawn into an RGBA8 1024 page (3 sets in turn, 2 pages each at most); 4
+  sub-samples per pixel when sharp (thin strokes), a logistic gaussian of
+  variance + 1/12 when blurred; batch quad mode 0 alpha / 1 R / 2 G / 3
+  `fix_outline`; shadow = same window at the shadow offset (subpixel via
+  `subX/subY`). The mask pass runs inside the subtitle draw (an FBO switch
+  mid-frame on Mali: watch `[ass] 10s gpu` GL ms and app fps).
+- Per track: `legenda.c` passes the setting (AP_GPU) before every load and
+  batch; `assrender.c` latches it when `assTrack` changes, with
+  `assGpuCapaz` from `assrender_aplicar_invalidacao` (GL thread).
+- PC (step0/lod/0212at `atstat` with a CPU emulation of the mask shader,
+  SLOW_MS=0): Apothecary OP libass 1.8 -> 0.8 ms a frame, 106 k GPU images
+  vs 53 k bitmaps; Kaguya 22:00 mostly GPU (117 vs 26 Mpx) but libass equal
+  on x86 (0.4 -> 0.5 ms) and up to 1,422 new fields per 10 s (220 ms, 5.5 MB);
+  Fate OP no GPU runs (big glows). Pictures vs libass (`cmp_ppm.py`, same
+  frames): Kaguya 22:20 3 % of subtitle pixels off by > 16/255; Apothecary
+  OP lyrics identical, flower vines a little fainter (mean 11-12/255).
+  `tests/gfx_lote.sh` (Mesa softpipe): the mask shader links and a square's
+  field gives its fill and 2 px border.
+- Carried line set (`ass_idx_candidatos`): equal to the full walk every call
+  (`-DASS_CAND_VERIFY`); PC scan 0.4-0.5 -> 0.4 ms (the cost is per active
+  line in the snapshot, not the walk).
+Not done / next: 2 frame workers (owner to decide after the log); mask pass
+at frame start instead of mid-frame if the TV log shows the FBO switch
+costs; per-shape field cost on Kaguya's animated signs if the worker suffers.
 
 ### Handoff, night
 **Owner's request (02/12 night), in order:** (1) texture atlas + one batched

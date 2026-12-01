@@ -5610,7 +5610,6 @@
   T("Todos os add-ons", "Svi dodaci"),
   T("Todos os perfis desta TV", "Svi profili na ovom televizoru"),
   T("Todos os plugins ligados", "Svi uključeni plugini"),
-  T("Todos os quadros", "Svaki kadar"),
   T("Token do SpatialPosters", "SpatialPosters token"),
   T("Token ou endereço do manifest (…/c/TOKEN/manifest.json). Vazio apaga.", "Token ili adresa manifesta (…/c/TOKEN/manifest.json). Prazno ga briše."),
   T("Tom da arte", "Ton slike"),

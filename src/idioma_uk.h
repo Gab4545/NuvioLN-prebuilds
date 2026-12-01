@@ -5609,7 +5609,6 @@
   T("Todos os add-ons", "Усі аддони"),
   T("Todos os perfis desta TV", "Усі профілі на цьому телевізорі"),
   T("Todos os plugins ligados", "Усі увімкнені плагіни"),
-  T("Todos os quadros", "Кожен кадр"),
   T("Token do SpatialPosters", "Токен SpatialPosters"),
   T("Token ou endereço do manifest (…/c/TOKEN/manifest.json). Vazio apaga.", "Токен або адреса маніфесту (…/c/TOKEN/manifest.json). Порожнє поле видаляє його."),
   T("Tom da arte", "Тон зображення"),

@@ -5610,7 +5610,6 @@
   T("Todos os add-ons", "所有附加元件"),
   T("Todos os perfis desta TV", "此電視上的所有個人檔案"),
   T("Todos os plugins ligados", "所有已啟用的外掛"),
-  T("Todos os quadros", "每一格"),
   T("Token do SpatialPosters", "SpatialPosters 權杖"),
   T("Token ou endereço do manifest (…/c/TOKEN/manifest.json). Vazio apaga.", "權杖或 manifest 位址 (…/c/TOKEN/manifest.json)。留空即刪除。"),
   T("Tom da arte", "畫面色調"),

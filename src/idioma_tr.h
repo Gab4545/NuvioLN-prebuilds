@@ -5610,7 +5610,6 @@
   T("Todos os add-ons", "Tüm eklentiler"),
   T("Todos os perfis desta TV", "Bu TV'deki tüm profiller"),
   T("Todos os plugins ligados", "Tüm açık eklentiler (plugin)"),
-  T("Todos os quadros", "Her kare"),
   T("Token do SpatialPosters", "SpatialPosters belirteci"),
   T("Token ou endereço do manifest (…/c/TOKEN/manifest.json). Vazio apaga.", "Belirteç veya manifest adresi (…/c/TOKEN/manifest.json). Boş bırakmak siler."),
   T("Tom da arte", "Görsel tonu"),

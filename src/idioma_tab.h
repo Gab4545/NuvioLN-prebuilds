@@ -5609,7 +5609,6 @@
   { "Todos os add-ons", "All add-ons" },
   { "Todos os perfis desta TV", "All profiles on this TV" },
   { "Todos os plugins ligados", "All enabled plugins" },
-  { "Todos os quadros", "Every frame" },
   { "Token do SpatialPosters", "SpatialPosters token" },
   { "Token ou endereço do manifest (…/c/TOKEN/manifest.json). Vazio apaga.", "Token or manifest address (…/c/TOKEN/manifest.json). Empty clears it." },
   { "Tom da arte", "Art tone" },

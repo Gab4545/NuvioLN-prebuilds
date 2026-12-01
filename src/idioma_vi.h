@@ -5610,7 +5610,6 @@
   T("Todos os add-ons", "Tất cả tiện ích"),
   T("Todos os perfis desta TV", "Tất cả hồ sơ trên TV này"),
   T("Todos os plugins ligados", "Mọi plugin đang bật"),
-  T("Todos os quadros", "Mọi khung hình"),
   T("Token do SpatialPosters", "Token SpatialPosters"),
   T("Token ou endereço do manifest (…/c/TOKEN/manifest.json). Vazio apaga.", "Token hoặc địa chỉ manifest (…/c/TOKEN/manifest.json). Để trống sẽ xóa."),
   T("Tom da arte", "Tông màu ảnh"),

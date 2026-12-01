@@ -5610,7 +5610,6 @@
   T("Todos os add-ons", "Όλα τα πρόσθετα"),
   T("Todos os perfis desta TV", "Όλα τα προφίλ αυτής της τηλεόρασης"),
   T("Todos os plugins ligados", "Όλα τα ενεργά plugins"),
-  T("Todos os quadros", "Κάθε καρέ"),
   T("Token do SpatialPosters", "Διακριτικό SpatialPosters"),
   T("Token ou endereço do manifest (…/c/TOKEN/manifest.json). Vazio apaga.", "Διακριτικό ή διεύθυνση manifest (…/c/TOKEN/manifest.json). Κενό το διαγράφει."),
   T("Tom da arte", "Τόνος εικόνας"),

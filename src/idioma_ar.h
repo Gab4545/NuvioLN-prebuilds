@@ -5610,7 +5610,6 @@
   T("Todos os add-ons", "كل الإضافات"),
   T("Todos os perfis desta TV", "جميع ملفات هذه التلفاز"),
   T("Todos os plugins ligados", "كل الملحقات المفعّلة"),
-  T("Todos os quadros", "كل إطار"),
   T("Token do SpatialPosters", "رمز SpatialPosters"),
   T("Token ou endereço do manifest (…/c/TOKEN/manifest.json). Vazio apaga.", "الرمز أو عنوان manifest (…/c/TOKEN/manifest.json). تركه فارغًا يمحوه."),
   T("Tom da arte", "لون الصورة الفنية"),

@@ -50,7 +50,7 @@ enum {
   AP_REUSO,          // 1 = images unchanged since the last frame (and rigid hits) are shared, not copied; fixed On (owner 02/12/2026; no row)
   AP_CONTORNO,       // outline LOD (ass_nv_set_outline_lod): fixed at 1 = 1/8 px (owner 02/12/2026, logs 5-6; no row; saved 0/2/3 read as 1)
   AP_ARESTAS,        // libass edge mode (ass_nv_set_edges): fixed at 1 (owner 02/12/2026, no row; saved 0/2 read as 1)
-  AP_QUADROS,        // 1 = Auto: a busy scene still renders every frame while the average render fits; 0 = newest only
+  AP_QUADROS,        // Auto: a busy scene still renders every frame while the average render fits (else newest only); fixed On (owner 02/12/2026, logs 8-9; no row; a saved 0 reads as 1)
   AP_ATLAS,          // subtitle images in a texture atlas, one draw per page, no CPU flatten: fixed On (owner 02/12/2026, log 9; no row; a saved 0 reads as 1)
   AP_N
 };

@@ -5610,7 +5610,6 @@
   T("Todos os add-ons", "Alle add-ons"),
   T("Todos os perfis desta TV", "Alle profiler på dette tv"),
   T("Todos os plugins ligados", "Alle aktive plugins"),
-  T("Todos os quadros", "Hvert billede"),
   T("Token do SpatialPosters", "SpatialPosters-token"),
   T("Token ou endereço do manifest (…/c/TOKEN/manifest.json). Vazio apaga.", "Token eller manifestadresse (…/c/TOKEN/manifest.json). Tom sletter den."),
   T("Tom da arte", "Billedtone"),

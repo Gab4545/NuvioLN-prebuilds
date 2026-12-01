@@ -5610,7 +5610,6 @@
   T("Todos os add-ons", "Semua addon"),
   T("Todos os perfis desta TV", "Semua profil di TV ini"),
   T("Todos os plugins ligados", "Semua plugin aktif"),
-  T("Todos os quadros", "Setiap bingkai"),
   T("Token do SpatialPosters", "Token SpatialPosters"),
   T("Token ou endereço do manifest (…/c/TOKEN/manifest.json). Vazio apaga.", "Token atau alamat manifest (…/c/TOKEN/manifest.json). Kosong akan menghapusnya."),
   T("Tom da arte", "Rona gambar"),

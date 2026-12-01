@@ -15,7 +15,8 @@ Fate/strange Fake OP (equal libass load, libassA 27 ms): atlas On render
 app fps unchanged; free RAM 270-430 MB both. No missing images (the
 missing textures of log 8 were GPU mode only). Fate OP has NO spare CPU:
 TV 341-375 % of 400, nv-assrender 121-137 % -> two frame workers dropped.
-Done after log 9: atlas fixed On (`AP_ATLAS` {1,1,1}, Style row + 30 labels
+Done after log 9: atlas fixed On and Every frame fixed Auto (`AP_ATLAS`,
+`AP_QUADROS` {1,1,1}; both Style rows + labels
 removed; a saved 0 reads as 1). Fate `scan` 6-8 ms: PC callgrind (Fate OP
 150-156 s) puts the snapshot at ~5 % of libass's instructions, spread over
 ~1,100 lines (sig lookups, event copies), no hot spot; caching the per-line

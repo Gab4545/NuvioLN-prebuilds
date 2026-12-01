@@ -5609,7 +5609,6 @@
   T("Todos os add-ons", "Toate addon-urile"),
   T("Todos os perfis desta TV", "Toate profilurile de pe acest TV"),
   T("Todos os plugins ligados", "Toate pluginurile activate"),
-  T("Todos os quadros", "Fiecare cadru"),
   T("Token do SpatialPosters", "Token SpatialPosters"),
   T("Token ou endereço do manifest (…/c/TOKEN/manifest.json). Vazio apaga.", "Token sau adresa manifestului (…/c/TOKEN/manifest.json). Gol îl șterge."),
   T("Tom da arte", "Tonul imaginii"),

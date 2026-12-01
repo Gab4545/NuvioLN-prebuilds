@@ -5610,7 +5610,6 @@
   T("Todos os add-ons", "Todos os add-ons"),
   T("Todos os perfis desta TV", "Todos os perfis desta TV"),
   T("Todos os plugins ligados", "Todos os plugins ativos"),
-  T("Todos os quadros", "Todas as imagens"),
   T("Token do SpatialPosters", "Token do SpatialPosters"),
   T("Token ou endereço do manifest (…/c/TOKEN/manifest.json). Vazio apaga.", "Token ou endereço do manifest (…/c/TOKEN/manifest.json). Vazio apaga."),
   T("Tom da arte", "Tom da arte"),

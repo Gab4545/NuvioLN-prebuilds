@@ -5610,7 +5610,6 @@
   T("Todos os add-ons", "Visi papildiniai"),
   T("Todos os perfis desta TV", "Visi šio televizoriaus profiliai"),
   T("Todos os plugins ligados", "Visi įjungti įskiepiai"),
-  T("Todos os quadros", "Kiekvienas kadras"),
   T("Token do SpatialPosters", "SpatialPosters žetonas"),
   T("Token ou endereço do manifest (…/c/TOKEN/manifest.json). Vazio apaga.", "Žetonas arba manifesto adresas (…/c/TOKEN/manifest.json). Tuščias laukas jį ištrina."),
   T("Tom da arte", "Vaizdo atspalvis"),

@@ -24,7 +24,7 @@ static const struct { const char *chave; int min, max, padrao; } PESSOA[AP_N] __
   [AP_LIBASS] = { "libass", 0, 1, 1 }, [AP_ASSTAM] = { "asstam", 50, 200, 100 }, [AP_ASSOPAC] = { "assopac", 20, 100, 100 },
   [AP_INDICE_RAPIDO] = { "indice_rapido", 1, 1, 1 }, [AP_REUSO] = { "reuso", 1, 1, 1 },
   [AP_CONTORNO] = { "contorno_simples", 1, 1, 1 }, [AP_ARESTAS] = { "arestas", 1, 1, 1 },
-  [AP_QUADROS] = { "todo_quadro", 0, 1, 1 },
+  [AP_QUADROS] = { "todo_quadro", 1, 1, 1 },
   [AP_ATLAS] = { "atlas", 1, 1, 1 },
 };
 

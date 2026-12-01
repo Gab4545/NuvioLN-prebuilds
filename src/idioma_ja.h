@@ -5610,7 +5610,6 @@
   T("Todos os add-ons", "すべてのアドオン"),
   T("Todos os perfis desta TV", "このテレビのすべてのプロフィール"),
   T("Todos os plugins ligados", "有効なすべてのプラグイン"),
-  T("Todos os quadros", "全フレーム"),
   T("Token do SpatialPosters", "SpatialPosters トークン"),
   T("Token ou endereço do manifest (…/c/TOKEN/manifest.json). Vazio apaga.", "トークンまたはマニフェストのアドレス (…/c/TOKEN/manifest.json)。空にすると削除されます。"),
   T("Tom da arte", "アートの色調"),

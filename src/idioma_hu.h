@@ -5610,7 +5610,6 @@
   T("Todos os add-ons", "Minden bővítmény"),
   T("Todos os perfis desta TV", "A tévé összes profilja"),
   T("Todos os plugins ligados", "Minden bekapcsolt plugin"),
-  T("Todos os quadros", "Minden képkocka"),
   T("Token do SpatialPosters", "SpatialPosters-token"),
   T("Token ou endereço do manifest (…/c/TOKEN/manifest.json). Vazio apaga.", "Token vagy manifest cím (…/c/TOKEN/manifest.json). Üresen hagyva törli."),
   T("Tom da arte", "Képárnyalat"),

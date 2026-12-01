@@ -11,7 +11,7 @@
 # on the hybrid. Usage: run.sh <repo root> <work dir>
 set -e
 R=$(cd "$1" && pwd); W=$2; mkdir -p "$W"; W=$(cd "$W" && pwd)
-NOVA_REV=${NOVA_REV:-b6209274415490615baa3f01f2409cb5facda674}
+NOVA_REV=${NOVA_REV:-6a7c6c98d713cdd07a8b5efdfc08c67b1c7d2841}
 F=$R/deploy/app/fonts; B=$R/tools/tpk/libass-hybrid/bench
 OUT=$W/results.md; : > "$OUT"
 log(){ echo "$*" | tee -a "$OUT"; }
@@ -64,6 +64,7 @@ build(){ # build <variant> <arch>
   L="$b/libass/libass.a -L/usr/lib/$ml -lharfbuzz -lfribidi -lfreetype -lm -lpthread"
   $cc -O2 $nv -I"$b/inc" -o "$b/bench" "$B/bench.c" $L
   [ -z "$nv" ] || $cc -O2 -I"$b/inc" -o "$b/verify" "$R/tools/tpk/libass-nv/verify.c" $L
+  [ -z "$nv" ] || $cc -O2 -I"$b/inc" -o "$b/nvcache" "$B/nvcache.c" $L
 }
 
 # run <label> <variant> <arch> [env...]
@@ -112,5 +113,6 @@ for a in arm64 armhf; do
   fi
   log ""
   log "verify.c on hyb-$a (C vs SIMD, 1/4 blur threads, opacity, split): $(taskset -c 0-3 "$W/build/hyb-$a/verify" "$F" "$R"/tools/tpk/libass-nv/samples/*.ass 2>&1 | grep -E 'RESULT|FAIL|differ' | grep -v ' 0 differ' | tr '\n' ' ')"
+  log "nvcache.c on hyb-$a (mid-playback setting changes vs fresh renderer): $(taskset -c 0-3 "$W/build/hyb-$a/nvcache" "$F" "$R"/tools/tpk/libass-nv/samples/*.ass 2>&1 | grep -E 'RESULT|DIFF' | tr '\n' ' ')"
 done
 cat "$OUT"

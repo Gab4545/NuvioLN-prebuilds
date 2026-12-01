@@ -78,7 +78,7 @@ meson compile -C build -j2; meson install -C build
 # HYBRID_DIR holds hybrid.patch and cflags (tools/Dockerfile copies them).
 # NUVIO_ASS_BASE=stock builds plain libass 0.17.5 as before.
 ASS_BASE=${NUVIO_ASS_BASE:-hybrid}
-NOVA_REV=${NOVA_REV:-b6209274415490615baa3f01f2409cb5facda674}
+NOVA_REV=${NOVA_REV:-6a7c6c98d713cdd07a8b5efdfc08c67b1c7d2841}
 HYBRID_DIR=${NUVIO_ASS_HYBRID_DIR:-/tmp/libass-hybrid}
 export CPPFLAGS="${CPPFLAGS:-} -I$PREFIX/include -I$PREFIX/include/fribidi -I$PREFIX/include/freetype2 -I$PREFIX/include/harfbuzz"
 export LDFLAGS="$LDFLAGS -L$PREFIX/lib"

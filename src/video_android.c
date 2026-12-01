@@ -1153,6 +1153,14 @@ JNIEXPORT jboolean JNICALL Java_space_nuvio_nativelegacy_NvPlayer_nativeStereoDo
   return ajustes_android_estereo();
 }
 
+// Ajustes > Saida de audio (NvPlayer.kt resolve o Automatico): 0 Automatico,
+// 1 Original, 2 LPCM 24 bits, 3 LPCM 16 bits, 4 Dolby Digital 5.1,
+// 5 Dolby Digital+ 5.1, 6 Dolby Digital 2.0, 7 Estereo.
+JNIEXPORT jint JNICALL Java_space_nuvio_nativelegacy_NvPlayer_nativeSaidaAudio(JNIEnv *env, jclass cls) {
+  (void)env; (void)cls;
+  return ajustes_android_saida_audio();
+}
+
 JNIEXPORT jboolean JNICALL Java_space_nuvio_nativelegacy_NvPlayer_nativeTunneling(JNIEnv *env, jclass cls) {
   (void)env; (void)cls;
   return ajustes_tunneling();

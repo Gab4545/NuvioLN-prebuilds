@@ -69,12 +69,13 @@ with tempfile.TemporaryDirectory() as d:
     falhas += r.returncode
 
 # 2. The row on the .tpk: three values, its own saved key, both old keys read.
-tpk = re.search(r'#ifdef NV_TPK\nstatic const char \*V_DTS_SAIDA\[\] = \{([^}]*)\};\n#define N_DTS_SAIDA 3\n#else\n'
+tpk = re.search(r'#ifdef NV_TPK\nstatic const char \*V_DTS_SAIDA\[\] = \{([^}]*)\};\n#define N_DTS_SAIDA 3\n'
+                r'(?:#elif defined\(NV_ANDROID\)\n.*?)?#else\n'
                 r'(?:/\*.*?\*/\n)?static const char \*V_DTS_SAIDA\[\] = \{([^}]*)\};\n#define N_DTS_SAIDA 3', src, re.S)
 confere(tpk is not None and tpk.group(1).strip() == '"Desligado", "5.1 (Dolby Digital)", "Estéreo (Dolby Digital)"',
         '.tpk values: Desligado / 5.1 (Dolby Digital) / Estereo (Dolby Digital)')
 confere(tpk is not None and tpk.group(2).strip() == '"Estéreo (AAC)", "5.1 (Dolby Digital)", "Desligado"', 'LG values: AAC and 5.1 keep 0/1, Off appended as 2')
-confere(re.search(r'#ifdef NV_TPK\n  "dtsTpkLocal",[^\n]*\n#else\n  "dtsSaidaLocal",\n#endif', src) is not None,
+confere(re.search(r'#ifdef NV_TPK\n  "dtsTpkLocal",[^\n]*\n(?:#elif defined\(NV_ANDROID\)\n[^\n]*\n)?#else\n  "dtsSaidaLocal",\n#endif', src) is not None,
         '.tpk saves the row as dtsTpkLocal, LG keeps dtsSaidaLocal')
 confere('if (!strcmp(chave, "dtsSaidaLocal")) { dtsSaidaAntiga = v; continue; }' in src and
         'if (!strcmp(chave, "dtsTpkModoLocal")) { dtsModoAntigo = v; continue; }' in src and

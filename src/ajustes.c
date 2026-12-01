@@ -905,10 +905,18 @@ static const char *V_BRILHO_PLAYER[] = { "100%", "80%", "65%", "50%" };
 static const char *V_DTS_SAIDA[] = { "Desligado", "5.1 (Dolby Digital)", "Estéreo (Dolby Digital)" };
 #define N_DTS_SAIDA 3
 #elif defined(NV_ANDROID)
-// Android: o FFmpeg do app ja decodifica o DTS em PCM. 0 = Original (todos os
-// canais), 1 = Estereo (StereoDownmixProcessor do NvPlayer, ajustes_android_estereo).
-static const char *V_DTS_SAIDA[] = { "Original", "Estéreo" };
-#define N_DTS_SAIDA 2
+// Android: a saida de audio do player (NvPlayer.kt, nativeSaidaAudio). O indice
+// e o gravado em audioSaidaLocal e o que o Kotlin le: 0 Automatico (passagem
+// direta quando a TV/receiver declara o formato, senao AC3 5.1, LPCM ou
+// estereo), 1 Original, 2 LPCM 24 bits, 3 LPCM 16 bits, 4 Dolby Digital 5.1
+// (640 kb/s), 5 Dolby Digital+ 5.1, 6 Dolby Digital 2.0 (192 kb/s), 7 Estereo
+// (PCM; StereoDownmixProcessor, ajustes_android_estereo). O dtsSaidaLocal de
+// antes (0 Original, 1 Estereo) migra na leitura.
+static const char *V_DTS_SAIDA[] = { "Automático", "Original", "LPCM 24 bits", "LPCM 16 bits",
+                                     "Dolby Digital 5.1", "Dolby Digital+ 5.1", "Dolby Digital 2.0", "Estéreo" };
+#define N_DTS_SAIDA 8
+#define DTS_ANDROID_ORIGINAL 1
+#define DTS_ANDROID_ESTEREO 7
 #else
 /* Append-only: saved LG modes 0 = AAC and 1 = AC3 keep their meaning; 2 = Off
  * (no DTS conversion: the TV player gets the source, usually without sound). */
@@ -2222,6 +2230,8 @@ static const char *CHAVE[] = {
   "psContinuarLocal",
 #ifdef NV_TPK
   "dtsTpkLocal",   // Desligado / 5.1 / Estereo: outro significado que o dtsSaidaLocal da LG
+#elif defined(NV_ANDROID)
+  "audioSaidaLocal",   // V_DTS_SAIDA do Android; o dtsSaidaLocal de antes migra
 #else
   "dtsSaidaLocal",
 #endif
@@ -3146,7 +3156,7 @@ int ajustes_proporcao_padrao(void) { int v = valor[AJ_PROPORCAO_PADRAO]; return 
 int ajustes_hdr_interface(void) { return 0; }
 int ajustes_android_estereo(void) {
 #ifdef NV_ANDROID
-  return valor[AJ_DTS_AC3] == 1;   // "DTS convertido em": Estereo
+  return valor[AJ_DTS_AC3] == DTS_ANDROID_ESTEREO;   // saida de audio: Estereo
 #else
   return 0;
 #endif
@@ -4130,6 +4140,14 @@ static int dtsTpkMigrar(int modoAntigo, int saidaAntiga) {
   return 1;
 }
 #endif
+#ifdef NV_ANDROID
+// O "DTS convertido em" do Android (dtsSaidaLocal: 0 = Original, 1 = Estereo)
+// virou a saida de audio (audioSaidaLocal, V_DTS_SAIDA): Original e Estereo
+// continuam o que eram. Sem nada gravado, o padrao (Automatico).
+static int dtsAndroidMigrar(int saidaAntiga) {
+  return saidaAntiga == 1 ? DTS_ANDROID_ESTEREO : DTS_ANDROID_ORIGINAL;
+}
+#endif
 
 static int focoTrailerMigrar(int antigo) {
   if (antigo != 0) return AJ_TRAILER_CARTAZ_DESLIGADO;
@@ -4163,10 +4181,22 @@ int ajustes_cw_ordem(void)            { return valor[AJ_CW_ORDEM]; }
 int ajustes_cw_retido_tambem(void)    { return lig(AJ_CW_RETIDO_TAMBEM); }
 int ajustes_ps_continuar(void)        { return lig(AJ_PS_CONTINUAR); }
 int ajustes_dts_ac3(void)             { return valor[AJ_DTS_AC3] == 1; }
-/* DTS conversion off: .tpk 0 (existing), LG 2 (appended). */
+/* Android: the audio output choice (V_DTS_SAIDA index, 0 Auto .. 7 Stereo). */
+int ajustes_android_saida_audio(void) {
+#ifdef NV_ANDROID
+  int v = valor[AJ_DTS_AC3];
+  return v < 0 || v >= N_DTS_SAIDA ? 0 : v;
+#else
+  return 0;
+#endif
+}
+/* DTS conversion off: .tpk 0 (existing), LG 2 (appended). Android has no Off
+ * (its 2 is LPCM 24 bits; the player converts in NvPlayer.kt). */
 int ajustes_dts_desligado(void) {
 #ifdef NV_TPK
   return valor[AJ_DTS_AC3] == 0;
+#elif defined(NV_ANDROID)
+  return 0;
 #else
   return valor[AJ_DTS_AC3] == 2;
 #endif
@@ -5312,6 +5342,9 @@ void ajustes_dir(const char *dir) {
     // As duas linhas de DTS de antes (ver dtsTpkMigrar).
     if (!strcmp(chave, "dtsSaidaLocal")) { dtsSaidaAntiga = v; continue; }
     if (!strcmp(chave, "dtsTpkModoLocal")) { dtsModoAntigo = v; continue; }
+#elif defined(NV_ANDROID)
+    // A linha de DTS de antes (ver dtsAndroidMigrar).
+    if (!strcmp(chave, "dtsSaidaLocal")) { dtsSaidaAntiga = v; continue; }
 #endif
     if (!strcmp(chave, "idiomaFonteLocal")) {
       if (v >= IDA_TMDB && v <= IDA_PADRAO) idiomaFonteGravada = v;
@@ -5407,6 +5440,12 @@ void ajustes_dir(const char *dir) {
     printf("[ajustes] DTS/TrueHD: dtsSaidaLocal %d + dtsTpkModoLocal %d -> dtsTpkLocal %d\n", dtsSaidaAntiga, dtsModoAntigo,
            valor[AJ_DTS_AC3]);
   }
+#elif defined(NV_ANDROID)
+  if (!viuDtsTpk && dtsSaidaAntiga >= 0) {
+    valor[AJ_DTS_AC3] = dtsAndroidMigrar(dtsSaidaAntiga);
+    printf("[ajustes] saida de audio: dtsSaidaLocal %d -> audioSaidaLocal %d\n", dtsSaidaAntiga, valor[AJ_DTS_AC3]);
+  }
+  (void)dtsModoAntigo;
 #else
   (void)viuDtsTpk; (void)dtsSaidaAntiga; (void)dtsModoAntigo;
 #endif
@@ -8607,7 +8646,7 @@ static const char *ajudaOpcaoBase(int op) {
     case AJ_AMPLIACAO_NITIDEZ: return "Reforço de contorno do SGSR nítido e do FSR 1. 0 desliga.";
     case AJ_TAM_MIN: return "Na escolha automática, fontes menores que este tamanho ficam para o fim da fila. Se for maior que o tamanho máximo, o mínimo é ignorado. Só vale para arquivos com tamanho conhecido; se só houver fontes fora da faixa, a melhor delas ainda toca.";
 #ifdef NV_ANDROID
-    case AJ_DTS_AC3: return "O som DTS é decodificado no próprio app. Original mantém todos os canais para barra de som e receiver. Estéreo mistura tudo em dois canais para os alto-falantes da TV; vale também para outro som surround decodificado no app e desliga a passagem direta e a reprodução em túnel. Vale a partir do próximo vídeo.";
+    case AJ_DTS_AC3: return "Como o som sai para a TV, a barra de som ou o receiver. Automático passa o formato original quando o aparelho o aceita; senão converte para Dolby Digital 5.1, LPCM ou estéreo. Original passa o som como está, ou com todos os canais. LPCM 24 e 16 bits: som sem perdas, até 7.1, pelo HDMI. Dolby Digital 5.1, Dolby Digital+ 5.1 e 2.0 convertem DTS e TrueHD para aparelhos que não os tocam. Estéreo mistura tudo em dois canais para os alto-falantes da TV. Converter desliga a reprodução em túnel. Vale a partir do próximo vídeo.";
 #elif defined(NV_TPK)
     case AJ_DTS_AC3: return "Esta TV não toca DTS nem TrueHD: o app converte o som na hora. 5.1 (Dolby Digital) mantém o surround para barra de som e receiver; 7.1, Atmos e DTS:X viram 5.1, sem os objetos. Estéreo (Dolby Digital) serve qualquer TV. Desligado: esses vídeos tocam sem som, como antes. Vale a partir do próximo vídeo.";
 #else

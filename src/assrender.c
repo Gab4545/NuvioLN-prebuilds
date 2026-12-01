@@ -191,6 +191,7 @@ char *assrender_marcar_escrita(const char *txt, int (*eh)(unsigned), const char 
 #endif
 #ifdef NV_TPK
 #include "mkvfix.h"   // mkvfix_medidas ("[mkvfix] 10s")
+#include "legimagem.h"   // legimagem_viradas ("[ass] 10s timing")
 #endif
 #if !defined(__EMSCRIPTEN__)
 #include <sys/resource.h>
@@ -461,6 +462,29 @@ static struct {
   long long ultimoTextoMs, ultimoInicioLogado;
   double ultimoRelatorio;
 } assMed;
+/* TIMING ON THE TV (owner 02/12/2026, Kaguya "judders a little, signs a little
+ * late" that the PC harness does not show): how far each new picture steps in
+ * video frames, how late it is against the subtitle clock when it goes up, and
+ * how late each new line shows. GL thread, under assFilaTrava (like assMed).
+ * Histograms of 5 ms from -40 ms: idx = (v + 40) / 5, clamped. */
+#define TM_BALDES 48
+static long tmPasso[5];                         // [0] backwards, [1] 1 frame, [2] 2, [3] 3, [4] 4+
+static long tmTroca[TM_BALDES], tmFala[TM_BALDES];
+static long long tmUltMs = LLONG_MIN, tmTrocaMax, tmFalaMax;
+static void tm_hist(long *h, long long v) {
+  long long i = (v + 40) / 5;
+  if (v < -40) i = 0;
+  if (i >= TM_BALDES) i = TM_BALDES - 1;
+  h[i]++;
+}
+static int tm_pct(const long *h, double p) {   // ms (bucket's upper edge), -99 = empty
+  long n = 0, c = 0;
+  int i;
+  for (i = 0; i < TM_BALDES; i++) n += h[i];
+  if (!n) return -99;
+  for (i = 0; i < TM_BALDES; i++) { c += h[i]; if ((double)c >= p * (double)n) return i * 5 - 35; }
+  return TM_BALDES * 5 - 35;
+}
 static pthread_mutex_t assDiagTrava = PTHREAD_MUTEX_INITIALIZER;
 static char assDiag[160] = "libass pronto";
 static int assGlifoMsgs;   // assperf: mensagens de glifo ausente desta faixa (sob assTrava)
@@ -1602,8 +1626,9 @@ static void ass_aplicar_assperf_locked(void) {
     } }
 #endif
 #ifdef ASS_NV_API_EDGES
-  /* Edge mode (02/12/2026, plan 5h): mpvNova's LIBASS_EXPERIMENTAL_EDGES as
-   * a Style option. x86: Fate OP 1.46-1.56x, Kaguya 1.4-1.6x, Apothecary OP
+  /* Edge mode (02/12/2026, plan 5h): mpvNova's LIBASS_EXPERIMENTAL_EDGES,
+   * fixed at 1 since owner log 4 (S95C phone scene: worst frame ~40 ms vs
+   * ~75 ms, no visible change; 2 broke borders). x86: Fate OP 1.46-1.56x, Kaguya 1.4-1.6x, Apothecary OP
    * 3.5-3.8x; 2-9 % of the subtitle pixels change by more than 16/255. */
   { static int ar = -1;
     int a2 = assperf_get(AP_ARESTAS);
@@ -4862,6 +4887,7 @@ static void ass_medir_locked(long long agora, int temTexto, long long inicioMax)
       long long atraso = agora - inicioMax;
       assMed.ultimoInicioLogado = inicioMax;
       assMed.falas++; assMed.atrasoSoma += atraso;
+      if (atraso < 3000) { tm_hist(tmFala, atraso); if (atraso > tmFalaMax) tmFalaMax = atraso; }   // a seek's first line is not "late"
       if (atraso > assMed.atrasoMax) assMed.atrasoMax = atraso;
       /* Uma linha por fala que entra: Start do evento, quando apareceu no
        * relogio do video, e a diferenca. E a medida do "atrasada". Not on the
@@ -4887,6 +4913,25 @@ static void ass_medir_locked(long long agora, int temTexto, long long inicioMax)
              assMed.renders ? assMed.renderSomaUs / 1000.0 / assMed.renders : 0.0,
              assMed.renderMaxUs / 1000.0, assMed.piscas, assMed.vaziosPisca, assMed.falas,
              assMed.falas ? assMed.atrasoSoma / assMed.falas : 0, assMed.atrasoMax, assEventos, rHits, rMiss);
+      /* Timing on the TV (see tmPasso): steps between pictures in video
+       * frames (1 = smooth; 2+ = a picture skipped; back = stepped backwards),
+       * new picture vs the subtitle clock when it went up (the mid-frame grid
+       * makes about -8..+8 normal), new lines vs their Start, and how often the
+       * busy value of picture sync switched (each one now glides). */
+      if (assMed.trocas > 0)
+        printf("[ass] 10s timing: picture steps 1 frame=%ld 2=%ld 3=%ld 4+=%ld back=%ld | new picture vs clock "
+               "p50 %d p90 %d max %lld ms | new lines p50 %d p90 %d max %lld ms | busy sync switches %d (now %d ms)\n",
+               tmPasso[1], tmPasso[2], tmPasso[3], tmPasso[4], tmPasso[0],
+               tm_pct(tmTroca, 0.5), tm_pct(tmTroca, 0.9), tmTrocaMax,
+               tm_pct(tmFala, 0.5), tm_pct(tmFala, 0.9), tmFalaMax,
+#ifdef NV_TPK
+               legimagem_viradas(), legimagem_ms()
+#else
+               0, 0
+#endif
+               );
+      memset(tmPasso, 0, sizeof tmPasso); memset(tmTroca, 0, sizeof tmTroca); memset(tmFala, 0, sizeof tmFala);
+      tmTrocaMax = tmFalaMax = 0;
 #if ASS_NOVO
       /* Where a subtitle frame's worker time goes (22/11/2026): avg/max ms per
        * stage, the event list size vs the events a frame touched (time index),
@@ -5192,6 +5237,16 @@ int assrender_desenhar(double posSeg, int atrasoMs, float alpha,
       ass_fila_tirar_locked(0, &novo);
       quadroNovo = 1;
       assMed.trocas++;
+      { double fps = ass_fps();   // [ass] 10s timing
+        long long tarde = agora - novo.ms;
+        if (saltou) tmUltMs = LLONG_MIN;
+        if (fps > 0 && tmUltMs != LLONG_MIN) {
+          long long g = llround((double)(novo.ms - tmUltMs) * fps / 1000.0);
+          tmPasso[g < 1 ? 0 : g > 4 ? 4 : g]++;
+        }
+        tmUltMs = novo.ms;
+        tm_hist(tmTroca, tarde);
+        if (tarde > tmTrocaMax) tmTrocaMax = tarde; }
     } }
   reset = assTexResetar; assTexResetar = 0;
   corAtiva = assCorAtiva; cr = assCorR; cg = assCorG; cb = assCorB;   // read under the lock (new path)

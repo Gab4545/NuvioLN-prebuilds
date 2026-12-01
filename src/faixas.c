@@ -1201,10 +1201,11 @@ enum { EST_FONTE = 1, EST_COR = 2, EST_RESTAURAR = 9, EST_COR_BORDA = 10,
         * defaults (always the last cell). With libass off it is the ordinary
         * column plus the libass row, Restore defaults last. */
        EST_LIBASS, EST_ASS_TAM, EST_ASS_OPAC, EST_CONTRASTE, EST_GAMA, EST_ESCALA, EST_SINC,
-       /* A/B switches of 01-02/12/2026 (assperf.h AP_INDICE_RAPIDO, AP_REUSO,
-        * AP_CONTORNO, AP_ARESTAS, AP_QUADROS): one build compares them on the
-        * TV (owner: options are cheaper than test builds). All live. */
-       EST_INDICE, EST_REUSO, EST_CONTORNO, EST_ARESTAS, EST_QUADROS,
+       /* A/B switch of 01-02/12/2026 (assperf.h AP_QUADROS): one build compares
+        * it on the TV (owner: options are cheaper than test builds). Live.
+        * Edge mode 1, Simplify outlines 1/8, Fast event index and Reuse
+        * images are fixed since 02/12/2026 (owner, logs 4-6): no rows. */
+       EST_QUADROS,
        /* The renderer test rows (Custom auto's text / blur, Every frame,
         * Renderer preset and the KeijoMika rows) are gone: fixed values
         * since 23/11/2026 (assperf.h). */
@@ -1223,7 +1224,7 @@ static const char *const EST_ROT[EST_TOTAL] = {
   "Negrito", "Restaurar padrão", "Cor da borda"
 #if ASS_NOVO
   , "libass", "Tamanho", "Opacidade", "Contraste", "Gama", "Resolução das legendas", "Sincronia com a imagem"
-  , "Índice rápido de eventos", "Reaproveitar imagens", "Simplificar contornos", "Modo de arestas", "Todos os quadros"
+  , "Todos os quadros"
 #endif
   , "Editar",
   "Tamanho", "Fonte da legenda", "Cor", "Opacidade", "Fundo", "Posição", "Posição da segunda legenda",
@@ -1283,7 +1284,7 @@ static void estMapa(void) {
 #ifdef NV_TPK
                                EST_SINC,
 #endif
-                               EST_QUADROS, EST_CONTORNO, EST_ARESTAS, EST_INDICE, EST_REUSO, EST_LIBASS, EST_RESTAURAR };
+                               EST_QUADROS, EST_LIBASS, EST_RESTAURAR };
       int nL = (int)(sizeof L / sizeof L[0]);
       for (i = 0; i < nL; i++) estLinhas[estNLinhas++] = L[i];
       return;
@@ -1371,13 +1372,6 @@ static void valorEstilo(int linha, char *dst, size_t tam) {
       break; }
 #if ASS_NOVO
     case EST_LIBASS: snprintf(dst, tam, "%s", i18n(assperf_get(AP_LIBASS) ? "Ligado" : "Desligado")); break;
-    case EST_INDICE: snprintf(dst, tam, "%s", i18n(assperf_get(AP_INDICE_RAPIDO) ? "Ligado" : "Desligado")); break;
-    case EST_REUSO: snprintf(dst, tam, "%s", i18n(assperf_get(AP_REUSO) ? "Ligado" : "Desligado")); break;
-    case EST_CONTORNO: { static const char *const N[4] = { NULL, "1/8 px", "1/4 px", "1/2 px" };
-      int v = assperf_get(AP_CONTORNO);
-      snprintf(dst, tam, "%s", v >= 1 && v <= 3 ? N[v] : i18n("Desligado")); break; }
-    case EST_ARESTAS: { int v = assperf_get(AP_ARESTAS);
-      if (v) snprintf(dst, tam, "%d", v); else snprintf(dst, tam, "%s", i18n("Desligado")); break; }
     case EST_QUADROS: snprintf(dst, tam, "%s", i18n(assperf_get(AP_QUADROS) ? "Automático" : "Desligado")); break;
     case EST_ASS_TAM: snprintf(dst, tam, "%d%%", assperf_get(AP_ASSTAM)); break;
     case EST_ASS_OPAC: snprintf(dst, tam, "%d%%", assperf_get(AP_ASSOPAC)); break;
@@ -1440,15 +1434,8 @@ static void ciclarEstilo(int linha) {
       assperf_definir(AP_ESCALA, v == AP_RES_BAIXO ? AP_RES_MEDIO : v == AP_RES_MEDIO ? AP_RES_ALTO : AP_RES_BAIXO);
       foco[FX_COL_ESTILO] = estPos(EST_ESCALA);
       return; }
-    case EST_INDICE: case EST_REUSO: case EST_QUADROS: {   // live: the next frame / the next index change
-      int id = linha == EST_INDICE ? AP_INDICE_RAPIDO : linha == EST_REUSO ? AP_REUSO : AP_QUADROS;
-      assperf_definir(id, !assperf_get(id));
-      foco[FX_COL_ESTILO] = estPos(linha);
-      return; }
-    case EST_CONTORNO: case EST_ARESTAS: {   // levels, live (libass empties its caches once)
-      int id = linha == EST_CONTORNO ? AP_CONTORNO : AP_ARESTAS, mx = linha == EST_CONTORNO ? 3 : 2;
-      int v = assperf_get(id);
-      assperf_definir(id, v >= mx ? 0 : v + 1);
+    case EST_QUADROS: {   // live: the next frame
+      assperf_definir(AP_QUADROS, !assperf_get(AP_QUADROS));
       foco[FX_COL_ESTILO] = estPos(linha);
       return; }
     case EST_LIBASS:

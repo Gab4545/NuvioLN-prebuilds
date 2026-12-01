@@ -518,7 +518,7 @@ static double posLegenda(void) {
   /* CORRECAO DA LEGENDA (legimagem.h, dono 25/10): a imagem da TV anda um
    * pouco atras da nossa camada enquanto TOCA; pausada, nao. So tocando, com
    * leituras carimbadas, e nunca logo depois de um seek ainda sem leitura. */
-  if (relLeg.carimbo && relLeg.tocando && !video_pos_incerta()) v -= legimagem_ms() / 1000.0;
+  if (relLeg.carimbo && relLeg.tocando && !video_pos_incerta()) v -= legimagem_ms_suave(monoSeg()) / 1000.0;
 #endif
 #ifdef NV_TB_QUEIMA
   /* TORBOX BURN-IN (tbrelogio.h, owner 15/11): on TorBox's burned stream the
@@ -5848,6 +5848,22 @@ void player_atualizar(float dt, Uint32 agora) {
       if (video_pos_amostra(&ap, &ac, &ai, &sq) && sq != sqAnt) {
         sqAnt = sq;
         relogio_amostra_carimbo(&relLeg, ap, ac, ai, tocando && !scrubbing);
+        /* AFTER A JUMP (owner 02/12/2026: a sign showed ~1 s early at 22:13
+         * after seeks): the TV's readings for 5 s, two a second, against a
+         * clock that ran at 1x from the landing. A TV that reports where it
+         * is going before its picture gets there shows as a growing "ahead". */
+        { static double pAnt = -1, cAnt, p0, c0, logT;
+          static int seguindo;
+          int tocandoJa = tocando && !scrubbing;
+          if (pAnt >= 0 && tocandoJa && fabs((ap - pAnt) - (ac - cAnt)) > 1.0) {
+            seguindo = 1; p0 = ap; c0 = ac; logT = -1;
+            printf("[relogio] jump %.3f -> %.3f s: following the TV readings for 5 s\n", pAnt, ap);
+          } else if (seguindo && tocandoJa && ac - c0 <= 5.0 && ac - logT >= 0.5) {
+            logT = ac;
+            printf("[relogio] after jump +%.1f s: TV %.3f, at 1x %.3f (%+d ms), reading +-%d ms\n",
+                   ac - c0, ap, p0 + (ac - c0), (int)lround((ap - p0 - (ac - c0)) * 1000.0), (int)lround(ai * 1000.0));
+          } else if (seguindo && ac - c0 > 5.0) seguindo = 0;
+          if (tocandoJa) { pAnt = ap; cAnt = ac; } else pAnt = -1; }
       } }
 #elif defined(NV_WEBOS) && ASS_NOVO
     /* webOS (new engine, 25/11/2026): uMS pushes currentTime, so every reading

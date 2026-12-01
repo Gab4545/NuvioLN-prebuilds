@@ -46,10 +46,10 @@ enum {
   AP_ASSOPAC,      // dialogue opacity, %: 20..100 (100)
   /* A/B switches for the 01/12/2026 work (tools/tpk/libass-hybrid/
    * GPU-VECTORS-PLAN.md), so one build compares both ways on the TV: */
-  AP_INDICE_RAPIDO,  // 1 = the event index takes new/dropped events in place (no full rebuild per batch)
-  AP_REUSO,          // 1 = images unchanged since the last frame (and rigid hits) are shared, not copied
-  AP_CONTORNO,       // outline LOD (ass_nv_set_outline_lod): 0 off, 1 = 1/8 px, 2 = 1/4 px, 3 = 1/2 px
-  AP_ARESTAS,        // libass edge mode (ass_nv_set_edges): 0 = exact, 1, 2 = faster, pixels change
+  AP_INDICE_RAPIDO,  // 1 = the event index takes new/dropped events in place (no full rebuild per batch); fixed On (owner 02/12/2026, log 6; no row)
+  AP_REUSO,          // 1 = images unchanged since the last frame (and rigid hits) are shared, not copied; fixed On (owner 02/12/2026; no row)
+  AP_CONTORNO,       // outline LOD (ass_nv_set_outline_lod): fixed at 1 = 1/8 px (owner 02/12/2026, logs 5-6; no row; saved 0/2/3 read as 1)
+  AP_ARESTAS,        // libass edge mode (ass_nv_set_edges): fixed at 1 (owner 02/12/2026, no row; saved 0/2 read as 1)
   AP_QUADROS,        // 1 = Auto: a busy scene still renders every frame while the average render fits; 0 = newest only
   AP_N
 };

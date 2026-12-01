@@ -1,12 +1,90 @@
 # Plan: vectors on the GPU, blur only where needed (handoff, 02/12/2026)
 
-Status (02/12/2026): **fixes 1-2 measured on the TV (log 3, section 5f);
-fixes 4-7 written, tested locally and pushed; no TV build of them yet.
-GPU shapes still designed, not written.** Branch `ccr-47095d5d-b2r5v9` (off
-`release/2.0.9`, libass = mpvNova-libass `6a7c6c9` + `hybrid.patch`), pushed
-at `928dc346a` + this handoff. Read **section 0 (handoff)** first.
+Status (02/12/2026, evening): **fixes 4-7 are on the TV (logs 4-6, build
+01/12 16:16 = `8c0301904`). The working tree has UNCOMMITTED changes on top
+of `621590125`: four A/B rows fixed, picture-sync glide, TV timing logs
+(list in "Handoff, evening" below). No GPU subtitle path exists.** Branch
+`ccr-47095d5d-b2r5v9` (off `release/2.0.9`, libass = mpvNova-libass
+`6a7c6c9` + `hybrid.patch`). Read **"Handoff, evening"** first, then the
+rest of section 0.
 
 ## 0. Handoff (02/12/2026)
+
+### Handoff, evening (read first)
+**Uncommitted in the working tree** (owner commits; author/committer
+`Namer03`, no Co-Authored-By trailer):
+- `src/assperf.c/.h`: `AP_ARESTAS` = 1, `AP_CONTORNO` = 1 (1/8 px),
+  `AP_INDICE_RAPIDO` = 1, `AP_REUSO` = 1, each `{key, 1, 1, 1}` (a saved
+  other value is invalid -> the fixed one). Only `AP_QUADROS` (Every frame
+  Auto/Off) is still a Style row.
+- `src/faixas.c`: rows Edge mode, Simplify outlines, Fast event index, Reuse
+  images removed; `src/idioma_*.h` (30 files): their four labels removed.
+- `src/legimagem.c/.h` + `src/player.c` (`posLegenda`): picture sync glides
+  60 ms/s between the light and busy values (`legimagem_ms_suave`); a
+  setting change snaps; `legimagem_viradas` counts switches.
+- `src/assrender.c`: `[ass] 10s timing:` line (picture steps 1/2/3/4+/back
+  in video frames; new picture vs clock p50/p90/max; new lines p50/p90/max;
+  busy sync switches + value). Edge-mode comment updated.
+- `src/player.c`: `[relogio] jump ...` / `after jump +N s: TV x, at 1x y
+  (+d ms)` for 5 s after any jump (the 22:13 early sign).
+- This plan file.
+Checked on these: app libass tests (`step0/run_tests.sh`; `ass_area`/
+`ass_pisca` are macOS-only), `tools/idiomas.py`, `-DNV_TPK -Wall -Wextra` on
+faixas/assperf/assrender/legimagem/player, harness prints the timing line.
+**Not built for the TV yet** (owner was asked: build now, or after the atlas
++ two workers; no answer yet).
+
+**Owner's view now (02/12 evening):** Kaguya still not smooth (moving signs
+judder / dip a little) and signs a little late; busy picture sync went
+205 -> 196/186 by eye; "smoother before" (log-3 build). Apothecary/Fate:
+see logs 5-6 below. Owner wants the five-item list built (all of it).
+
+**GPU: there is NO GPU subtitle path, now or in any build since 27/10.**
+The only one ever built was the October GPU blur (section 1): it lost to
+the CPU on the S95C in every logged run and was removed (`7c72cdf7e`). The
+`AP_GPU_FORMAS` stub (d78db324b) never drew anything and its row/switch
+were removed in `f8396f68f`. The owner believed a GPU path was in use and
+"great without RAM spikes": correct that, do not claim otherwise. When it
+is built it is a real option in **Settings > Language and subtitles**
+(owner, 02/12 evening), latched per track, design in "Next" item 3.
+
+**What the PC tests showed (02/12, details in the sections below):**
+- Log-3 code vs now, Kaguya phone scene, lines 0.3 s early: new is never
+  late (p99 30 ms), old up to 137 ms (p99): the stale-queued-frame idea is
+  out. Subtitle path timing equal; UI equal on the TV.
+- Picture sync switched light<->busy in one UI frame (35 ms clock step =
+  one repeated/skipped picture); new build turns busy ~0.4 s later at
+  22:14. Fixed by the glide; needs a TV log.
+- Apothecary OP: UI 20-30 fps from GL work (100-150 texture uploads and
+  ~250 `gfx_rect` draws per new picture). Fate OP: worker 37-67 ms/frame
+  (scan ~7, libass A 16-29, copy 3-7, CPU flatten 6-10).
+- Two frame workers help Fate, not Kaguya (Kaguya renders 3-11 ms/frame).
+
+**Next, in order** (owner agreed to all):
+1. TV log of this working tree (if the owner says build now): Kaguya
+   21:50 -> 22:30 without seeking, then with one seek back; read `[ass] 10s
+   timing` (steps 2+/back, new lines p90) and `[relogio] after jump`.
+2. Keep the active line set between frames (Fate scan ~7 -> 1-2 ms):
+   `ass_marcar_sinais_locked` (t-2 s..t+1 s) and the snapshot (t-2 s..t)
+   each walk + qsort every frame; carry the set, add/remove by Start/End.
+3. Subtitle texture atlas + one batched draw (own VBO, not `gfx_rect`),
+   shelf-packed, keyed by `nv_key`/`chave`, aged out; replaces the CPU
+   flatten for overloaded frames. Measure with `kagstat` (uploads/draws per
+   UI frame); pixels must match the current path. Replace `ass_tc_obter`'s
+   linear scan while there.
+4. Two frame workers (Style row "Frame workers 1/2"): second renderer +
+   worker on odd grid frames; one worker when a frame's collisions depend on
+   the last (friend's `bfac9b6` idea); cap both caches, log RAM.
+5. GPU shapes on top of the atlas, as the Settings > Language and subtitles
+   option.
+Then a TV build; owner A/Bs Kaguya, Apothecary OP, Fate OP.
+
+**PC tools of 02/12** (copied from the session scratchpad):
+`...\tizennuvio\step0\lod\0212\` + its `README.txt`: `kagab_*` (old vs new
+build, per-line onset p50/p90/p99, picture sync modelling), `kagstat*`
+(GL upload/draw counters), `kagseek_main.inc` (seek + per-picture print),
+`gaps.py` (active events of a script window). Docker image `libass-step0b`,
+volume `step0work`, corpus 1 = Fate, 3 = Apothecary, 4 = Kaguya.
 
 ### Owner's decisions (keep them)
 - **Main goal: performance and smoothness on Kaguya-sama S03E02** (a real
@@ -85,6 +163,44 @@ whole file; first batch <= 4.4 ms under the lock.
    (layout/`assrender_definir_layout` epoch, `PlayResX/Y`, video size known
    late, the first-batch path `ass_inc_base` of 8c0301904, the batch
    `assLoteDesde`/`assValidoAte` changes of 1777f03c4/8c0301904).
+   **Looked at (log 4, owner, 02/12; logs 2-3 for comparison):** owner says
+   ~22:10-22:20. Every pass there in log 4 came right after a seek to 21:59.66
+   or 22:09.75 (repeated A/B). Nothing in the log fires: no track reload
+   or `render first frame`, `piscas=0 vazios=0` in every phone-scene window,
+   no `[ass] low memory`, `images left out=0`, `overload=0`, no queue clear
+   logged (the 1.5 s jump rule has no log line). The window just after each
+   seek (`rigid=0/0`, `active avg=1`, flat frames) is the quiet stretch before
+   the scene and looks the same in logs 2-3. **The script itself does it**
+   (corpus 4, MTBB/Flugel S03E02, `Style Signs`): the phone signs are on
+   22:14.18-22:20.94, off for 4 frames, back from 22:21.11 a few at a time
+   (8 -> 13 -> 46 active by ~22:23), then gone at 22:24.95; 22:06-22:13 has
+   only one `Shenanigans_ktime` line. So most likely this is the authored cut,
+   not a bug. Still to check: the owner compares 22:20-22:25 in mpv on PC.
+   Gaps: the blink counter only sees a fully empty picture shorter than
+   300 ms, so a partial or longer drop would not show up in the log. If mpv
+   differs, the next build should log jump-rule clears and frames whose image
+   count halves while their events stay active.
+   **Owner, same day: the phone sign showed at ~22:13, before the scene.**
+   Repro on the app's real path (kagpipe + a seek: play 22:18 -> 22:23.8,
+   jump to 22:09.75, LEAD 300/2000 ms, SLOW_MS 5, escala 7, Every frame
+   Auto): no frame was shown more than 50 ms ahead of the clock, and a frame
+   for an instant before 22:14.18 cannot contain the phone signs (libass draws
+   only Start <= instant; the snapshot takes only active events). The video-fps grid (`ass_na_grade`) shows a
+   frame at most ~8 ms before its mid-frame instant, i.e. ~13 ms after the
+   video frame starts, so it cannot make a sign 1 s early. Most likely cause:
+   right after a seek, the S95C reports a position ahead of the picture it
+   shows. Next build: log TV position vs time since the seek for the first
+   ~5 s after each seek. Note: kagpipe's `images` count is 1 for flattened
+   frames, so use `inicioMax`, not the image count, to spot signs.
+   **Friend's fork** (`KhooLy/libass` branch `integrated`, not `integrate`;
+   10 commits on upstream master, 30/09-01/12/2026): time-indexed events,
+   NEON tile rasterizer and blur (mpvNova already has `arm/neon32.c`), Android
+   font provider, parser fixes, and `df64f0c` `ass_set_stateless` +
+   `ass_frame_history_dependent` (per-renderer collision state, so frames can
+   render on independent threads) with `bfac9b6` (history-dependent only when
+   colliding events share the screen). That matches open item 2 ("two frames
+   at once on two cores"); our snapshot path already clears `render_priv`
+   every frame, so a second worker + renderer is possible without it.
 1. **Build TPK** on the branch head (manual `workflow_dispatch`, packages
    default `NuvioTpk60 NuvioTpk65 NuvioTpk`; S95C = `NuvioTpk`). Not started:
    ask the owner first. Then a TV log:
@@ -127,6 +243,162 @@ whole file; first batch <= 4.4 ms under the lock.
    each worker has its own cache; image reuse by id drops 76 % -> 37 %
    (Kaguya) with 4 threads. Sticky lanes may also save libass time. Not
    started.
+
+### Next build plan (02/12/2026, after log 4; nothing tested yet)
+**Already in the working tree (not committed):** Edge mode fixed at 1, Style
+row and its 29 labels removed (`AP_ARESTAS` = `{arestas, 1, 1, 1}`: a saved
+0/2 reads as 1). App libass tests and `tools/idiomas.py` pass; `faixas.c`/
+`assperf.c` compile with `-DNV_TPK -Wall -Wextra`.
+
+**Where Kaguya's time goes on the S95C** (log 4, phone scene, per rendered
+frame): libass A 2-5 ms, B 2.5-6, rigid misses avg 0.2-3 but **max 61 ms**
+(a new sign's first frame), copy 1-3, flatten 2-4, keys ~1; render avg
+5-20 ms, max 25-85. TV busy 250-300 % of 400: about one core is free. The
+worker is one thread, so a stretch heavier than ~42 ms/frame on average
+drops frames however far ahead we render.
+
+**Candidates, biggest first:**
+1. **Two frame workers** (the friend's idea, `KhooLy/libass` `df64f0c` +
+   `bfac9b6`): a second worker + renderer pair renders every other grid
+   frame. Our snapshot already clears `render_priv` every frame, so the
+   collision state does not carry over; the friend's `history_dependent` flag
+   is the clean "is it safe" test (one worker when a frame's layout depends
+   on the last). Costs: a second libass cache (RAM: cap both, log it), rigid
+   cache shared under its lock. Style row "Frame workers 1/2" for the A/B.
+2. **Rigid first-draw spikes** (misses max 61 ms): draw a new sign's rigid
+   layers when its line arrives / ~1 s ahead on the idle worker, not in its
+   first frame.
+3. **Simplify outlines**: keep 1/8 (owner: no visible change) unless the TV
+   log shows no gain; then decide 1/8 vs 1/4 by numbers.
+4. GPU shapes (fix 3): later, the design above stands.
+Not now: "Match video frames" Off (it also drives the 8-frame queue; the grid
+moves a sign <= ~13 ms, it cannot cause the 22:13 early sign).
+Diagnostics in the same build: after each seek, log the TV position vs time
+since the seek for ~5 s (the 22:13 early sign).
+
+**How to test on the PC first** (owner's 3 .mks = corpus 1/3/4, already
+extracted in `step0work`): kagpipe at TV speed. Calibrate `SLOW_MS` so
+kagpipe's `[ass] cost`/`render medio` on Kaguya 22:14-22:24 match log 4
+(edges 1), then run each candidate on the same windows (Kaguya 22:08-22:30,
+Fate OP, Apothecary OP): picture changes per 10 s, jumps > 1 frame, lateness,
+worst frame, RAM. The friend's libass lacks our `ass_nv_*` API, so it is
+measured in a standalone bench (same frames, 1 vs 2 threads, against mpvNova
+`6a7c6c9`), not inside the app. Ship to the TV only what wins on the PC.
+
+**Logs needed from the owner** (one build, Style rows):
+- Kaguya: play 21:50 -> 22:30 **without seeking** (also tells whether the
+  early sign is the seek), once with Simplify outlines 1/8, once Off.
+- Same stretch with Frame workers 1, then 2 (if built).
+- Fate OP and Apothecary OP: outlines 1/8 vs Off.
+- From the friend: his render-ahead (ms or frames), queue size, thread
+  count, and what his queue invalidation drops.
+
+### Log 5 (owner, 02/12/2026, same build as log 4) and PC checks
+Owner: the early sign did not happen (no seek before it this time); heavy
+picture sync moved 205 -> 186 ms by eye; outlines 1/8 vs Off on all three
+files; Every frame On/Off at the end (Fate OP).
+- **Kaguya is fine now**: phone scene render 3-11 ms avg (max 33-75), new
+  lines 4-6 ms late on average, GL draw 0.4-2.3 ms, UI 55-60 fps.
+- **Apothecary OP is limited by the GL thread, not libass**: UI 20-30 fps in
+  its busy windows, `[quadro] des=70-107 ms`, subtitle draw avg 15-16.5 ms
+  (max 77-99), ~250-300 rects per UI frame, texture cache full (2048).
+  PC (kagpipe + counters, corpus 3, 0-42 s): per UI frame 30-62 texture
+  uploads (one per new image; ~100-150 per new picture) and 100-250 rects,
+  each its own `gfx_rect` draw call. The same work costs < 0.1 ms on x86,
+  so the TV's cost is the Mali driver per upload/draw, not our lookup
+  (`ass_tc_obter` is a linear scan of up to 2048, worth fixing but small).
+  Fix: a subtitle texture atlas (shelf-packed, keyed by `nv_key`, aged out)
+  + one batched draw per atlas page (own VBO, not `gfx_rect`): ~100+ uploads
+  and ~250 draws per picture -> a few. Also the base the GPU shapes need.
+- **Fate OP is limited by the libass worker**: render avg 42-50 ms (> one
+  24 fps frame), so Every frame Auto already falls to newest only there
+  (On/Off the same, as seen). Two frame workers would bring it under a frame.
+- **Outlines 1/8**: TV windows are not like for like; Fate libass A per
+  active event ~5 % lower with 1/8, Kaguya/Apothecary within noise; PC
+  1.87x (Apothecary). No visible change (owner): fix at 1/8, remove the row.
+- **Heavy picture sync 205 -> 186 ms**: 19 ms, under half a video frame.
+  The video-fps grid shifts every scene the same (~13 ms after the frame
+  starts), so it cannot change heavy vs light alone. Next build: log shown
+  vs clock separately for heavy and light frames before changing defaults.
+
+### Log 6 (owner, 02/12/2026, same build): Fate OP, rows toggled
+Rows were changed mid-window, so read per-event numbers, not window totals.
+- libass A per 1000 active events: outlines Off + edges 0 = 24-25.4 ms;
+  outlines 1/8 + edges 1 = 18-22.6 ms (**~15-25 % faster on the TV**).
+- Per frame (Fate OP, 870-1260 active events): scan 6.8 ms with the fast
+  index and no rebuilds (10-23 ms with it Off: a full rebuild of 30-64 k
+  events on every embedded batch), libass A 16-29, copy 3-7, **flatten 6-10**
+  (1200+ images, every frame overloaded). Total 37-67 ms: newest only with
+  Every frame On or Off (same, as expected).
+- PC (corpus 1, 150-182 s): scan 0.5 / A 2.0 / flat 1.1 ms, so scan is
+  0.25-0.3 of A on both: what is left is the per-frame candidate walks
+  (`ass_marcar_sinais_locked` over t-2 s..t+1 s, the snapshot over t-2 s..t,
+  two qsorts), not a bug. Next: keep the active set between frames.
+- UI 33-38 fps in those windows with subtitle draw only 1-3.5 ms: the Style
+  sheet was open (`tela=faixas`) and nv-assrender used 107 % of a core next to
+  the UI thread's 73 % (CPU contention), not the GL draw.
+- Reuse images: no gain in Fate (nothing repeats; copy 4.8-5.3 ms on vs
+  2.9-3.8 off). It is for Kaguya-type scenes (rigid shared). Keep On.
+
+**Next build, by expected gain (owner decides):**
+1. Subtitle texture atlas + one batched draw: Apothecary UI (100+ uploads,
+   250 draws per picture -> a few) AND no CPU flatten for overloaded frames
+   (Fate: -6-10 ms per frame, and no full-frame upload).
+2. Outlines fixed at 1/8 (row removed), like Edge mode 1 (done).
+3. Two frame workers (Fate: ~35-45 ms after 1 -> about half per worker).
+4. Keep the active event set between frames (scan 7 -> ~1-2 ms on Fate).
+5. Diagnostics: seek position log; shown vs clock for heavy/light frames.
+
+### Kaguya "slower than the log-3 build" (205 -> 186 ms), PC A/B (02/12)
+The "old log" the owner sent is log 4 again (same md5). Builds: log 2 =
+01/12 01:47, log 3 = 12:42 (code `04348daa3`), logs 4-6 = 16:16
+(`8c0301904`). The owner's 205 ms was tuned on log 3.
+kagpipe built from `04348daa3` (old) and the working tree (new), same
+libass, Kaguya corpus 4, 1332-1354 s, 60 Hz UI, TV-like renders (SLOW_MS
+3-5), lines delivered 2000 / 300 / 150 ms before their start:
+| lines early | build | changes (busy / quiet 10 s) | line onset late avg (quiet) | shown vs clock |
+|---|---|---|---|---|
+| 2000 ms | old / new | 183 / 124 both | 16 ms both | -13 ms both (mid-frame grid) |
+| 300 ms | old | 185 / 121 | 15 ms | -13, max +28 |
+| 300 ms | new | 183 / 128 | 16 ms | -13, max 0 |
+| 150 ms | old | 175 / 36 | 55 ms | -13, max +20 |
+| 150 ms | new | 198 / 128 | 17 ms | -13, max +3 |
+So the subtitle path is not later in the new build (equal, or earlier when
+lines arrive late). UI on the TV is the same in both logs (Kaguya 55-60 fps,
+draw 0.4-4 ms). 19 ms ~ one 60 Hz refresh: the sync value picks on which
+screen refresh a 24 fps sign change lands next to the video's own 3:2
+cadence; the TV position readings jitter by about that much between
+sessions. Not explained yet: what the owner sees as "not smooth" in Kaguya
+(asked: judder of moving signs vs looks).
+
+### Owner 02/12 (after log 6): two Kaguya issues, and what changed for them
+1. Moving signs judder a little / dip. 2. Busy picture sync went 205 -> 196
+(-> 186 earlier) and signs appear a little late; "smoother before".
+PC (kagpipe, old `04348daa3` vs working tree, per-line onset = first UI frame
+whose picture holds the line): lines 0.3 s early, TV-speed renders:
+old p50 -7 / p90 27 / p99 137 / max 1620 ms (6 lines > 42 ms); new p50 -7 /
+p90 3 / p99 30 / max 33 (none > 42). So the queued-stale-frame idea is out:
+the new path is never late on the PC. Modelling picture sync 170/205 in the
+harness: only 2 busy switches in the scene, but the new build turns busy
+~0.4 s later at 22:14 (1334.72 vs 1334.28 s), and each switch moved the
+subtitle clock by 35 ms in ONE UI frame (a repeated or skipped picture).
+**In the working tree now (not committed, not on the TV):**
+- Edge mode 1, Simplify outlines 1/8, Fast event index On and Reuse images
+  On fixed (owner 02/12: index Off = full rebuild per batch, scan 10-23 ms
+  in Fate; reuse saves 120-210 MB of copies per 10 s in Kaguya). Their four
+  rows and labels are gone; a saved other value reads as the fixed one. Only
+  Every frame (Auto/Off) is left of the A/B rows.
+- Picture sync glides 60 ms/s between the light and busy values
+  (`legimagem_ms_suave`, `posLegenda`); a changed setting snaps.
+- `[ass] 10s timing:` picture steps in video frames (1/2/3/4+/back), new
+  picture vs clock p50/p90/max, new lines p50/p90/max (< 3 s), busy sync
+  switches and the value now. This is the TV-side number the PC lacks.
+- `[relogio] jump ... / after jump +N s: TV x, at 1x y (+d ms)`: the TV's
+  readings for 5 s after any jump (seek), for the 22:13 early sign.
+Checked: app libass tests, `tools/idiomas.py`, `-DNV_TPK -Wall -Wextra` on
+faixas/assperf/assrender/legimagem/player; harness prints the timing line.
+Still to build: active line set between frames, texture atlas + batched
+draw, two frame workers (in that order of size; atlas is the biggest).
 
 ### Local .tpk build on the owner's PC (Windows, WSL Ubuntu + Docker Desktop)
 Scripts outside the repo, in `C:\Users\namii\OneDrive\Desktop\tizennuvio\`:

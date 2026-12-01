@@ -5,6 +5,7 @@
 #include "audioextaddons.h"
 #include "ajustes.h"
 #include "dts/doador_tpk.h"
+#include "doador_plat.h"   // NV_DOADOR: the "Audio from another version" sheet
 #include "segfontes.h"
 #include "legfontes.h"
 #include "logrede.h"
@@ -3445,6 +3446,10 @@ static int ajOpcaoDisponivel(int op) {
 #endif
 #ifndef NV_TOUCH_UI
   if (op == AJ_INTERFACE_MODO) return 0;
+#endif
+#ifdef NV_ANDROID
+  // Audio from another version: only an APK with the donor engine (dts/doador_android.c).
+  if (op == AJ_EXT_AUDIO && !doa_disponivel()) return 0;
 #endif
   return op != AJ_LAYOUT_AJUSTES || ajLayoutSelecionavel();
 }
@@ -7183,8 +7188,9 @@ static int foraDestaPlataforma(int op) {
       op == AJ_EXT_AUDIO_MODO || op == AJ_EXT_AUDIO_SERIE || op == AJ_EXT_AUDIO_SEGUIR || op == AJ_EXT_AUDIO_AVISO || op == AJ_EXT_AUDIO_AUTO || op == AJ_EXT_AUDIO_COPIAS || op == AJ_EXT_AUDIO_ORDEM || op == AJ_EXT_AUDIO_BUFOR) return 1;
   // Child of AJ_BUFFER's editor, intentionally not a standalone Settings row.
   if(op==AJ_BUFFER_DADOS || op==AJ_RAM_OVERLAY || op==AJ_RAM_VERDE || uxBufferConexao(op))return 1;
-#if defined(NV_TPK) || defined(NV_WEBOS)
-  // Only the .tpk and LG built with FFmpeg play it (dts/doador_tpk.h; doador_webos.c on LG).
+#ifdef NV_DOADOR
+  // Only the .tpk, LG and Android built with FFmpeg play it (dts/doador_tpk.h;
+  // doador_webos.c on LG, doador_android.c on Android).
   if ((op == AJ_EXT_AUDIO || op == AJ_EXT_AUDIO_CACHE || op == AJ_EXT_AUDIO_PASSO || op == AJ_EXT_AUDIO_GRANDE || op == AJ_EXT_AUDIO_MODO || op == AJ_EXT_AUDIO_SERIE || op == AJ_EXT_AUDIO_SEGUIR || op == AJ_EXT_AUDIO_AVISO || op == AJ_EXT_AUDIO_AUTO || op == AJ_EXT_AUDIO_COPIAS || op == AJ_EXT_AUDIO_ORDEM || op == AJ_EXT_AUDIO_BUFOR) && !doa_disponivel()) return 1;
 #endif
   // Os limites dos provedores sao editados dentro da folha de ordem.
@@ -9780,7 +9786,13 @@ static void ffVoltar(void) {
 // EA_ADDONS: the "Addons" row (audioextaddons.h), a list of its own (eaSub)
 // with the add-ons whose versions the audio pages list, per profile.
 #define EA_ADDONS (-1)
-#if defined(NV_TPK) || defined(NV_WEBOS)
+#ifdef NV_ANDROID
+// Android: the .tpk's rows without Fetch mode (AJ_EXT_AUDIO_MODO) and Memory
+// ahead (AJ_EXT_AUDIO_BUFOR), converter ideas Media3 has no counterpart for.
+static const int EA_OPS[] = { AJ_EXT_AUDIO, AJ_EXT_AUDIO_SEGUIR, AJ_EXT_AUDIO_AVISO, AJ_EXT_AUDIO_SERIE,
+                              AJ_EXT_AUDIO_CACHE, AJ_EXT_AUDIO_COPIAS, AJ_EXT_AUDIO_ORDEM, EA_ADDONS, AJ_EXT_AUDIO_PASSO, AJ_EXT_AUDIO_GRANDE };
+#else
+#ifdef NV_DOADOR
 // AJ_EXT_AUDIO_AUTO is no longer a row on the .tpk (owner 17/11): the sync is
 // always automatic (the subtitle match, then the audio refine). Its slot stays.
 static const int EA_OPS[] = { AJ_EXT_AUDIO, AJ_EXT_AUDIO_SEGUIR, AJ_EXT_AUDIO_AVISO, AJ_EXT_AUDIO_SERIE, AJ_EXT_AUDIO_MODO,
@@ -9788,6 +9800,7 @@ static const int EA_OPS[] = { AJ_EXT_AUDIO, AJ_EXT_AUDIO_SEGUIR, AJ_EXT_AUDIO_AV
 static const int EA_OPS[] = { AJ_EXT_AUDIO, AJ_EXT_AUDIO_AUTO, AJ_EXT_AUDIO_SEGUIR, AJ_EXT_AUDIO_AVISO, AJ_EXT_AUDIO_SERIE, AJ_EXT_AUDIO_MODO,
 #endif
                               AJ_EXT_AUDIO_CACHE, AJ_EXT_AUDIO_COPIAS, AJ_EXT_AUDIO_ORDEM, EA_ADDONS, AJ_EXT_AUDIO_PASSO, AJ_EXT_AUDIO_BUFOR, AJ_EXT_AUDIO_GRANDE };
+#endif
 #define EA_N ((int)(sizeof EA_OPS / sizeof *EA_OPS))
 static int eaFoco, eaSub, eaAddFoco, eaAddN;
 static AudioExtAddon eaAdd[AUDIOEXT_ADDONS_MAX];

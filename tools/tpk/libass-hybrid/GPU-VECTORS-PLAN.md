@@ -1,50 +1,96 @@
-# Plan: vectors on the GPU, blur only where needed (handoff, 01/12/2026)
+# Plan: vectors on the GPU, blur only where needed (handoff, 02/12/2026)
 
-Status (01/12/2026, evening): **Step 0 done; fixes 1 and 2 built and pushed;
-GPU shapes (fix 3) designed, not written.** Branch `ccr-47095d5d-b2r5v9` (off
-`release/2.0.9`, libass = mpvNova-libass `6a7c6c9` + `hybrid.patch`).
-Read **section 0 (handoff)** first.
+Status (02/12/2026): **fixes 1-2 measured on the TV (log 3, section 5f);
+fixes 4-7 written, tested locally and pushed; no TV build of them yet.
+GPU shapes still designed, not written.** Branch `ccr-47095d5d-b2r5v9` (off
+`release/2.0.9`, libass = mpvNova-libass `6a7c6c9` + `hybrid.patch`), pushed
+at `928dc346a` + this handoff. Read **section 0 (handoff)** first.
 
-## 0. Handoff (01/12/2026, evening)
+## 0. Handoff (02/12/2026)
 
 ### Owner's decisions (keep them)
-- **One build, everything in it, A/B switches** in Subtitles > Style on an ASS
-  track instead of rebuilds. Every 10 s log block has
-  `[ass] 10s switches: fast index=.. reuse=.. gpu shapes=..` so each log says
-  which way it ran.
-- **No GPU/CPU switching mid-file.** GPU shapes is latched when the track
-  loads (`assGpuFormasTrilha`); flipping the switch reloads the track once
-  (`faixas.c`, `EST_GPU` -> `escolherLegenda`). Inside a frame, big-blur runs
-  stay CPU next to GPU runs: a fixed rule per run, not a switch.
-- The idea is **vectors on the GPU, not blur** (section 5c): GPU draws
-  no/small-blur shapes **including glyph text**. (Correction 02/12/2026:
-  "big glows stay CPU" was an agent's suggestion, not the owner's decision.
-  Owner: "if you see it fit on GPU do it". The October GPU blur lost on
-  uploads (section 1), so a GPU glow must start from GPU-drawn shapes.)
+- **Main goal: performance and smoothness on Kaguya-sama S03E02** (a real
+  use case), not song lyrics. Their complaint: signs moving (the phone
+  scene, ~22:00-22:30) are not smooth.
+- **Options and toggles are cheaper than test builds**: put every candidate
+  into ONE build as Subtitles > Style rows/levels (safe default), logged in
+  `[ass] 10s switches: ...`, and let the owner A/B on the S95C from one log.
+- **Pixel error is fine for a real speed gain** (the TV already draws blur at
+  50 %). Small invisible changes are not a gain worth a row on their own.
+- **The two passes (split sharp/soft) stay**: they add quality.
+- **CPU flatten changes are out**: the owner tried merging busy frames on
+  their side and it added delay.
+- **GPU rendering**, when it exists, is a real setting under Settings >
+  Subtitles (not a Style test row); the "Formas na GPU" stub row is removed.
+  No GPU/CPU switching mid-file (latch per track); big-blur runs next to GPU
+  runs follow a fixed rule per run.
+- The idea is **vectors on the GPU, not blur** (5c): no/small-blur shapes
+  **including glyph text**. Big glows are NOT decided CPU (that was an agent's
+  suggestion; owner: "if you see it fit on GPU do it"); the October GPU blur
+  lost on uploads (section 1), so a GPU glow must start from GPU-drawn shapes.
+- **Commits: the owner only** (`Namer03 <namer03ira@gmail.com>` as author and
+  committer, no Co-Authored-By trailer). The repo's local git config is set
+  to that; the whole branch was rewritten to it on 02/12 (force-pushed).
 - Owner can only send logs of builds (no device-side debugging); S95C only
-  (no Tizen 4/5 TV now).
+  (QE65S95C, Tizen 9, Mali-G51, 1080p panel; no Tizen 4/5 TV now). Their
+  logs: `C:\Users\namii\OneDrive\Desktop\nuvio-log_<n>.txt` (2 = before fixes
+  1-2, 3 = with them).
 
 ### Done on the branch
 | Commit | What |
 |---|---|
+| `95a0da7de`, `e751a5c96`, `878e1ca16` | libass hybrid on mpvNova `6a7c6c9`, this plan, moving-clip guard (section 6). |
 | `d78db324b` | **Fast event index** (`AP_INDICE_RAPIDO`, default on): `ass_idx_incremental` in `src/assrender.c` matches survivors by (Text ptr, Start, ReadOrder), carries lengths/order, sorts only new events, merges. **Reuse images** (`AP_REUSO`, default on): refcounted frame bitmaps (`ass_buf_*`, `AssCpuImage.compart`), last-frame table by `ass_nv_image_id` (`ass_img_encher`, `ass_reuso_*`), rigid hits shared not copied, texture key kept in the buffer header. **GPU shapes switch** (`AP_GPU_FORMAS`, default off) + latch stub, no renderer yet. `hybrid.patch`: `ass_nv_image_id` (composite serial `nv_serial` + pixel address). Style rows `EST_INDICE/EST_REUSO/EST_GPU` in `src/faixas.c`. Test `[1b]` in `tests/ass_indice.c`. |
 | `04348daa3` | The three labels in all 29 languages (`tools/idiomas.py` passes). First Build TPK run failed on `idioma.c`'s static asserts without this. |
+| `740bf89e7` | Handoff of 01/12. The TV build of 01/12 12:42 (log 3) contained fixes 1-2. |
+| `aaec61917` | **Fix 4, outline LOD** (5g): `hybrid.patch` `ass_nv_set_outline_lod` (mpvNova's outline simplification without the rest of edge mode). Apothecary OP 1.87x at 1/8 px, invisible. Plan 5f (log 3 vs log 2). |
+| `f8396f68f` | **Style rows** (5h): `AP_QUADROS` Every frame (Auto/Off), `AP_CONTORNO` Simplify outlines (1/8 default, 1/4, 1/2, Off), `AP_ARESTAS` Edge mode (Off default, 1, 2; `hybrid.patch` `ass_nv_set_edges`), GPU stub row removed; labels in 29 languages. |
+| `1777f03c4` | **Fix 6, smoothness** (5i): Every frame Auto renders >= 8 frames ahead (queue 4 -> 12), newest-only only when the average render > a video frame; an mkvass batch no longer restarts the queued frames from "now" (`assLoteDesde`); prune at most every 5 s. |
+| `8c0301904` | **Fix 7, first embedded batch**: `ass_inc_base` fills the incremental state from the full load (was: whole track rebuilt under `assTrava`, 337-353 ms x86); a batch ends the stale "render only on changes" span (`assValidoAte`) at its earliest new line. |
+| `928dc346a` | Commit IDs in this plan after the author rewrite. |
 
-Verified here (Docker, x86): `ass_indice` (incl. 40 rounds prune+batch+returns
-in place = full walk), `ass_matriz`, `ass_trava_gl`, `ass_pasta_fontes`,
-`asssinais`, `legenda_idle_ass`, `mkvass_alem_teto`, `tailandes_ass`,
-`legenda_arabe_lotes`, `assperf_resolucao` pass; libass `verify.c` and
-`nvcache.c` pass (threads 1/4, EDGES 0/1); same `ass_nv_image_id` + w/h =
-same bytes over ~7.5 M images of the 4 owner files (1 and 4 event threads);
-`assrender.c`/`faixas.c`/`assperf.c` clean with `-DNV_TPK -Wall -Wextra`.
-**Not verified:** the ARM Build TPK after `04348daa3` (rerun it), and nothing
-on the TV yet.
+**Style rows on an ASS track now** (all live; defaults first):
+Every frame **Auto**/Off · Simplify outlines **1/8 px**/1/4/1/2/Off · Edge
+mode **Off**/1/2 · Fast event index **On**/Off · Reuse images **On**/Off.
+Log lines to read: `[ass] 10s switches: fast index= reuse= simple outlines=
+edges= every frame=`, `[ass] 10s tv: ... busy=N (now quiet|every frame|newest
+only, render avg X ms) | ahead up to N ms`, `[ass] 10s: ... trocas=` (picture
+changes per 10 s; 240 = every frame at 24 fps), `[ass] cost ...`.
+
+Verified here (Docker, x86), on `8c0301904`: app libass tests `ass_indice`,
+`ass_matriz`, `ass_trava_gl`, `ass_pasta_fontes`, `asssinais`,
+`legenda_idle_ass`, `mkvass_alem_teto`, `tailandes_ass`,
+`legenda_arabe_lotes`, `assperf_resolucao` pass (`ass_area`, `ass_pisca` are
+macOS-only: fail on Linux before and after); libass `verify.c`/`nvcache.c`
+pass (threads 1/4, edges 0/1); `ass_nv_set_outline_lod`/`ass_nv_set_edges`:
+threads 1 == 4, switched mid-file == fresh; `assrender.c`/`faixas.c`/
+`assperf.c` clean with `-DNV_TPK -Wall -Wextra`; patched libass builds for
+armhf; `tools/idiomas.py` ok. Kaguya phone scene through the app's real path
+(`step0/lod/kagpipe`, TV-speed renders): jumps of > 1 frame 30 (Off) -> 9
+(full speed 7 = no-change frames), never late; embedded batches 2 s early =
+whole file; first batch <= 4.4 ms under the lock.
+**Not verified:** the ARM Build TPK of anything after `04348daa3`, and fixes
+4-7 on the TV.
 
 ### Next
-1. **Rerun Build TPK** on `04348daa3`; if green, a log of the 3 scenes
-   (Kaguya S03E02 ~22:12, Apothecary S02E02 OP, Fate strange Fake OP) with
-   both switches on, then off, gives the before/after for fixes 1 and 2.
-2. **GPU shapes (fix 3), design agreed, nothing written:**
+1. **Build TPK** on the branch head (manual `workflow_dispatch`, packages
+   default `NuvioTpk60 NuvioTpk65 NuvioTpk`; S95C = `NuvioTpk`). Not started:
+   ask the owner first. Then a TV log:
+   - Kaguya S03E02 phone scene (~22:00-22:30): Every frame Auto, then Off
+     (`trocas`, "now every frame/newest only", feel of the moving signs);
+     also how fast subtitles start after picking the embedded track (fix 7);
+   - Apothecary S02E02 OP: Simplify outlines 1/8 vs Off; Edge mode 1;
+   - Fate strange Fake OP: Edge mode 0 vs 1;
+   - one stretch with Fast index and Reuse Off (their before/after).
+2. **Still open for smoothness** (5i): lines that arrive only ~0.3 s before
+   their start (embedded, packets just in time) still give ~15 jumps, 1-2
+   backward steps, up to ~94 ms late in the phone scene; stretches heavier
+   than 24 fps on average drop frames evenly (only speed fixes those: edge
+   mode 1, or rendering two frames at once on two cores). Fate's event
+   `scan` is still 4-6 ms per frame.
+3. **GPU shapes (fix 3), design agreed, nothing written** (lower priority
+   now: fixes 4 and edge mode took much of the same time; becomes a real
+   Settings > Subtitles option when built):
    - libass (`hybrid.patch`): `ass_nv_set_gpu_shapes(r, on)`; per run, eligible
      = no vector clip, gaussian sigma^2 <= 1.62 px^2 (or `\be` <= 2), 2D only
      (`matrix_z` 0), BorderStyle 1. Eligible runs skip `ass_bitmap_construct`
@@ -65,9 +111,10 @@ on the TV yet.
      texture pools), log its size.
    - Kill criteria (section 5): worse worst frame, app fps or RAM on the S95C
      in the logged heavy scenes -> remove and record why.
-3. Possible libass win (not ours yet): mpvNova's event workers steal events,
+4. Possible libass win (not ours yet): mpvNova's event workers steal events,
    each worker has its own cache; image reuse by id drops 76 % -> 37 %
-   (Kaguya) with 4 threads. Sticky lanes may also save libass time.
+   (Kaguya) with 4 threads. Sticky lanes may also save libass time. Not
+   started.
 
 ### Local .tpk build on the owner's PC (Windows, WSL Ubuntu + Docker Desktop)
 Scripts outside the repo, in `C:\Users\namii\OneDrive\Desktop\tizennuvio\`:
@@ -93,7 +140,32 @@ fonts extracted from the owner's 4 .mks). `add_stats.py` (debug-only
 `ASS_NV_STATS` counters), `prof.c` (per-class time, image bytes, copy
 simulation), `run_win.sh` (the heavy windows), `idcheck.c` (id = bytes),
 `patch_id.py` + `regen_patch.sh` (regenerate `hybrid.patch`), `run_tests.sh`
-(app libass tests base vs working tree), `verify.sh`.
+(app libass tests base vs working tree; `REBUILD=1` rebuilds `/work/prefix`
+from `/work/h1`), `verify.sh`, `build.sh <name> x86|armhf <cflags> [stats]`
+(copies `${HYB:-/work/hyb}`; `/work/hyb` = `/work/h1` without `.git`).
+`step0\h1src\` = a copy of the patched `libass/` for reading.
+
+**Changing `hybrid.patch`** (how fixes 4-5 were made): edit `/work/h1` (a git
+worktree with the current patch applied; it equals the repo's patch), then
+`cd /work/h1 && git add -A && git diff --cached > patch`, check it applies on
+a clean `6a7c6c9` worktree (`diff -r -x .git` = same tree), copy it to
+`/repo/tools/tpk/libass-hybrid/hybrid.patch`. `regen_patch.sh` recreates
+`/work/h1` from the repo's patch (wipes edits not copied back).
+
+`step0\lod\` (02/12): `cmp.c` (two renderers, every frame blended, speed +
+pixel difference, worst frame as PPM; `NV_LOD`/`LIBASS_EXPERIMENTAL_EDGES`
+per side), `ppm2png.py` (side-by-side PNG of the most changed area; samples
+in `lod\png\`), `lodtest.c` (frame hashes: threads 1 vs 4, switching
+mid-file), `splitbench.c` (split vs one pass), **`kagpipe.c` +
+`kagpipe_main.inc`** = the app's real ASS path (`src/assrender.c` with a fake
+GL, 60 Hz UI loop in real time): `SLOW_MS` (busy-wait per libass call, 5 ~
+S95C), `LEAD` (mkvass-style batches from their own thread, lines LEAD ms
+early), `NV_OPTS="escala=7;todo_quadro=1;..."` (assperf.txt keys; 7 = High
+auto, the S95C's mode); prints picture-change steps (jumps, backward), lateness,
+batch cost. Build it like `tests/ass_trava_gl.sh` (see 5i). `dbg_*.py` =
+throwaway debug prints for a copy of the tree, never for the repo.
+Gotcha: Python run inside `docker run` from a Bash heredoc turns `\\n` into a
+real newline in generated C strings; write such scripts with a file tool.
 
 The idea being tested:
 

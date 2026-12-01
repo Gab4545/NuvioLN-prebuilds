@@ -1,7 +1,96 @@
 # Plan: vectors on the GPU, blur only where needed (handoff, 01/12/2026)
 
-Status: **plan only, nothing built.** Branch `ccr-47095d5d-b2r5v9` (off
+Status (01/12/2026, evening): **Step 0 done; fixes 1 and 2 built and pushed;
+GPU shapes (fix 3) designed, not written.** Branch `ccr-47095d5d-b2r5v9` (off
 `release/2.0.9`, libass = mpvNova-libass `6a7c6c9` + `hybrid.patch`).
+Read **section 0 (handoff)** first.
+
+## 0. Handoff (01/12/2026, evening)
+
+### Owner's decisions (keep them)
+- **One build, everything in it, A/B switches** in Subtitles > Style on an ASS
+  track instead of rebuilds. Every 10 s log block has
+  `[ass] 10s switches: fast index=.. reuse=.. gpu shapes=..` so each log says
+  which way it ran.
+- **No GPU/CPU switching mid-file.** GPU shapes is latched when the track
+  loads (`assGpuFormasTrilha`); flipping the switch reloads the track once
+  (`faixas.c`, `EST_GPU` -> `escolherLegenda`). Inside a frame, big-blur runs
+  stay CPU next to GPU runs: a fixed rule per run, not a switch.
+- The idea is **vectors on the GPU, not blur** (section 5c): GPU draws
+  no/small-blur shapes **including glyph text**; big glows stay CPU.
+- Owner can only send logs of builds (no device-side debugging); S95C only
+  (no Tizen 4/5 TV now).
+
+### Done on the branch
+| Commit | What |
+|---|---|
+| `ba2564791` | **Fast event index** (`AP_INDICE_RAPIDO`, default on): `ass_idx_incremental` in `src/assrender.c` matches survivors by (Text ptr, Start, ReadOrder), carries lengths/order, sorts only new events, merges. **Reuse images** (`AP_REUSO`, default on): refcounted frame bitmaps (`ass_buf_*`, `AssCpuImage.compart`), last-frame table by `ass_nv_image_id` (`ass_img_encher`, `ass_reuso_*`), rigid hits shared not copied, texture key kept in the buffer header. **GPU shapes switch** (`AP_GPU_FORMAS`, default off) + latch stub, no renderer yet. `hybrid.patch`: `ass_nv_image_id` (composite serial `nv_serial` + pixel address). Style rows `EST_INDICE/EST_REUSO/EST_GPU` in `src/faixas.c`. Test `[1b]` in `tests/ass_indice.c`. |
+| `2471630a0` | The three labels in all 29 languages (`tools/idiomas.py` passes). First Build TPK run failed on `idioma.c`'s static asserts without this. |
+
+Verified here (Docker, x86): `ass_indice` (incl. 40 rounds prune+batch+returns
+in place = full walk), `ass_matriz`, `ass_trava_gl`, `ass_pasta_fontes`,
+`asssinais`, `legenda_idle_ass`, `mkvass_alem_teto`, `tailandes_ass`,
+`legenda_arabe_lotes`, `assperf_resolucao` pass; libass `verify.c` and
+`nvcache.c` pass (threads 1/4, EDGES 0/1); same `ass_nv_image_id` + w/h =
+same bytes over ~7.5 M images of the 4 owner files (1 and 4 event threads);
+`assrender.c`/`faixas.c`/`assperf.c` clean with `-DNV_TPK -Wall -Wextra`.
+**Not verified:** the ARM Build TPK after `2471630a0` (rerun it), and nothing
+on the TV yet.
+
+### Next
+1. **Rerun Build TPK** on `2471630a0`; if green, a log of the 3 scenes
+   (Kaguya S03E02 ~22:12, Apothecary S02E02 OP, Fate strange Fake OP) with
+   both switches on, then off, gives the before/after for fixes 1 and 2.
+2. **GPU shapes (fix 3), design agreed, nothing written:**
+   - libass (`hybrid.patch`): `ass_nv_set_gpu_shapes(r, on)`; per run, eligible
+     = no vector clip, gaussian sigma^2 <= 1.62 px^2 (or `\be` <= 2), 2D only
+     (`matrix_z` 0), BorderStyle 1. Eligible runs skip `ass_bitmap_construct`
+     / composite and export, per part (fill / border / shadow): outlines in
+     screen space (glyph + border stroke from `ass_outline_construct`), colour,
+     `nv_key`, blur, fix-outline flag, shadow offset. Pass B (split) skips them.
+   - app GL: per frame, pack the runs into an atlas; one additive pass of
+     edge quads computing exact signed-area coverage per pixel (box-integrated
+     over `b = sqrt(1 + 12 sigma^2)` for the small blur = the feather) into a
+     half-float target (fill in R, border in G), then a resolve pass (clamp,
+     `ass_fix_outline`, shadow shift) into RGBA8 with the value in every
+     channel, drawn by the existing tinted-alpha path at the run's stacking
+     key. No CPU flatten for frames with GPU runs.
+   - Needs a half-float render target (`EXT_color_buffer_half_float` +
+     `OES_texture_half_float(_linear)` on the GLES2 context); without it the
+     track logs why and stays CPU. Do the atlas work before the frame's
+     screen drawing (Mali: no mid-frame FBO switch). RAM: atlas only (no
+     texture pools), log its size.
+   - Kill criteria (section 5): worse worst frame, app fps or RAM on the S95C
+     in the logged heavy scenes -> remove and record why.
+3. Possible libass win (not ours yet): mpvNova's event workers steal events,
+   each worker has its own cache; image reuse by id drops 76 % -> 37 %
+   (Kaguya) with 4 threads. Sticky lanes may also save libass time.
+
+### Local .tpk build on the owner's PC (Windows, WSL Ubuntu + Docker Desktop)
+Scripts outside the repo, in `C:\Users\namii\OneDrive\Desktop\tizennuvio\`:
+`tpk-setup-wsl.sh` (one time; owner runs it, it needs sudo: ffmpeg/autoconf,
+.NET 8 + Tizen workload in `~/.dotnet`, `~/nuvio` clone fed from the Windows
+clone) and `tpk-build-wsl.sh [commit] [packages]` (default `NuvioTpk` only;
+output `tpk-out\<commit>\`). Before setup: Docker Desktop > Resources > WSL
+integration > Ubuntu (WSL had no `docker`). Optional next to the scripts:
+`local.properties` (server keys; none on this PC) and `p2p-motor\tpk\`
+(artifact `p2p-engine-tpk` of a Build TPK run). First build compiles the
+static deps under ARM emulation (slow, once). Not run yet.
+Windows clone at `...\tizennuvio\repo` has `core.autocrlf=true` working files
+(CRLF): run shell scripts/tests from a `git -c core.autocrlf=true diff HEAD`
+applied onto `git archive HEAD` (see `step0\run_tests.sh`), never from the
+working tree. `origin` uses `https://Namer03@github.com/...` (the stored
+`namiiir03` credential has no write access).
+
+### Measurement tooling (outside the repo, `...\tizennuvio\step0\`)
+Docker images `libass-step0` / `libass-step0b` (toolchain, SDL2, Mesa) and
+volume `step0work` (mpvNova clone `/work/nova`, patched trees `/work/h1`,
+hybrid installed in `/work/prefix`, corpus `/work/corpus/<1..4>` = .ass +
+fonts extracted from the owner's 4 .mks). `add_stats.py` (debug-only
+`ASS_NV_STATS` counters), `prof.c` (per-class time, image bytes, copy
+simulation), `run_win.sh` (the heavy windows), `idcheck.c` (id = bytes),
+`patch_id.py` + `regen_patch.sh` (regenerate `hybrid.patch`), `run_tests.sh`
+(app libass tests base vs working tree), `verify.sh`.
 
 The idea being tested:
 

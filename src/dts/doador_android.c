@@ -212,6 +212,8 @@ int  doa_android_quer(void) { return 0; }
 #include <libswresample/swresample.h>
 
 #define TBA_FAIXAS     32
+#define TAP_MAX        4096              // the tap's queue: packets
+#define TAP_BYTES      (16L << 20)       // ... and bytes (a DTS-HD MA track is ~6 KB a packet)
 #define TBA_FONTES     2                 // the playing file, and one donor
 // A donor that does not open by then is dropped: the reader retries a dead
 // link for ~30 s (expired, not cached), and the player waits for the session.
@@ -599,7 +601,16 @@ typedef struct Sessao {
   Lado mArq, mDon;
   Lado mArq2;                          // a second file track scored with the first (doa_match_escolher DOA_MC_DUAS); si -1 none
   DoaMatchEscolha mEsc;                // the tracks the running match compares
-  AVPacket *pkTap;                     // the player's packet being fed (under mm)
+  AVPacket *pkTap;                     // the packet being fed to the sides (the tap's thread, under mm)
+  // THE TAP'S QUEUE (ANDROID): the player's packets are only copied here on
+  // its loader threads; the tap's own thread (tapFio, nice 10, as Tizen's
+  // matchFio) decodes them into the sides. Bounded: the oldest goes first.
+  pthread_mutex_t tm;
+  pthread_cond_t tc;
+  struct { int fonte, si; int64_t pts; uint8_t *d; int n; } tfila[TAP_MAX];
+  int tIni, tN, tVivo;
+  long tBytes;
+  long long tDescartes;                // packets dropped (the queue full)
   Leitor *mLt;                         // a wide search's own reader (cancelled on close)
   DoaDopasuj mRes;
   // following another cut
@@ -729,6 +740,8 @@ static int ladoPacote(Lado *l, const AVPacket *p, const AVStream *st) {
 static void soltar(Sessao *s) {
   if (!s || atomic_fetch_sub(&s->refs, 1) != 1) return;
   av_packet_free(&s->pkTap);
+  while (s->tN) { av_free(s->tfila[s->tIni].d); s->tIni = (s->tIni + 1) % TAP_MAX; s->tN--; }
+  pthread_mutex_destroy(&s->tm); pthread_cond_destroy(&s->tc);
   { int k; for (k = 0; k < TBA_FONTES; k++) {
       leitorFechar(s->fo[k].lt);
       free(s->fo[k].url); free(s->fo[k].cab);
@@ -1146,6 +1159,54 @@ static int matchSiArquivo(Sessao *s, const Faixa *d) {
 // doa_android_pacote feeds the sides while these are on.
 static void tapDesligar(Sessao *s) {
   pthread_mutex_lock(&s->mm); s->mArqTap = 0; pthread_mutex_unlock(&s->mm);
+}
+static void tapLimpar(Sessao *s) {
+  pthread_mutex_lock(&s->tm);
+  while (s->tN) { av_free(s->tfila[s->tIni].d); s->tIni = (s->tIni + 1) % TAP_MAX; s->tN--; }
+  s->tIni = 0; s->tBytes = 0;
+  pthread_mutex_unlock(&s->tm);
+}
+// The tap's thread: the queued packets decoded into the sides (ladoPacote),
+// at low priority (Tizen's matchFio), never on the player's loader threads.
+// It lives while the session does.
+static void *tapFio(void *u) {
+  Sessao *s = u;
+#ifdef SYS_gettid
+  setpriority(PRIO_PROCESS, (id_t)syscall(SYS_gettid), 10);
+#endif
+  pthread_mutex_lock(&s->tm);
+  for (;;) {
+    int fonte, si, n;
+    int64_t pts;
+    uint8_t *d;
+    while (!s->cancel && !s->tN) pthread_cond_wait(&s->tc, &s->tm);
+    if (s->cancel) break;
+    fonte = s->tfila[s->tIni].fonte; si = s->tfila[s->tIni].si; pts = s->tfila[s->tIni].pts;
+    d = s->tfila[s->tIni].d; n = s->tfila[s->tIni].n;
+    s->tIni = (s->tIni + 1) % TAP_MAX; s->tN--; s->tBytes -= n;
+    pthread_mutex_unlock(&s->tm);
+    pthread_mutex_lock(&s->mm);
+    if (!s->pkTap) s->pkTap = av_packet_alloc();
+    if (s->pkTap && (fonte ? s->mArmD : s->mArqTap) && s->fo[fonte].ic && si < (int)s->fo[fonte].ic->nb_streams &&
+        av_packet_from_data(s->pkTap, d, n) == 0) {
+      AVPacket *p = s->pkTap;
+      AVStream *st = s->fo[fonte].ic->streams[si];
+      d = NULL;   // the packet owns it now
+      p->pts = p->dts = av_rescale_q(pts, (AVRational){1, 1000000}, st->time_base);
+      p->stream_index = si;
+      s->kPacotes[fonte]++;
+      if (fonte == 0) { ladoPacote(&s->mArq, p, st); if (s->mArq2.cap) ladoPacote(&s->mArq2, p, st); }
+      else ladoPacote(&s->mDon, p, st);
+      av_packet_unref(p);
+    }
+    pthread_mutex_unlock(&s->mm);
+    av_free(d);
+    pthread_mutex_lock(&s->tm);
+  }
+  s->tVivo = 0;
+  pthread_mutex_unlock(&s->tm);
+  soltar(s);
+  return NULL;
 }
 static void matchIniciar(Sessao *s, int automatico, int seguir);
 static void matchIniciarF(Sessao *s, int automatico, int seguir, int fino);
@@ -1635,6 +1696,7 @@ static void matchIniciarT(Sessao *s, int automatico, int seguir, int fino, int t
   // ANDROID: the player's extractor hands every audio track's packets of both
   // sources (nativeDoadorPacote while nativeDoadorQuer says so).
   s->mArmD = 1; s->mArqTap = 1;
+  tapLimpar(s);   // what an earlier capture left queued is not this one's
   pthread_mutex_unlock(&s->mm);
   pd->s = s; pd->automatico = automatico; pd->seguir = seguir; pd->fino = fino; pd->siD = siD;
   atomic_fetch_add(&s->refs, 1);
@@ -1806,6 +1868,7 @@ int doa_abrir(const DoaAbrir *o, char *out, size_t n) {
   atomic_store(&s->refs, 2);   // the API's, the preparation's
   pthread_mutex_init(&s->m, NULL); pthread_cond_init(&s->c, NULL); pthread_mutex_init(&s->mm, NULL);
   pthread_mutex_init(&s->mpm, NULL); s->mapaPos = -1; s->mTrecho = -1;
+  pthread_mutex_init(&s->tm, NULL); pthread_cond_init(&s->tc, NULL);
   s->fo[0].k = s->fo[1].k = 1.0;
   s->ppmPedido = o->doador_ppm; s->seguir = o->seguir;
   if (o->doador_ppm) s->fo[1].k = 1.0 + o->doador_ppm / 1e6;
@@ -1859,6 +1922,7 @@ void doa_fechar(void) {
   tapDesligar(s);
   pthread_mutex_lock(&s->mm); s->mArmD = 0; pthread_mutex_unlock(&s->mm);
   pthread_mutex_lock(&s->m); pthread_cond_broadcast(&s->c); pthread_mutex_unlock(&s->m);
+  pthread_mutex_lock(&s->tm); pthread_cond_broadcast(&s->tc); pthread_mutex_unlock(&s->tm);
   // The donor leaves the merged source (its connection with it).
   pthread_mutex_lock(&ganchosTrava); h = ganchos; pthread_mutex_unlock(&ganchosTrava);
   if (s->hAberto && h.fechar) h.fechar(s->posApp - tl0(s) > 0 ? s->posApp - tl0(s) : 0);
@@ -2398,7 +2462,8 @@ void doa_log(void) {
       printf("%s%s %s, %ld range(s) %lld KB, gave back %ld", k ? "; " : "", k ? "donor" : "file",
              s->fo[k].falhou ? "failed" : !s->fo[k].ic ? "closed" : s->fo[k].conectada ? "connected" : "released",
              s->fo[k].lt ? s->fo[k].lt->pedidos : 0L, s->fo[k].lt ? s->fo[k].lt->lidos / 1024 : 0LL, s->fo[k].nSoltas);
-    printf("; match packets file %lld donor %lld%s", s->kPacotes[0], s->kPacotes[1], s->mEstado == 1 ? " (capturing)" : "");
+    printf("; match packets file %lld donor %lld, dropped %lld (queue full)%s", s->kPacotes[0], s->kPacotes[1], s->tDescartes,
+           s->mEstado == 1 ? " (capturing)" : "");
     if (s->nfo > 1) printf("; donor offset %+d ms", s->doadorMs);
     printf("\n");
     fflush(stdout);
@@ -2438,20 +2503,31 @@ void doa_android_pacote(int fonte, int trackId, int64_t ptsUs, const uint8_t *da
   if (!data || n <= 0 || fonte >= s->nfo || !(fonte ? s->mArmD : s->mArqTap) || !(ic = s->fo[fonte].ic)) { soltar(s); return; }
   for (i = 0; i < (int)ic->nb_streams; i++)
     if (ic->streams[i]->id == trackId && ic->streams[i]->codecpar->codec_type == AVMEDIA_TYPE_AUDIO) { si = i; st = ic->streams[i]; break; }
-  if (si < 0) { soltar(s); return; }
-  pthread_mutex_lock(&s->mm);
-  if (!s->pkTap) s->pkTap = av_packet_alloc();
-  if (s->pkTap && (fonte ? s->mArmD : s->mArqTap) && av_new_packet(s->pkTap, n) == 0) {
-    AVPacket *p = s->pkTap;
-    memcpy(p->data, data, (size_t)n);
-    p->pts = p->dts = av_rescale_q(ptsUs, (AVRational){1, 1000000}, st->time_base);
-    p->stream_index = si;
-    s->kPacotes[fonte]++;
-    if (fonte == 0) { ladoPacote(&s->mArq, p, st); if (s->mArq2.cap) ladoPacote(&s->mArq2, p, st); }
-    else ladoPacote(&s->mDon, p, st);
-    av_packet_unref(p);
-  }
-  pthread_mutex_unlock(&s->mm);
+  // Only the streams a side captures (the player hands every audio track).
+  if (si < 0 || !(fonte ? si == s->mDon.si : si == s->mArq.si || (s->mArq2.cap && si == s->mArq2.si))) { soltar(s); return; }
+  (void)st;
+  // Copied into the queue and back to the player: the tap's thread decodes.
+  { uint8_t *d = av_malloc((size_t)n + AV_INPUT_BUFFER_PADDING_SIZE);
+    if (d) {
+      memcpy(d, data, (size_t)n);
+      memset(d + n, 0, AV_INPUT_BUFFER_PADDING_SIZE);
+      pthread_mutex_lock(&s->tm);
+      while (s->tN && (s->tN >= TAP_MAX || s->tBytes + n > TAP_BYTES)) {   // full: the oldest goes
+        s->tBytes -= s->tfila[s->tIni].n; av_free(s->tfila[s->tIni].d);
+        s->tIni = (s->tIni + 1) % TAP_MAX; s->tN--; s->tDescartes++;
+      }
+      { int k = (s->tIni + s->tN) % TAP_MAX;
+        s->tfila[k].fonte = fonte; s->tfila[k].si = si; s->tfila[k].pts = ptsUs; s->tfila[k].d = d; s->tfila[k].n = n;
+        s->tN++; s->tBytes += n; }
+      if (!s->tVivo && !s->cancel) {
+        pthread_t t;
+        atomic_fetch_add(&s->refs, 1);
+        if (pthread_create(&t, NULL, tapFio, s) == 0) { pthread_detach(t); s->tVivo = 1; }
+        else atomic_fetch_sub(&s->refs, 1);
+      }
+      pthread_cond_signal(&s->tc);
+      pthread_mutex_unlock(&s->tm);
+    } }
   soltar(s);
 }
 // The player's reports on the donor (contract: 1 prepared, 2 first sample,

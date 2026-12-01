@@ -924,7 +924,6 @@
   T("Atividade para amigos", "Atividade para amigos"),
   T("Atividade privada ou não compartilhada", "Atividade privada ou não partilhada"),
   T("Atividade recente", "Atividade recente"),
-  T("Atlas de texturas", "Atlas de texturas"),
   T("Atraso", "Atraso"),
   T("Atraso da expansão", "Atraso da expansão"),
   T("Atrás de você", "Atrás de ti"),

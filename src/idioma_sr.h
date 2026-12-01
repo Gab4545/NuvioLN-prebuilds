@@ -924,7 +924,6 @@
   T("Atividade para amigos", "Aktivnost za prijatelje"),
   T("Atividade privada ou não compartilhada", "Privatna ili nepodeljena aktivnost"),
   T("Atividade recente", "Nedavna aktivnost"),
-  T("Atlas de texturas", "Atlas tekstura"),
   T("Atraso", "Kašnjenje"),
   T("Atraso da expansão", "Kašnjenje proširenja"),
   T("Atrás de você", "Iza tebe"),

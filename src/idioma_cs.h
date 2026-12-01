@@ -924,7 +924,6 @@
   T("Atividade para amigos", "Aktivita pro přátele"),
   T("Atividade privada ou não compartilhada", "Soukromá nebo nesdílená aktivita"),
   T("Atividade recente", "Nedávná aktivita"),
-  T("Atlas de texturas", "Atlas textur"),
   T("Atraso", "Prodleva"),
   T("Atraso da expansão", "Prodleva zvětšení"),
   T("Atrás de você", "Za tebou"),

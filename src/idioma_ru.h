@@ -923,7 +923,6 @@
   T("Atividade para amigos", "Активность для друзей"),
   T("Atividade privada ou não compartilhada", "Приватная или неопубликованная активность"),
   T("Atividade recente", "Недавняя активность"),
-  T("Atlas de texturas", "Атлас текстур"),
   T("Atraso", "Задержка"),
   T("Atraso da expansão", "Задержка увеличения"),
   T("Atrás de você", "Позади вас"),

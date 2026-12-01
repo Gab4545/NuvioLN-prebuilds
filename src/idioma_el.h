@@ -924,7 +924,6 @@
   T("Atividade para amigos", "Δραστηριότητα για φίλους"),
   T("Atividade privada ou não compartilhada", "Ιδιωτική ή μη κοινοποιημένη δραστηριότητα"),
   T("Atividade recente", "Πρόσφατη δραστηριότητα"),
-  T("Atlas de texturas", "Άτλαντας υφών"),
   T("Atraso", "Καθυστέρηση"),
   T("Atraso da expansão", "Καθυστέρηση μεγέθυνσης"),
   T("Atrás de você", "Πίσω σου"),

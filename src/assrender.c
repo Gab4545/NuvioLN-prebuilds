@@ -2967,8 +2967,9 @@ static void ass_frame_chaves(AssCpuFrame *f) {
  * worker, so the next log shows where the time goes (scan of the event list,
  * libass pass A / B, rigid misses, copy/merge, flatten, texture keys). Under
  * assFilaTrava. */
-enum { CU_SCAN, CU_A, CU_B, CU_MISS, CU_COPIA, CU_FLAT, CU_CHAVE, CU_N };
-static const char *const cuNome[CU_N] = { "scan", "libassA", "libassB", "misses", "copy", "flat", "keys" };
+enum { CU_SCAN, CU_A, CU_B, CU_MISS, CU_COPIA, CU_FLAT, CU_CHAVE, CU_SINAIS, CU_SNAP, CU_N };
+/* scan = forecast + signs + snapshot; scan:signs and scan:snap are its parts (log 9: Fate scan 6-8 ms on the S95C). */
+static const char *const cuNome[CU_N] = { "scan", "libassA", "libassB", "misses", "copy", "flat", "keys", "scan:signs", "scan:snap" };
 static double cuSoma[CU_N], cuMax[CU_N];
 static long cuQuadros, cuEventos, cuAtivos;
 static double ass_ms_desde(const struct timespec *t0) {
@@ -3292,7 +3293,7 @@ static void *ass_worker_loop(void *unused) {
       }
       clock_gettime(CLOCK_MONOTONIC, &cuT);
       if (ass_estilo_autor_locked()) ass_marcar_sinais_locked(generation, t);
-      cu[CU_SCAN] += ass_ms_desde(&cuT);
+      { double d = ass_ms_desde(&cuT); cu[CU_SCAN] += d; cu[CU_SINAIS] = d; }
 #endif
       int useRigid = ASS_NOVO && !__atomic_load_n(&assTextoSimples, __ATOMIC_ACQUIRE);
       long long prox = LLONG_MAX, inicioMax = -1;
@@ -3303,7 +3304,7 @@ static void *ass_worker_loop(void *unused) {
         snapOk = ass_snap_build_locked(&assRigidCtx, generation, t, lw, lh, lwB, lhB, vw, vh, dividir, esc,
                                        &validoDe, &validoAte, &prox, &nIni, &chars, &nIniC, &charsC, &inicioMax);
       }
-      cu[CU_SCAN] += ass_ms_desde(&cuT);
+      { double d = ass_ms_desde(&cuT); cu[CU_SCAN] += d; cu[CU_SNAP] = d; }
       cuEv = assTrack->n_events; cuAt = assIdxAtivosUlt;
 #if ASS_NOVO
       /* Crash capture (owner 14/11): what libass is asked to draw, once per

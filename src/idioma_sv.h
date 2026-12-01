@@ -924,7 +924,6 @@
   T("Atividade para amigos", "Aktivitet för vänner"),
   T("Atividade privada ou não compartilhada", "Privat eller delas inte"),
   T("Atividade recente", "Senaste aktivitet"),
-  T("Atlas de texturas", "Texturatlas"),
   T("Atraso", "Fördröjning"),
   T("Atraso da expansão", "Expansionsfördröjning"),
   T("Atrás de você", "Efter dig"),

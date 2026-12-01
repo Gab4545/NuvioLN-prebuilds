@@ -924,7 +924,6 @@
   T("Atividade para amigos", "Veikla draugams"),
   T("Atividade privada ou não compartilhada", "Privati arba nebendrinama veikla"),
   T("Atividade recente", "Naujausia veikla"),
-  T("Atlas de texturas", "Tekstūrų atlasas"),
   T("Atraso", "Delsa"),
   T("Atraso da expansão", "Išplėtimo delsa"),
   T("Atrás de você", "Atsilieka nuo tavęs"),

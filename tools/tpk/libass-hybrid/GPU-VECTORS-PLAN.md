@@ -1,11 +1,30 @@
 # Plan: vectors on the GPU, blur only where needed (handoff, 02/12/2026)
 
-Status (02/12/2026, after log 8): **GPU subtitles removed** (log 8: worse on
-the S95C, see "Log 8"); texture atlas + carried line set stay; picture sync
-defaults 171/208. Next: one TV build to confirm atlas On/Off and the new
-defaults before the release build. Branch `ccr-47095d5d-b2r5v9`.
+Status (02/12/2026, after log 9): GPU subtitles removed (log 8); texture
+atlas fixed On (log 9); picture sync defaults 171/208. Next: TV log of the
+build after `ASS: atlas fixed On`; see "Log 9" for what to read. Branch
+`ccr-47095d5d-b2r5v9`.
 
 ## 0. Handoff (02/12/2026)
+
+### Log 9 (same 1 Dec 22:00 build, GPU off): Texture atlas On vs Off -> fixed On
+Fate/strange Fake OP (equal libass load, libassA 27 ms): atlas On render
+40-41 ms, flat 0, picture steps of 2+ frames 17-22 per 10 s; Off 51-53 ms, flat
+10 ms, 49-53 such steps, "newest only". Apothecary (from 1:55): On 24-25 ms, Off
+31-32 ms (flat 7.5-8). Cost: GL draw ~2 ms more a frame (5-5.8 vs 2.4-3.1),
+app fps unchanged; free RAM 270-430 MB both. No missing images (the
+missing textures of log 8 were GPU mode only). Fate OP has NO spare CPU:
+TV 341-375 % of 400, nv-assrender 121-137 % -> two frame workers dropped.
+Done after log 9: atlas fixed On (`AP_ATLAS` {1,1,1}, Style row + 30 labels
+removed; a saved 0 reads as 1). Fate `scan` 6-8 ms: PC callgrind (Fate OP
+150-156 s) puts the snapshot at ~5 % of libass's instructions, spread over
+~1,100 lines (sig lookups, event copies), no hot spot; caching the per-line
+animate check gained 0 on the PC and was not kept. The cost line now shows
+`scan:signs` and `scan:snap` so the TV says which part it is.
+Next log: Fate OP 2:00-3:05 in High / Medium / Low auto (no code), Kaguya
+22:00-22:30, Apothecary OP; check picture sync defaults 171/208 by eye.
+Cleanup after that log: the CPU flatten and atlas-off branches (now only the
+fallback when GL batching is missing), `gfx_lote` weak stubs if unused.
 
 ### Log 8 (02/12 late build on the S95C): GPU subtitles KILLED
 Owner: "GPU was horrible" -> removed (kill criteria met). Every track in log 8

@@ -924,7 +924,6 @@
   T("Atividade para amigos", "Attività per gli amici"),
   T("Atividade privada ou não compartilhada", "Attività privata o non condivisa"),
   T("Atividade recente", "Attività recente"),
-  T("Atlas de texturas", "Atlante delle texture"),
   T("Atraso", "Ritardo"),
   T("Atraso da expansão", "Ritardo di espansione"),
   T("Atrás de você", "Dietro di te"),

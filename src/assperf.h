@@ -51,7 +51,7 @@ enum {
   AP_CONTORNO,       // outline LOD (ass_nv_set_outline_lod): fixed at 1 = 1/8 px (owner 02/12/2026, logs 5-6; no row; saved 0/2/3 read as 1)
   AP_ARESTAS,        // libass edge mode (ass_nv_set_edges): fixed at 1 (owner 02/12/2026, no row; saved 0/2 read as 1)
   AP_QUADROS,        // 1 = Auto: a busy scene still renders every frame while the average render fits; 0 = newest only
-  AP_ATLAS,          // 1 = subtitle images in a texture atlas, one draw per page, no CPU flatten (02/12/2026, Style row); 0 = per-image textures
+  AP_ATLAS,          // subtitle images in a texture atlas, one draw per page, no CPU flatten: fixed On (owner 02/12/2026, log 9; no row; a saved 0 reads as 1)
   AP_N
 };
 /* The renderer's test rows are gone (owner 23/11/2026, "we have good values"):

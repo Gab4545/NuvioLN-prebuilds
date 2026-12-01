@@ -158,8 +158,8 @@ the armv7 Android TV the GPU path is not better on worst frame **and** app fps
   big shape every frame). A 3-line fix (`composite_clip_moving` also for
   "giant" runs with a vector clip) brings all 8 tracks with 4 threads,
   EDGES=1, from 2688 to 992 ms (2.0.9: 1115), frames identical to upstream,
-  verify.c and nvcache.c pass. **Not in `hybrid.patch` yet** (owner asked for
-  no extra patches) — waiting for the owner's OK. Report it upstream too.
+  verify.c and nvcache.c pass. **In `hybrid.patch`** since 01/12/2026 (owner
+  OK). Report it upstream too.
 - The "threads slower" result only happens with `LIBASS_RENDER_THREADS`
   unset; the app always sets it (`assrender_fios_ambiente`), so it does not
   apply to Nuvio.

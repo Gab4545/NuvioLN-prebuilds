@@ -48,6 +48,7 @@ when the hybrid is inside.
    collision memory. Without this, a mid-playback opacity change, an `nv_sign`
    mark or a split toggle hands back stale frames, and the split merge order
    breaks on every cache hit (the tests below fail on a port without it).
+3. **Moving vector clip on giant runs (edge modes).** See the follow-up below.
 
 The old hybrid's own moving-clip guard (`ASS_NV_CLIP_CROP`) is gone: mpvNova
 `fd53bbe`/`95f8e7b` added the same guard upstream (`clip_window_moving`, keyed
@@ -80,16 +81,18 @@ also by position, blur and frame time).
 | new hybrid (6a7c6c9) | 1869 / 1845 | **1441 / 1427** | 2554 / 2604 |
 
 x86 is not the TV; run `libass-bench.yml` on the real ARM runner before
-release. Two upstream behaviours show up here and are **not** patched (this
-patch carries only our customizations):
-- Event threads are slower than one thread on the sign-heavy tracks (signs,
-  heavy) on this machine; one thread is the fastest build overall.
-- `EDGES=1` (what Android armv7 uses): the new composite-viewport crop for
-  "giant" runs has no moving-clip guard and is not quantized in edge modes, so
-  a moving clip over a big blurred drawing re-blurs every frame (clipwipe 185
-  -> 520 ms, signs 290 -> 860 ms). A throwaway build that runs
-  `composite_clip_moving` for those runs too brought clipwipe 399 -> 126 ms and
-  signs 656 -> 367 ms. To report upstream (mpvNova-libass).
+release. Follow-up (01/12/2026), both understood:
+- **Threads**: upstream uses a cautious, mostly serial dispatch when
+  `LIBASS_RENDER_THREADS` is unset and always-parallel when it is set. The app
+  always sets it (`assrender_fios_ambiente`), so the "default threads" column
+  above is a mode Nuvio never runs. With the variable set to 4: old hybrid
+  1108 ms, new 1053 ms.
+- **`EDGES=1`**: upstream `5583460` crops "giant" blurred runs to their vector
+  clip, unquantized in edge modes, so a moving clip re-blurs every frame.
+  **Patched (3rd addition)**: such runs also go through `composite_clip_moving`.
+  All 8 tracks, 4 threads, `EDGES=1`: 2688 -> 992 ms (2.0.9: 1115); frames
+  identical to upstream in both modes; verify.c and nvcache.c pass. Worth
+  reporting upstream.
 
 ## Checks for b620927 (all run, 25/11/2026)
 

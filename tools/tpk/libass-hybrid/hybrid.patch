@@ -1223,7 +1223,7 @@ index c959460..fac8b76 100644
      STRING(text)
  END(EventHashKey)
 diff --git a/libass/ass_render.c b/libass/ass_render.c
-index 022c332..aa5a7c9 100644
+index 022c332..79dc71b 100644
 --- a/libass/ass_render.c
 +++ b/libass/ass_render.c
 @@ -295,6 +295,7 @@ static ASS_Image *my_draw_bitmap(unsigned char *bitmap, int bitmap_w,
@@ -1337,7 +1337,19 @@ index 022c332..aa5a7c9 100644
  
      ass_reset_render_context(state, NULL);
      state->alignment = state->style->Alignment;
-@@ -3188,6 +3218,24 @@ static void render_and_combine_glyphs(RenderContext *state,
+@@ -3135,6 +3165,11 @@ static void set_composite_viewport(RenderContext *state, CombinedBitmapInfo *inf
+          (has_vector_clip && area >= 16 * 1024 &&
+           visible <= area / 2 && area - visible >= 12 * 1024)) &&
+         !composite_clip_moving(renderer, info, x0, y0, x1, y1);
++    /* Nuvio: a giant run's window follows its vector clip; in edge modes it is
++     * not quantized, so a moving clip would re-blur the run every frame. */
++    if (giant_worthwhile && !clipped_worthwhile && has_vector_clip &&
++        composite_clip_moving(renderer, info, x0, y0, x1, y1))
++        giant_worthwhile = false;
+     if (giant_worthwhile || clipped_worthwhile) {
+         key->viewport = (ASS_Rect){x0, y0, x1, y1};
+         key->viewport_align = viewport_align;
+@@ -3188,6 +3223,24 @@ static void render_and_combine_glyphs(RenderContext *state,
                  flags |= FILTER_FILL_IN_BORDER;
  
              if (new_run) {
@@ -1362,7 +1374,7 @@ index 022c332..aa5a7c9 100644
                  if (nb_bitmaps >= text_info->max_bitmaps) {
                      size_t new_size = 2 * text_info->max_bitmaps;
                      if (!ASS_REALLOC_ARRAY(text_info->combined_bitmaps, new_size))
-@@ -3206,6 +3254,10 @@ static void render_and_combine_glyphs(RenderContext *state,
+@@ -3206,6 +3259,10 @@ static void render_and_combine_glyphs(RenderContext *state,
                  current_info->effect_timing = info->effect_timing;
                  current_info->leftmost_x = OUTLINE_MAX;
  
@@ -1373,7 +1385,7 @@ index 022c332..aa5a7c9 100644
                  FilterDesc *filter = &current_info->filter;
                  filter->flags = flags;
                  filter->be = info->be;
-@@ -3240,8 +3292,17 @@ static void render_and_combine_glyphs(RenderContext *state,
+@@ -3240,8 +3297,17 @@ static void render_and_combine_glyphs(RenderContext *state,
              ASS_Vector pos, pos_o;
              info->pos.x = double_to_d6(device_x + d6_to_double(info->pos.x) * render_priv->par_scale_x);
              info->pos.y = double_to_d6(device_y) + info->pos.y;
@@ -1392,7 +1404,7 @@ index 022c332..aa5a7c9 100644
  
              if (!info->bm && !info->bm_o)
                  continue;
-@@ -3663,6 +3724,7 @@ static void add_background(RenderContext *state, EventImages *event_images)
+@@ -3663,6 +3729,7 @@ static void add_background(RenderContext *state, EventImages *event_images)
      ASS_Image *img = my_draw_bitmap(nbuffer, w, h, w, left, top,
                                      clr, NULL);
      if (img) {
@@ -1400,7 +1412,7 @@ index 022c332..aa5a7c9 100644
          img->next = event_images->imgs;
          event_images->imgs = img;
      }
-@@ -3745,6 +3807,12 @@ render_event(RenderContext *state, ASS_Event *event,
+@@ -3745,6 +3812,12 @@ render_event(RenderContext *state, ASS_Event *event,
      init_render_context(state, event);
      FLE_START;
  
@@ -1413,7 +1425,7 @@ index 022c332..aa5a7c9 100644
      if (!parse_events(state, event))
          return false;
  
-@@ -3949,10 +4017,23 @@ render_event(RenderContext *state, ASS_Event *event,
+@@ -3949,10 +4022,23 @@ render_event(RenderContext *state, ASS_Event *event,
      event_images->event = event;
      event_images->imgs = render_text(state);
  
@@ -1438,7 +1450,7 @@ index 022c332..aa5a7c9 100644
      ass_shaper_cleanup(state->shaper, text_info);
      free_render_context(state);
      FLE_PHASE(5);
-@@ -3972,13 +4053,15 @@ struct event_construct {
+@@ -3972,13 +4058,15 @@ struct event_construct {
  static void update_timed_plateau_hint(ASS_Renderer *render_priv, ASS_Event *event,
                                        const RenderContext *state)
  {
@@ -1459,7 +1471,7 @@ index 022c332..aa5a7c9 100644
      known->timed_text = event->Text;
      known->timed_look = render_priv->look_generation;
      known->transparent_from = 0;
-@@ -4102,7 +4185,8 @@ ass_render_event(RenderContext *state, ASS_Event *event,
+@@ -4102,7 +4190,8 @@ ass_render_event(RenderContext *state, ASS_Event *event,
                   EventImages *event_images)
  {
      ASS_Renderer *render_priv = state->renderer;
@@ -1469,7 +1481,7 @@ index 022c332..aa5a7c9 100644
      if (!event->Text || event->Duration < EVENT_CACHE_MIN_MS)
          return render_event(state, event, event_images);
  
-@@ -4146,6 +4230,7 @@ ass_render_event(RenderContext *state, ASS_Event *event,
+@@ -4146,6 +4235,7 @@ ass_render_event(RenderContext *state, ASS_Event *event,
          .margin_v = event->MarginV,
          .plateau_from = key_from,
          .plateau_until = key_until,
@@ -1477,7 +1489,7 @@ index 022c332..aa5a7c9 100644
          .effect = { effect, strlen(effect) },
          .text = { event->Text, text_len },
      };
-@@ -4396,6 +4481,12 @@ static void update_look(ASS_Renderer *priv)
+@@ -4396,6 +4486,12 @@ static void update_look(ASS_Renderer *priv)
      look_append_style(priv, &priv->user_override_style, false);
      look_append_int(priv, priv->render_id);
      look_append_int(priv, priv->experimental_edges);
@@ -1490,7 +1502,7 @@ index 022c332..aa5a7c9 100644
      look_append_size(priv, priv->num_emfonts);
      look_append_u32(priv, ass_fontselect_generation(priv->fontselect));
      look_append_double(priv, priv->par_scale_x);
-@@ -5447,29 +5538,33 @@ static int cmp_event_layer(const void *p1, const void *p2)
+@@ -5447,29 +5543,33 @@ static int cmp_event_layer(const void *p1, const void *p2)
  static ASS_RenderPriv *get_render_priv(ASS_Renderer *render_priv,
                                         ASS_Event *event)
  {

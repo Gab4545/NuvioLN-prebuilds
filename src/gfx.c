@@ -3181,19 +3181,29 @@ const char *gfx_mascara_motivo(void) {
   return mascMotivo ? mascMotivo : "unavailable";
 }
 
-int gfx_mascara_pagina(int lado, GLuint *tex, GLuint *fbo) {
+/* A mask page: two channels (fill, border) are all it needs, so RG8 (2 bytes
+ * a pixel, GL_EXT_texture_rg: Mali has it) when the driver can render to it,
+ * else RGBA8. The shaders read .r and .g either way. */
+#ifndef GL_RG_EXT
+#define GL_RG_EXT 0x8227
+#endif
+static int mascBpp = 4;   /* bytes per pixel of the pages made last */
+static int mascRgFalhou;
+static int mascaraPaginaFmt(int lado, GLuint *tex, GLuint *fbo, GLenum fmt) {
   GLint fboAnt = 0;
   GLenum st;
   *tex = *fbo = 0;
+  while (glGetError() != GL_NO_ERROR) {}
   glGenTextures(1, tex);
   if (!*tex) return 0;
   glBindTexture(GL_TEXTURE_2D, *tex);
-  glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, lado, lado, 0, GL_RGBA, GL_UNSIGNED_BYTE, NULL);
+  glTexImage2D(GL_TEXTURE_2D, 0, (GLint)fmt, lado, lado, 0, fmt, GL_UNSIGNED_BYTE, NULL);
   glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
   glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
   glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
   glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
   gfx_tex_esquecer(0);
+  if (glGetError() != GL_NO_ERROR) { gfx_mascara_liberar(*tex, 0); *tex = 0; return 0; }
   glGetIntegerv(GL_FRAMEBUFFER_BINDING, &fboAnt);
   glGenFramebuffers(1, fbo);
   glBindFramebuffer(GL_FRAMEBUFFER, *fbo);
@@ -3201,12 +3211,23 @@ int gfx_mascara_pagina(int lado, GLuint *tex, GLuint *fbo) {
   st = glCheckFramebufferStatus(GL_FRAMEBUFFER);
   glBindFramebuffer(GL_FRAMEBUFFER, (GLuint)fboAnt);
   if (st != GL_FRAMEBUFFER_COMPLETE) {
-    printf("gfx mascara: page %dx%d framebuffer status 0x%x\n", lado, lado, (unsigned)st);
+    printf("gfx mascara: page %dx%d %s framebuffer status 0x%x\n", lado, lado, fmt == GL_RG_EXT ? "RG8" : "RGBA8", (unsigned)st);
     gfx_mascara_liberar(*tex, *fbo); *tex = *fbo = 0;
     return 0;
   }
   return 1;
 }
+int gfx_mascara_pagina(int lado, GLuint *tex, GLuint *fbo) {
+  const char *ext = (const char *)glGetString(GL_EXTENSIONS);
+  if (!mascRgFalhou && ext && strstr(ext, "GL_EXT_texture_rg")) {
+    if (mascaraPaginaFmt(lado, tex, fbo, GL_RG_EXT)) { mascBpp = 2; return 1; }
+    mascRgFalhou = 1;   /* not renderable here: RGBA8 from now on */
+  }
+  if (!mascaraPaginaFmt(lado, tex, fbo, GL_RGBA)) return 0;
+  mascBpp = 4;
+  return 1;
+}
+int gfx_mascara_bpp(void) { return mascBpp; }
 void gfx_mascara_liberar(GLuint tex, GLuint fbo) {
   if (fbo) glDeleteFramebuffers(1, &fbo);
   if (tex) { gfx_tex_esquecer(tex); glDeleteTextures(1, &tex); }

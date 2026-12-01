@@ -518,6 +518,7 @@ typedef struct { float x, y, w, h, u0, v0, u1, v1, r, g, b, a, pag, modo; } GfxL
 typedef struct { float x[4], y[4], u[4], v[4]; float escala, borda, s2f, s2b, pag; } GfxMascaraQuad;
 const char *gfx_mascara_motivo(void);   /* NULL = available; else why not (GL thread) */
 int  gfx_mascara_pagina(int lado, GLuint *tex, GLuint *fbo);
+int  gfx_mascara_bpp(void);   /* bytes per pixel of the mask pages (2 = RG8, 4 = RGBA8) */
 void gfx_mascara_liberar(GLuint tex, GLuint fbo);
 int  gfx_mascara_desenhar(GLuint fbo, int lado, const int *limpar, int nLimpar,
                           const GfxMascaraQuad *q, int n, const GLuint *sdfTex, int nTex);

@@ -1008,7 +1008,7 @@ typedef struct AssGpuRun {
   int flags, shx, shy;
   int n;
   AssGpuGlifo *g;
-  int mpag, mx, my;           /* GL thread: its mask page (-1 none) and place, this picture */
+  int mpag, mx, my, mesc;     /* GL thread: its mask page (-1 none), place and scale (1, 2, 4 = drawn smaller), this picture */
 } AssGpuRun;
 static void ass_gpu_sdf_soltar(AssGpuSdf *s) {
   if (s && __atomic_sub_fetch(&s->ref, 1, __ATOMIC_ACQ_REL) == 0) { free(s->px); free(s); }
@@ -4475,6 +4475,7 @@ __attribute__((weak)) long gfx_lote_chamadas, gfx_lote_quads, gfx_lote_envios;
 __attribute__((weak)) const char *gfx_mascara_motivo(void) { return "no GPU mask pass in this build"; }
 __attribute__((weak)) int gfx_mascara_pagina(int lado, GLuint *tex, GLuint *fbo) { (void)lado; *tex = *fbo = 0; return 0; }
 __attribute__((weak)) void gfx_mascara_liberar(GLuint tex, GLuint fbo) { (void)tex; (void)fbo; }
+__attribute__((weak)) int gfx_mascara_bpp(void) { return 4; }
 __attribute__((weak)) int gfx_mascara_desenhar(GLuint fbo, int lado, const int *limpar, int nLimpar, const GfxMascaraQuad *q, int n, const GLuint *sdfTex, int nTex) {
   (void)fbo; (void)lado; (void)limpar; (void)nLimpar; (void)q; (void)n; (void)sdfTex; (void)nTex; return 0; }
 static int assAtFalhou, assMainAtlas;
@@ -4676,29 +4677,32 @@ static int ass_at_colocar(AssCpuImage *const *lst, int n, short *pag, float *uv)
  * with the bitmaps (one placement, so neither evicts the other), then each
  * run's fill/border mask is drawn into an RGBA8 page (gfx_mascara_desenhar)
  * and its images are drawn from that page by the batch (channel per quad).
- * Mask pages come in ASS_MASC_CONJ sets used in turn, one set per new
- * picture: a set is written again only three pictures later, when no queued
- * draw reads it any more (as ASS_TC_RECICLA for the atlas). */
+ * Mask pages are a pool of at most ASS_MASC_MAX: a picture takes pages that
+ * no draw of the last ASS_TC_RECICLA GL frames read (Mali), so the RAM
+ * follows what the pictures need (usually 2-3 pages). A run that finds no
+ * room is drawn at half, then a quarter, of its resolution (softer, never
+ * missing); counted in "[ass] 10s gpu" as smaller masks. */
 #define ASS_MASC_LADO 1024
-#define ASS_MASC_CONJ 3
-#define ASS_MASC_POR_CONJ 2
-#define ASS_PAG_TOTAL (ASS_AT_PAGINAS + ASS_MASC_CONJ * ASS_MASC_POR_CONJ)
-typedef struct { GLuint tex, fbo; int topo, x, alt; } AssMascPag;
-static AssMascPag assMasc[ASS_MASC_CONJ][ASS_MASC_POR_CONJ];
-static int assMascConj, assMascN, assMascFalhou;
-/* [ass] 10s gpu (GL thread): runs drawn, glyph quads, runs with no room, ms. */
-static long gpuMascRuns, gpuMascQuads, gpuMascFora, gpuMascPassadas;
+#define ASS_MASC_MAX 8                /* 8 x 2 MB (RG8) at most; 4 MB each where only RGBA8 renders */
+#define ASS_PAG_TOTAL (ASS_AT_PAGINAS + ASS_MASC_MAX)
+typedef struct { GLuint tex, fbo; int topo, x, alt; unsigned desenho, dono; } AssMascPag;
+static AssMascPag assMasc[ASS_MASC_MAX];
+static int assMascN, assMascPico, assMascFalhou;
+static unsigned assMascSeq;
+/* [ass] 10s gpu (GL thread): runs drawn, glyph quads, runs at a lower
+ * resolution, runs with no room at all, ms. */
+static long gpuMascRuns, gpuMascQuads, gpuMascFora, gpuMascMenor, gpuMascPassadas;
 static double gpuMascMs, gpuMascMax;
 
 static GLuint ass_pag_tex(int pg) {
   if (pg < ASS_AT_PAGINAS) return pg >= 0 && pg < assAtN ? assAt[pg].tex : 0;
   pg -= ASS_AT_PAGINAS;
-  return assMasc[pg / ASS_MASC_POR_CONJ][pg % ASS_MASC_POR_CONJ].tex;
+  return pg < ASS_MASC_MAX ? assMasc[pg].tex : 0;
 }
 static void ass_masc_liberar(void) {
-  int c, k;
-  for (c = 0; c < ASS_MASC_CONJ; c++) for (k = 0; k < ASS_MASC_POR_CONJ; k++)
-    if (assMasc[c][k].tex) gfx_mascara_liberar(assMasc[c][k].tex, assMasc[c][k].fbo);
+  int k;
+  for (k = 0; k < ASS_MASC_MAX; k++)
+    if (assMasc[k].tex) gfx_mascara_liberar(assMasc[k].tex, assMasc[k].fbo);
   memset(assMasc, 0, sizeof assMasc); assMascN = 0;
 }
 
@@ -4787,10 +4791,11 @@ static int ass_at_enviar(void) {
     const AssGpuRun *r = im->gpu;
     if (!r || r->mpag < 0) continue;
     assMainPag[i] = (short)r->mpag;
-    assMainUv[i * 4 + 0] = (float)(r->mx + im->gx) / ASS_MASC_LADO;
-    assMainUv[i * 4 + 1] = (float)(r->my + im->gy) / ASS_MASC_LADO;
-    assMainUv[i * 4 + 2] = (float)(r->mx + im->gx + im->w) / ASS_MASC_LADO;
-    assMainUv[i * 4 + 3] = (float)(r->my + im->gy + im->h) / ASS_MASC_LADO;
+    { float s = 1.0f / (float)r->mesc;   /* a mask drawn smaller: the same window, scaled */
+      assMainUv[i * 4 + 0] = ((float)r->mx + (float)im->gx * s) / ASS_MASC_LADO;
+      assMainUv[i * 4 + 1] = ((float)r->my + (float)im->gy * s) / ASS_MASC_LADO;
+      assMainUv[i * 4 + 2] = ((float)r->mx + (float)(im->gx + im->w) * s) / ASS_MASC_LADO;
+      assMainUv[i * 4 + 3] = ((float)r->my + (float)(im->gy + im->h) * s) / ASS_MASC_LADO; }
   }
 #endif
   free(runs); free(sdfs);
@@ -4798,60 +4803,92 @@ static int ass_at_enviar(void) {
 }
 
 #if ASS_GPU_OK
-static int ass_masc_pagina(int c, int k) {
-  AssMascPag *p = &assMasc[c][k];
-  if (p->tex) return 1;
-  if (assMascFalhou) return 0;
-  if (!gfx_mascara_pagina(ASS_MASC_LADO, &p->tex, &p->fbo)) { assMascFalhou = 1; return 0; }
-  assMascN++;
+/* Room for a w x h mask in this picture's pages: one it already uses, a page
+ * nobody drew lately (taken and emptied), or a new one. 0 = none. */
+static int ass_masc_lugar(int w, int h, int *pg, int *x, int *y) {
+  int k, livre = -1;
+  for (k = 0; k < ASS_MASC_MAX; k++) {
+    AssMascPag *p = &assMasc[k];
+    if (!p->tex || p->dono != assMascSeq) continue;
+    if (p->x + w <= ASS_MASC_LADO && p->topo + (h > p->alt ? h : p->alt) <= ASS_MASC_LADO) {
+      *x = p->x; *y = p->topo;
+    } else if (p->topo + p->alt + h <= ASS_MASC_LADO) {
+      p->topo += p->alt; p->alt = 0; p->x = 0; *x = 0; *y = p->topo;
+    } else continue;
+    p->x = *x + w; if (h > p->alt) p->alt = h;
+    *pg = k;
+    return 1;
+  }
+  for (k = 0; k < ASS_MASC_MAX && livre < 0; k++)   /* an idle page */
+    if (assMasc[k].tex && assMasc[k].dono != assMascSeq && assGlQuadro - assMasc[k].desenho >= ASS_TC_RECICLA) livre = k;
+  if (livre < 0 && !assMascFalhou)
+    for (k = 0; k < ASS_MASC_MAX && livre < 0; k++)
+      if (!assMasc[k].tex) {
+        if (!gfx_mascara_pagina(ASS_MASC_LADO, &assMasc[k].tex, &assMasc[k].fbo)) { assMascFalhou = 1; break; }
+        assMasc[k].desenho = assGlQuadro - 1000u;
+        if (++assMascN > assMascPico) assMascPico = assMascN;
+        livre = k;
+      }
+  if (livre < 0) return 0;
+  assMasc[livre].dono = assMascSeq; assMasc[livre].topo = 0; assMasc[livre].alt = h; assMasc[livre].x = w;
+  *pg = livre; *x = 0; *y = 0;
   return 1;
 }
 static int ass_gpu_mascaras(AssGpuRun **runs, int nr, AssGpuSdf **sdfs, int ns, const short *sPag, const float *sUv) {
-  int c, i, k, pg;
+  int i, k, oi;
   struct timespec t0;
   GfxMascaraQuad *q = NULL;
-  int *limpar = NULL, nq, nl, total = 0;
+  int *limpar = NULL, *ordem, nq, nl, total = 0;
   clock_gettime(CLOCK_MONOTONIC, &t0);
-  c = assMascConj = (assMascConj + 1) % ASS_MASC_CONJ;
-  for (k = 0; k < ASS_MASC_POR_CONJ; k++) { assMasc[c][k].topo = assMasc[c][k].x = assMasc[c][k].alt = 0; }
-  /* 1. A place for every run (1 texel of gap around it). */
-  for (i = 0; i < nr; i++) {
-    AssGpuRun *r = runs[i];
-    int rw = r->w + 2, rh = r->h + 2;
-    r->mpag = -1;
-    if (rw > ASS_MASC_LADO || rh > ASS_MASC_LADO || r->n == 0) { gpuMascFora++; continue; }
-    for (k = 0; k < ASS_MASC_POR_CONJ; k++) {
-      AssMascPag *p = &assMasc[c][k];
-      if (p->x + rw > ASS_MASC_LADO) { p->topo += p->alt; p->x = 0; p->alt = 0; }
-      if (p->topo + rh > ASS_MASC_LADO) continue;
-      if (!ass_masc_pagina(c, k)) break;
-      r->mpag = ASS_AT_PAGINAS + c * ASS_MASC_POR_CONJ + k;
-      r->mx = p->x + 1; r->my = p->topo + 1;
-      p->x += rw; if (rh > p->alt) p->alt = rh;
+  assMascSeq++;
+  /* 1. A place for every run (1 texel of gap around it), tallest first so the
+   * shelves waste little; with no room, at half then a quarter of its size. */
+  ordem = (int *)malloc((size_t)(nr ? nr : 1) * sizeof *ordem);
+  if (!ordem) { for (i = 0; i < nr; i++) runs[i]->mpag = -1; return 0; }
+  for (i = 0; i < nr; i++) ordem[i] = i;
+  for (i = 1; i < nr; i++) {   /* insertion sort, tallest first (a few dozen runs) */
+    int v = ordem[i], j = i - 1;
+    while (j >= 0 && runs[ordem[j]]->h < runs[v]->h) { ordem[j + 1] = ordem[j]; j--; }
+    ordem[j + 1] = v;
+  }
+  for (oi = 0; oi < nr; oi++) {
+    AssGpuRun *r = runs[ordem[oi]];
+    int esc, pg, x, y;
+    r->mpag = -1; r->mesc = 1;
+    if (r->n == 0) continue;
+    for (esc = 1; esc <= 4; esc *= 2) {
+      int rw = (r->w + esc - 1) / esc + 2, rh = (r->h + esc - 1) / esc + 2;
+      if (rw > ASS_MASC_LADO || rh > ASS_MASC_LADO) continue;
+      if (!ass_masc_lugar(rw, rh, &pg, &x, &y)) continue;
+      r->mpag = ASS_AT_PAGINAS + pg; r->mx = x + 1; r->my = y + 1; r->mesc = esc;
+      if (esc > 1) gpuMascMenor++;
       total += r->n;
       break;
     }
     if (r->mpag < 0) gpuMascFora++;
   }
+  free(ordem);
   /* The fields' pages are read by these draws. */
   for (i = 0; i < ns; i++) if (sPag[i] >= 0) assAt[sPag[i]].desenho = assGlQuadro;
   q = (GfxMascaraQuad *)malloc((size_t)(total ? total : 1) * sizeof *q);
   limpar = (int *)malloc((size_t)(nr ? nr : 1) * 4u * sizeof *limpar);
   if (!q || !limpar) { free(q); free(limpar); for (i = 0; i < nr; i++) runs[i]->mpag = -1; return 0; }
-  /* 2. Per mask page: clear its runs' places, then every glyph quad, in
-   * draws of at most 8 field pages. */
-  for (k = 0; k < ASS_MASC_POR_CONJ; k++) {
+  /* 2. Per mask page: clear its runs' places, then every glyph quad, in draws
+   * of at most 8 field pages. */
+  for (k = 0; k < ASS_MASC_MAX; k++) {
     GLuint tex[8];
-    int slot[ASS_AT_PAGINAS], nTex = 0, primeiro = 1;
-    pg = ASS_AT_PAGINAS + c * ASS_MASC_POR_CONJ + k;
+    int slot[ASS_AT_PAGINAS], nTex = 0, primeiro = 1, pg = ASS_AT_PAGINAS + k;
+    if (!assMasc[k].tex || assMasc[k].dono != assMascSeq) continue;
     nq = nl = 0;
     for (i = 0; i < ASS_AT_PAGINAS; i++) slot[i] = -1;
     for (i = 0; i < nr; i++) {
       AssGpuRun *r = runs[i];
+      float s;
       int g;
       if (r->mpag != pg) continue;
+      s = 1.0f / (float)r->mesc;
       limpar[nl * 4] = r->mx - 1; limpar[nl * 4 + 1] = r->my - 1;
-      limpar[nl * 4 + 2] = r->w + 2; limpar[nl * 4 + 3] = r->h + 2; nl++;
+      limpar[nl * 4 + 2] = (r->w + r->mesc - 1) / r->mesc + 2; limpar[nl * 4 + 3] = (r->h + r->mesc - 1) / r->mesc + 2; nl++;
       for (g = 0; g < r->n; g++) {
         const AssGpuGlifo *o = &r->g[g];
         GfxMascaraQuad *m;
@@ -4860,8 +4897,8 @@ static int ass_gpu_mascaras(AssGpuRun **runs, int nr, AssGpuSdf **sdfs, int ns, 
         for (si = 0; si < ns && sdfs[si] != o->sdf; si++) {}
         if (si == ns || (sp = sPag[si]) < 0) continue;
         if (slot[sp] < 0 && nTex == 8) {   /* a 9th field page: draw what we have */
-          gfx_mascara_desenhar(assMasc[c][k].fbo, ASS_MASC_LADO, primeiro ? limpar : NULL, primeiro ? nl : 0, q, nq, tex, nTex);
-          gpuMascPassadas++; primeiro = 0;
+          gfx_mascara_desenhar(assMasc[k].fbo, ASS_MASC_LADO, primeiro ? limpar : NULL, primeiro ? nl : 0, q, nq, tex, nTex);
+          gpuMascPassadas++; gpuMascQuads += nq; primeiro = 0;
           nq = 0; nTex = 0;
           for (cnt = 0; cnt < ASS_AT_PAGINAS; cnt++) slot[cnt] = -1;
         }
@@ -4869,27 +4906,33 @@ static int ass_gpu_mascaras(AssGpuRun **runs, int nr, AssGpuSdf **sdfs, int ns, 
         m = &q[nq++];
         W = (float)o->sdf->w * o->T; H = (float)o->sdf->h * o->T;
         for (cnt = 0; cnt < 4; cnt++) {
-          float ux = (cnt & 1) ? W : 0.0f, uy = (cnt & 2) ? H : 0.0f;
-          float X = o->ox + ux, Y = o->oy + uy;
+          float X = o->ox + ((cnt & 1) ? W : 0.0f), Y = o->oy + ((cnt & 2) ? H : 0.0f);
           float sx = o->m[0][0] * X + o->m[0][1] * Y + o->m[0][2];
           float sy = o->m[1][0] * X + o->m[1][1] * Y + o->m[1][2];
-          m->x[cnt] = (float)r->mx + (sx - (float)r->left);
-          m->y[cnt] = (float)r->my + (sy - (float)r->top);
+          m->x[cnt] = (float)r->mx + (sx - (float)r->left) * s;
+          m->y[cnt] = (float)r->my + (sy - (float)r->top) * s;
           m->u[cnt] = (cnt & 1) ? sUv[si * 4 + 2] : sUv[si * 4 + 0];
           m->v[cnt] = (cnt & 2) ? sUv[si * 4 + 3] : sUv[si * 4 + 1];
         }
-        m->escala = o->escala; m->borda = r->borda; m->s2f = r->s2f; m->s2b = r->s2b; m->pag = (float)slot[sp];
+        /* border and blur in this mask's pixels */
+        m->escala = o->escala; m->borda = r->borda * s; m->s2f = r->s2f * s * s; m->s2b = r->s2b * s * s;
+        m->pag = (float)slot[sp];
       }
       gpuMascRuns++;
     }
     if (nl || nq) {
-      if (nTex == 0) tex[nTex++] = assAt[0].tex;   /* nothing to sample: only the clears */
-      gfx_mascara_desenhar(assMasc[c][k].fbo, ASS_MASC_LADO, primeiro ? limpar : NULL, primeiro ? nl : 0, q, nq, tex, nTex);
-      gpuMascPassadas++;
+      if (nTex == 0) tex[nTex++] = assAtN > 0 ? assAt[0].tex : 0;   /* nothing to sample: only the clears */
+      gfx_mascara_desenhar(assMasc[k].fbo, ASS_MASC_LADO, primeiro ? limpar : NULL, primeiro ? nl : 0, q, nq, tex, nTex);
+      gpuMascPassadas++; gpuMascQuads += nq;
     }
-    gpuMascQuads += nq;
   }
   free(q); free(limpar);
+  /* RAM: a page no picture used for ~10 s (600 GL frames) goes. */
+  for (k = 0; k < ASS_MASC_MAX; k++)
+    if (assMasc[k].tex && assMasc[k].dono != assMascSeq && assGlQuadro - assMasc[k].desenho > 600u) {
+      gfx_mascara_liberar(assMasc[k].tex, assMasc[k].fbo);
+      memset(&assMasc[k], 0, sizeof assMasc[k]); assMascN--;
+    }
   gfx_tex_esquecer(0);
   { double ms = ass_ms_desde(&t0); gpuMascMs += ms; if (ms > gpuMascMax) gpuMascMax = ms; }
   return 1;
@@ -5076,6 +5119,7 @@ static int ass_main_desenhar_corpo(float x, float y, float alpha, int corAtiva, 
       }
       if (slot[pg] < 0) { slot[pg] = assRunNTex[cur]; assRunTex[cur * ASS_AT_PAGINAS + assRunNTex[cur]++] = ass_pag_tex(pg); }
       if (pg < ASS_AT_PAGINAS) assAt[pg].desenho = assGlQuadro;
+      else if (pg - ASS_AT_PAGINAS < ASS_MASC_MAX) assMasc[pg - ASS_AT_PAGINAS].desenho = assGlQuadro;
       q = &assMainQuad[nq++];
       assRunQn[cur]++;
       ass_cor_final(im, corAtiva, cr, cg, cb, gama, contraste, &rr, &gg, &bb, &op);
@@ -6270,14 +6314,17 @@ static void ass_medir_locked(long long agora, int temTexto, long long inicioMax)
             long gl = __atomic_exchange_n(&gpuGlifos, 0L, __ATOMIC_RELAXED), sb = __atomic_exchange_n(&gpuSdfBytes, 0L, __ATOMIC_RELAXED);
             long mr = __atomic_exchange_n(&gpuMascRuns, 0L, __ATOMIC_RELAXED), mq = __atomic_exchange_n(&gpuMascQuads, 0L, __ATOMIC_RELAXED);
             long mf = __atomic_exchange_n(&gpuMascFora, 0L, __ATOMIC_RELAXED), mp = __atomic_exchange_n(&gpuMascPassadas, 0L, __ATOMIC_RELAXED);
+            long mm = __atomic_exchange_n(&gpuMascMenor, 0L, __ATOMIC_RELAXED);
+            int mpico = __atomic_exchange_n(&assMascPico, __atomic_load_n(&assMascN, __ATOMIC_RELAXED), __ATOMIC_RELAXED);
             double sms, mms, mmx;
             __atomic_exchange(&gpuSdfMs, &(double){0.0}, &sms, __ATOMIC_RELAXED);
             __atomic_exchange(&gpuMascMs, &(double){0.0}, &mms, __ATOMIC_RELAXED);
             __atomic_exchange(&gpuMascMax, &(double){0.0}, &mmx, __ATOMIC_RELAXED);
             printf("[ass] 10s gpu: track=%s | worker: runs %ld (glyphs %ld), new distance fields %ld (%.0f KB, %.1f ms), field cache %.1f MB | "
-                   "GL: masks %ld in %ld passes (%ld quads, no room %ld), %.1f ms (max %.1f) | mask pages %d = %.0f MB\n",
+                   "GL: masks %ld in %ld passes (%ld quads; smaller %ld, no room %ld), %.1f ms (max %.1f) | mask pages %d = %.0f MB (peak %d = %.0f MB)\n",
                    __atomic_load_n(&assGpuLig, __ATOMIC_ACQUIRE) ? "GPU" : "CPU", ru, gl, sf, sb / 1024.0, sms,
-                   assSdfBytes / 1048576.0, mr, mp, mq, mf, mms, mmx, assMascN, assMascN * 4.0 * ASS_MASC_LADO * ASS_MASC_LADO / 1048576.0);
+                   assSdfBytes / 1048576.0, mr, mp, mq, mm, mf, mms, mmx, assMascN, assMascN * (double)gfx_mascara_bpp() * ASS_MASC_LADO * ASS_MASC_LADO / 1048576.0,
+                   mpico, mpico * (double)gfx_mascara_bpp() * ASS_MASC_LADO * ASS_MASC_LADO / 1048576.0);
           }
 #endif
 #endif

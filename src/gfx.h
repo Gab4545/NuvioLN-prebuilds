@@ -506,7 +506,21 @@ void gfx_mini_esvanecer(GfxRect r, float alfa);   // drawable real, para restaur
  * quad reads tex[pag] (up to gfx_lote_unidades() textures a call).
  * carregar returns 0 when the batch cannot be used (group rotation, no
  * program): draw with gfx_rect then. */
-typedef struct { float x, y, w, h, u0, v0, u1, v1, r, g, b, a, pag; } GfxLoteQuad;
+typedef struct { float x, y, w, h, u0, v0, u1, v1, r, g, b, a, pag, modo; } GfxLoteQuad;
+/* modo: which channel is the shape. 0 alpha (bitmaps), 1 red (GPU run fill),
+ * 2 green (its border), 3 green fixed like libass's ass_fix_outline. */
+/* GPU subtitles (02/12/2026): run masks drawn from signed distance fields
+ * into RGBA8 pages (red = fill, green = border). Corners 0..3 = (0,0),(1,0),
+ * (0,1),(1,1) of a parallelogram, positions in page pixels, uv in the field
+ * pages; escala = texels per unit of field value, borda = border px, s2f/s2b
+ * = fill/border blur variance px^2, pag = which of `sdfTex`. limpar = x, y,
+ * w, h rectangles cleared to 0 first. */
+typedef struct { float x[4], y[4], u[4], v[4]; float escala, borda, s2f, s2b, pag; } GfxMascaraQuad;
+const char *gfx_mascara_motivo(void);   /* NULL = available; else why not (GL thread) */
+int  gfx_mascara_pagina(int lado, GLuint *tex, GLuint *fbo);
+void gfx_mascara_liberar(GLuint tex, GLuint fbo);
+int  gfx_mascara_desenhar(GLuint fbo, int lado, const int *limpar, int nLimpar,
+                          const GfxMascaraQuad *q, int n, const GLuint *sdfTex, int nTex);
 int  gfx_lote_disponivel(void);   /* 1 = the batch program links here (GL thread) */
 int  gfx_lote_unidades(void);
 int  gfx_lote_carregar(const GfxLoteQuad *q, int n, unsigned versao);

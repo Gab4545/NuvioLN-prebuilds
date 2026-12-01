@@ -171,6 +171,62 @@ int main(void) {
   falhou |= comparar("group opacity 0.6 + player brightness 0.7", A, B);
   gfx_opacidade_grupo = 1.0f; gfx_osd_mult = 1.0f;
 
+  /* GPU subtitles: the mask pass. A 20x20 square's distance field (texel =
+   * pixel, spread 8, value 128 on the edge, + 127/8 per texel inside) drawn
+   * 1:1 with a 2 px border: red = fill coverage, green = border coverage. */
+  { const char *motivo = gfx_mascara_motivo();
+    printf("%s: mask pass available here (%s)\n", motivo ? "FAIL" : "PASS", motivo ? motivo : "derivatives, RGBA8");
+    falhou |= motivo != NULL;
+    if (!motivo) {
+      enum { SW = 36, SP = 8 };
+      unsigned char campo[SW * SW], px[4 * 64 * 64];
+      GLuint sdf, mtex, mfbo;
+      GfxMascaraQuad mq;
+      int x, y, k, ok = 1, limpar[4] = { 0, 0, 64, 64 };
+      for (y = 0; y < SW; y++) for (x = 0; x < SW; x++) {
+        float cx = x + 0.5f, cy = y + 0.5f;   /* square [8, 28) both ways */
+        float dx = fmaxf(8.0f - cx, cx - 28.0f), dy = fmaxf(8.0f - cy, cy - 28.0f), d;
+        d = (dx > 0 || dy > 0) ? hypotf(fmaxf(dx, 0), fmaxf(dy, 0)) : fmaxf(dx, dy);
+        if (d > SP) d = SP;
+        if (d < -SP) d = -SP;
+        campo[y * SW + x] = (unsigned char)lroundf(128.0f - d * 127.0f / SP);
+      }
+      glPixelStorei(GL_UNPACK_ALIGNMENT, 1);
+      glGenTextures(1, &sdf); glBindTexture(GL_TEXTURE_2D, sdf);
+      glTexImage2D(GL_TEXTURE_2D, 0, GL_ALPHA, SW, SW, 0, GL_ALPHA, GL_UNSIGNED_BYTE, campo);
+      glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
+      glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+      glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+      glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+      glPixelStorei(GL_UNPACK_ALIGNMENT, 4);
+      gfx_tex_esquecer(0);
+      assert(gfx_mascara_pagina(64, &mtex, &mfbo));
+      for (k = 0; k < 4; k++) {   /* the field's texels at page pixels 10.. */
+        mq.x[k] = 10.0f + ((k & 1) ? SW : 0); mq.y[k] = 10.0f + ((k & 2) ? SW : 0);
+        mq.u[k] = (k & 1) ? 1.0f : 0.0f; mq.v[k] = (k & 2) ? 1.0f : 0.0f;
+      }
+      mq.escala = 255.0f * SP / 127.0f; mq.borda = 2.0f; mq.s2f = 0.0f; mq.s2b = 0.0f; mq.pag = 0.0f;
+      assert(gfx_mascara_desenhar(mfbo, 64, limpar, 1, &mq, 1, &sdf, 1));
+      { GLint ant = 0; glGetIntegerv(GL_FRAMEBUFFER_BINDING, &ant);
+        glBindFramebuffer(GL_FRAMEBUFFER, mfbo); glReadPixels(0, 0, 64, 64, GL_RGBA, GL_UNSIGNED_BYTE, px);
+        glBindFramebuffer(GL_FRAMEBUFFER, (GLuint)ant); }
+      /* square on the page: [18, 38); border to [16, 40) */
+      for (y = 0; y < 64; y++) for (x = 0; x < 64; x++) {
+        int r = px[(y * 64 + x) * 4], g = px[(y * 64 + x) * 4 + 1];
+        int dentro = x >= 18 && x < 38 && y >= 18 && y < 38, borda = x >= 16 && x < 40 && y >= 16 && y < 40;
+        int longe = x < 15 || x >= 41 || y < 15 || y >= 41;
+        if ((x >= 19 && x < 37 && y >= 19 && y < 37 && r < 250) || (!dentro && (x < 17 || x >= 39 || y < 17 || y >= 39) && r > 5) ||
+            (borda && x >= 17 && x < 39 && y >= 17 && y < 39 && g < 250) || (longe && g > 5)) {
+          if (ok) printf("    mask pixel %d,%d: fill %d border %d\n", x, y, r, g);
+          ok = 0;
+        }
+      }
+      printf("%s: a square's distance field gives its fill and a 2 px border\n", ok ? "PASS" : "FAIL");
+      falhou |= !ok;
+      gfx_mascara_liberar(mtex, mfbo);
+      glDeleteTextures(1, &sdf);
+    } }
+
   gfx_encerrar();
   eglMakeCurrent(d, EGL_NO_SURFACE, EGL_NO_SURFACE, EGL_NO_CONTEXT);
   eglTerminate(d);

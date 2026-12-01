@@ -253,6 +253,8 @@ typedef struct {
   float esc;                  // the soft (blur) pass: its own pixels per layout unit; 0 = the frame's
   float subX, subY;           // fractional offset in this image's pixel space (rigid cache)
   int compart;                // 1 = `bitmap` is a shared buffer (ass_buf_*), else plain malloc
+  struct AssGpuRun *gpu;      // GPU subtitles: the run it is a window of (held); bitmap NULL then
+  int gx, gy, gmodo;          // its offset in the run mask, and which channel (GfxLoteQuad.modo)
 } AssCpuImage;
 
 /* SHARED BITMAPS (AP_REUSO, 01/12/2026). The worker copied every image of every
@@ -282,7 +284,9 @@ static void ass_buf_soltar(unsigned char *p) {
 }
 static unsigned long long ass_buf_chave(const unsigned char *p) { return ((const AssBufCab *)p - 1)->chave; }
 static void ass_buf_chave_definir(unsigned char *p, unsigned long long k) { ((AssBufCab *)p - 1)->chave = k; }
+static void ass_gpu_run_soltar(struct AssGpuRun *r);
 static void ass_img_soltar(AssCpuImage *im) {
+  if (im->gpu) { ass_gpu_run_soltar(im->gpu); im->gpu = NULL; }
   if (im->compart) ass_buf_soltar(im->bitmap); else free(im->bitmap);
   im->bitmap = NULL; im->compart = 0;
 }
@@ -954,6 +958,337 @@ static void ass_reuso_virar(void) {
     reusoHash[h] = i;
   }
 }
+/* ===== GPU SUBTITLES, worker side (Settings > Language and subtitles,
+ * 02/12/2026) ================================================================
+ * With libass's GPU shapes on (ass_nv_set_gpu_shapes, latched per track),
+ * runs of text and drawings with no or a small blur come without pixels: an
+ * ASS_NvGpuRun with each glyph's outline and matrix. Here each outline shape
+ * becomes a signed distance field ONCE (kept in assSdf, by the outline's
+ * content, its texel size and its spread) and every frame only the run's box,
+ * blur, border and per-glyph matrices go to the GL thread, which draws the
+ * run's fill/border mask on the GPU (gfx_mascara_*). A moving, scaling or
+ * rotating sign never rasterizes again on the CPU. */
+static double ass_ms_desde(const struct timespec *t0);
+/* GPU subtitles: what this TV's GL can do (GL thread, assrender_aplicar_invalidacao)
+ * and the choice for the current track (worker). */
+static int assGpuCapaz = -1;   /* __atomic: -1 not checked yet, 0 no, 1 yes */
+static char assGpuMotivo[96];
+static int assGpuLig;          /* __atomic: this track draws GPU runs */
+static const void *assGpuTrilha;
+static void ass_gpu_caches_limpar(void);
+/* A track is freed: the next one (maybe at the same address) decides again. */
+static void ass_gpu_trilha_fim(void) {
+  assGpuTrilha = NULL;
+#if ASS_NOVO && defined(ASS_NV_API_GPU)
+  ass_gpu_caches_limpar();
+#endif
+}
+#if ASS_NOVO && defined(ASS_NV_API_GPU)
+#define ASS_GPU_OK 1
+#else
+#define ASS_GPU_OK 0
+#endif
+typedef struct AssGpuSdf {
+  int ref;                    /* __atomic: the cache + every frame using it */
+  unsigned long long chave;
+  int w, h;
+  unsigned uso;               /* worker frame of the last use */
+  unsigned char *px;          /* w*h: 128 on the outline, more inside, 127/spread per texel */
+} AssGpuSdf;
+typedef struct {
+  float m[2][3];              /* outline units -> libass frame pixels */
+  float ox, oy, T;            /* outline coords of the field's (0,0) texel corner; outline units per texel */
+  float escala;               /* texels per unit of field value (255 * spread / 127) */
+  AssGpuSdf *sdf;
+} AssGpuGlifo;
+typedef struct AssGpuRun {
+  int ref;                    /* __atomic: the images of the frame that show it */
+  int left, top, w, h;        /* mask box, libass frame pixels */
+  float borda, s2f, s2b;
+  int flags, shx, shy;
+  int n;
+  AssGpuGlifo *g;
+  int mpag, mx, my;           /* GL thread: its mask page (-1 none) and place, this picture */
+} AssGpuRun;
+static void ass_gpu_sdf_soltar(AssGpuSdf *s) {
+  if (s && __atomic_sub_fetch(&s->ref, 1, __ATOMIC_ACQ_REL) == 0) { free(s->px); free(s); }
+}
+static void ass_gpu_run_soltar(AssGpuRun *r) {
+  int i;
+  if (!r || __atomic_sub_fetch(&r->ref, 1, __ATOMIC_ACQ_REL)) return;
+  for (i = 0; i < r->n; i++) ass_gpu_sdf_soltar(r->g[i].sdf);
+  free(r->g); free(r);
+}
+/* [ass] 10s gpu (worker): fields made, their ms, runs and glyphs sent. */
+static long gpuSdfFeitos, gpuRuns, gpuGlifos, gpuSdfBytes;
+static double gpuSdfMs;
+
+#if ASS_GPU_OK
+/* --- the field of one outline -------------------------------------------- */
+typedef struct { float x0, y0, x1, y1; } AssSeg;
+static AssSeg *sdfSeg; static int sdfSegN, sdfSegCap;
+static void sdf_seg(float x0, float y0, float x1, float y1) {
+  if (sdfSegN == sdfSegCap) {
+    int nc = sdfSegCap ? sdfSegCap * 2 : 1024;
+    AssSeg *ns = (AssSeg *)realloc(sdfSeg, (size_t)nc * sizeof *ns);
+    if (!ns) return;
+    sdfSeg = ns; sdfSegCap = nc;
+  }
+  sdfSeg[sdfSegN].x0 = x0; sdfSeg[sdfSegN].y0 = y0; sdfSeg[sdfSegN].x1 = x1; sdfSeg[sdfSegN].y1 = y1;
+  sdfSegN++;
+}
+/* Outline (26.6 units) to line segments in texel space; curves split by length. */
+static void sdf_achatar(const ASS_NvOutline *o, float ox, float oy, float T) {
+  const int32_t *pt = o->points;
+  size_t i, ini = 0, cur = 0;
+#define SDF_X(k) (((float)pt[2 * (k)] - ox) / T)
+#define SDF_Y(k) (((float)pt[2 * (k) + 1] - oy) / T)
+  for (i = 0; i < o->n_segments; i++) {
+    int ord = o->segments[i] & 3;
+    size_t a = cur, e;
+    cur += (size_t)ord;
+    e = cur;
+    if (o->segments[i] & 4) { e = ini; ini = cur; }
+    if (cur > o->n_points || (e != ini && e >= o->n_points && !(o->segments[i] & 4))) return;
+    if (ord == 1) sdf_seg(SDF_X(a), SDF_Y(a), SDF_X(e), SDF_Y(e));
+    else if (ord == 2 || ord == 3) {
+      float px[4], py[4], len = 0.0f, lx, ly;
+      int k, n, np = ord + 1;
+      for (k = 0; k < ord; k++) { px[k] = SDF_X(a + (size_t)k); py[k] = SDF_Y(a + (size_t)k); }
+      px[ord] = SDF_X(e); py[ord] = SDF_Y(e);
+      for (k = 1; k < np; k++) len += hypotf(px[k] - px[k - 1], py[k] - py[k - 1]);
+      n = 1 + (int)(len / 2.0f); if (n > 32) n = 32;
+      lx = px[0]; ly = py[0];
+      for (k = 1; k <= n; k++) {
+        float t = (float)k / (float)n, u = 1.0f - t, x, y;
+        if (ord == 2) { x = u * u * px[0] + 2 * u * t * px[1] + t * t * px[2]; y = u * u * py[0] + 2 * u * t * py[1] + t * t * py[2]; }
+        else { x = u * u * u * px[0] + 3 * u * u * t * px[1] + 3 * u * t * t * px[2] + t * t * t * px[3];
+               y = u * u * u * py[0] + 3 * u * u * t * py[1] + 3 * u * t * t * py[2] + t * t * t * py[3]; }
+        sdf_seg(lx, ly, x, y); lx = x; ly = y;
+      }
+    }
+  }
+#undef SDF_X
+#undef SDF_Y
+}
+typedef struct { float x; int d; } SdfCruz;
+static int sdf_cruz_cmp(const void *a, const void *b) {
+  float x = ((const SdfCruz *)a)->x, y = ((const SdfCruz *)b)->x;
+  return x < y ? -1 : x > y;
+}
+static float *sdfD2; static size_t sdfD2Cap;
+static SdfCruz *sdfCz; static int sdfCzCap;
+/* The field: nonzero winding for the sign (scanline at texel centres), the
+ * distance to the nearest segment within `spread` texels. NULL = no memory. */
+static unsigned char *sdf_fazer(const ASS_NvGpuGlyph *g, float ox, float oy, float T, int spread, int w, int h) {
+  unsigned char *px;
+  int i, j, s, k;
+  float lim = (float)(spread + 1);
+  sdfSegN = 0;
+  sdf_achatar(&g->outline[0], ox, oy, T);
+  sdf_achatar(&g->outline[1], ox, oy, T);
+  if ((size_t)w * (size_t)h > sdfD2Cap) {
+    float *nd = (float *)realloc(sdfD2, (size_t)w * (size_t)h * sizeof *nd);
+    if (!nd) return NULL;
+    sdfD2 = nd; sdfD2Cap = (size_t)w * (size_t)h;
+  }
+  px = (unsigned char *)malloc((size_t)w * (size_t)h);
+  if (!px) return NULL;
+  for (i = 0; i < w * h; i++) sdfD2[i] = lim * lim;
+  for (s = 0; s < sdfSegN; s++) {
+    const AssSeg *q = &sdfSeg[s];
+    float dx = q->x1 - q->x0, dy = q->y1 - q->y0, l2 = dx * dx + dy * dy;
+    int xa = (int)floorf(fminf(q->x0, q->x1) - lim), xb = (int)ceilf(fmaxf(q->x0, q->x1) + lim);
+    int ya = (int)floorf(fminf(q->y0, q->y1) - lim), yb = (int)ceilf(fmaxf(q->y0, q->y1) + lim);
+    if (xa < 0) xa = 0;
+    if (ya < 0) ya = 0;
+    if (xb > w) xb = w;
+    if (yb > h) yb = h;
+    for (j = ya; j < yb; j++) {
+      float cy = (float)j + 0.5f - q->y0;
+      float *linha = sdfD2 + (size_t)j * (size_t)w;
+      for (i = xa; i < xb; i++) {
+        float cx = (float)i + 0.5f - q->x0, t = l2 > 0.0f ? (cx * dx + cy * dy) / l2 : 0.0f, ex, ey, d2;
+        t = t < 0.0f ? 0.0f : t > 1.0f ? 1.0f : t;
+        ex = cx - t * dx; ey = cy - t * dy; d2 = ex * ex + ey * ey;
+        if (d2 < linha[i]) linha[i] = d2;
+      }
+    }
+  }
+  if (sdfSegN > sdfCzCap) {
+    SdfCruz *nc = (SdfCruz *)realloc(sdfCz, (size_t)sdfSegN * sizeof *nc);
+    if (!nc) { free(px); return NULL; }
+    sdfCz = nc; sdfCzCap = sdfSegN;
+  }
+  for (j = 0; j < h; j++) {
+    float yc = (float)j + 0.5f;
+    int nc = 0, wind = 0;
+    for (s = 0; s < sdfSegN; s++) {
+      const AssSeg *q = &sdfSeg[s];
+      int d = (q->y0 <= yc && q->y1 > yc) ? 1 : (q->y1 <= yc && q->y0 > yc) ? -1 : 0;
+      if (!d) continue;
+      sdfCz[nc].x = q->x0 + (yc - q->y0) * (q->x1 - q->x0) / (q->y1 - q->y0);
+      sdfCz[nc].d = d; nc++;
+    }
+    if (nc > 1) qsort(sdfCz, (size_t)nc, sizeof *sdfCz, sdf_cruz_cmp);
+    for (i = 0, k = 0; i < w; i++) {
+      float xc = (float)i + 0.5f, dist;
+      int v;
+      while (k < nc && sdfCz[k].x < xc) wind += sdfCz[k++].d;
+      dist = sqrtf(sdfD2[(size_t)j * (size_t)w + (size_t)i]);
+      if (dist > (float)spread) dist = (float)spread;
+      v = (int)lroundf(128.0f + (wind ? dist : -dist) * 127.0f / (float)spread);
+      px[(size_t)j * (size_t)w + (size_t)i] = (unsigned char)(v < 0 ? 0 : v > 255 ? 255 : v);
+    }
+  }
+  return px;
+}
+
+/* --- caches (worker only) -------------------------------------------------- */
+#define ASS_SDF_CAP 4096
+#define ASS_SDF_BYTES (6u * 1024u * 1024u)
+static AssGpuSdf **assSdf; static int assSdfN; static size_t assSdfBytes; static unsigned assGpuQuadro;
+typedef struct { const void *ptr; size_t np, ns; int32_t p0, pl; unsigned long long h; } AssForma;
+#define ASS_FORMA_CAP 8192
+static AssForma *assForma;
+static void ass_gpu_caches_limpar(void) {
+  int i;
+  if (assSdf) for (i = 0; i < ASS_SDF_CAP; i++) if (assSdf[i]) { ass_gpu_sdf_soltar(assSdf[i]); assSdf[i] = NULL; }
+  assSdfN = 0; assSdfBytes = 0;
+  if (assForma) memset(assForma, 0, ASS_FORMA_CAP * sizeof *assForma);
+}
+/* The outline's content hash, kept per libass cache entry (checked by its
+ * size and two points, so a reused address of another outline never matches). */
+static unsigned long long ass_forma_hash(const ASS_NvGpuGlyph *g) {
+  const ASS_NvOutline *o0 = &g->outline[0];
+  int32_t p0 = o0->n_points ? o0->points[0] ^ (o0->points[1] << 7) : 0;
+  int32_t pl = o0->n_points ? o0->points[2 * o0->n_points - 2] ^ (o0->points[2 * o0->n_points - 1] << 7) : 0;
+  size_t np = o0->n_points + g->outline[1].n_points * 65536u, ns = o0->n_segments + g->outline[1].n_segments * 65536u;
+  unsigned i = (unsigned)(((uintptr_t)g->shape >> 4) * 2654435761u) & (ASS_FORMA_CAP - 1);
+  unsigned long long h = 1469598103934665603ULL;
+  int k;
+  if (!assForma && !(assForma = (AssForma *)calloc(ASS_FORMA_CAP, sizeof *assForma))) return 0;
+  if (assForma[i].ptr == g->shape && assForma[i].np == np && assForma[i].ns == ns && assForma[i].p0 == p0 && assForma[i].pl == pl)
+    return assForma[i].h;
+  for (k = 0; k < 2; k++) {
+    const ASS_NvOutline *o = &g->outline[k];
+    size_t j;
+    for (j = 0; j < 2 * o->n_points; j++) { h ^= (unsigned)o->points[j]; h *= 1099511628211ULL; }
+    for (j = 0; j < o->n_segments; j++) { h ^= (unsigned char)o->segments[j]; h *= 1099511628211ULL; }
+    h ^= 0xA5u + (unsigned)k; h *= 1099511628211ULL;
+  }
+  h ^= h >> 29; if (!h) h = 1;
+  assForma[i].ptr = g->shape; assForma[i].np = np; assForma[i].ns = ns; assForma[i].p0 = p0; assForma[i].pl = pl; assForma[i].h = h;
+  return h;
+}
+/* Unused fields go when the cache passes its size. */
+static void ass_sdf_podar(void) {
+  int i;
+  if (assSdfBytes <= ASS_SDF_BYTES) return;
+  for (i = 0; i < ASS_SDF_CAP && assSdfBytes > ASS_SDF_BYTES * 3 / 4; i++) {
+    AssGpuSdf *s = assSdf[i];
+    if (!s || __atomic_load_n(&s->ref, __ATOMIC_ACQUIRE) > 1 || assGpuQuadro - s->uso < 24) continue;
+    assSdfBytes -= (size_t)s->w * (size_t)s->h; assSdfN--;
+    assSdf[i] = NULL; ass_gpu_sdf_soltar(s);
+  }
+}
+static AssGpuSdf *ass_sdf_obter(unsigned long long chave, const ASS_NvGpuGlyph *g, float ox, float oy, float T,
+                                int spread, int w, int h) {
+  unsigned i0 = (unsigned)(chave ^ (chave >> 32)) & (ASS_SDF_CAP - 1), i, livre = ASS_SDF_CAP;
+  AssGpuSdf *s;
+  struct timespec a;
+  if (!assSdf && !(assSdf = (AssGpuSdf **)calloc(ASS_SDF_CAP, sizeof *assSdf))) return NULL;
+  for (i = 0; i < 16; i++) {
+    unsigned k = (i0 + i) & (ASS_SDF_CAP - 1);
+    if (assSdf[k] && assSdf[k]->chave == chave && assSdf[k]->w == w && assSdf[k]->h == h) {
+      assSdf[k]->uso = assGpuQuadro;
+      __atomic_add_fetch(&assSdf[k]->ref, 1, __ATOMIC_RELAXED);
+      return assSdf[k];
+    }
+    if (!assSdf[k] && livre == ASS_SDF_CAP) livre = k;
+  }
+  clock_gettime(CLOCK_MONOTONIC, &a);
+  s = (AssGpuSdf *)calloc(1, sizeof *s);
+  if (!s) return NULL;
+  s->px = sdf_fazer(g, ox, oy, T, spread, w, h);
+  if (!s->px) { free(s); return NULL; }
+  s->chave = chave; s->w = w; s->h = h; s->uso = assGpuQuadro; s->ref = 1;
+  gpuSdfFeitos++; gpuSdfMs += ass_ms_desde(&a); gpuSdfBytes += (long)w * h;
+  if (livre == ASS_SDF_CAP) {   /* the probe window is full: the oldest unused one there goes */
+    unsigned velho = ASS_SDF_CAP;
+    for (i = 0; i < 16; i++) {
+      unsigned k = (i0 + i) & (ASS_SDF_CAP - 1);
+      if (__atomic_load_n(&assSdf[k]->ref, __ATOMIC_ACQUIRE) > 1) continue;
+      if (velho == ASS_SDF_CAP || (int)(assSdf[k]->uso - assSdf[velho]->uso) < 0) velho = k;
+    }
+    if (velho != ASS_SDF_CAP) {
+      assSdfBytes -= (size_t)assSdf[velho]->w * (size_t)assSdf[velho]->h; assSdfN--;
+      ass_gpu_sdf_soltar(assSdf[velho]); assSdf[velho] = NULL; livre = velho;
+    }
+  }
+  if (livre != ASS_SDF_CAP) {
+    assSdf[livre] = s; s->ref++;   /* the cache's own reference */
+    assSdfN++; assSdfBytes += (size_t)w * (size_t)h;
+    ass_sdf_podar();
+  }
+  return s;
+}
+
+/* --- a run of this frame ---------------------------------------------------- */
+#define ASS_GPU_RUNS_QUADRO 64
+static struct { const ASS_NvGpuRun *de; AssGpuRun *para; } assGpuQ[ASS_GPU_RUNS_QUADRO];
+static int assGpuQN;
+static void ass_gpu_quadro_comecar(void) { assGpuQN = 0; assGpuQuadro++; }
+static AssGpuRun *ass_gpu_run_de(const ASS_NvGpuRun *gr) {
+  AssGpuRun *r;
+  int i;
+  for (i = 0; i < assGpuQN; i++)
+    if (assGpuQ[i].de == gr) { __atomic_add_fetch(&assGpuQ[i].para->ref, 1, __ATOMIC_RELAXED); return assGpuQ[i].para; }
+  r = (AssGpuRun *)calloc(1, sizeof *r);
+  if (!r) return NULL;
+  r->g = (AssGpuGlifo *)calloc((size_t)(gr->n_glyphs > 0 ? gr->n_glyphs : 1), sizeof *r->g);
+  if (!r->g) { free(r); return NULL; }
+  r->ref = 1;   /* the caller's (each image holds one) */
+  r->left = gr->left; r->top = gr->top; r->w = gr->w; r->h = gr->h;
+  r->borda = (float)gr->border; r->s2f = (float)gr->sigma2_fill; r->s2b = (float)gr->sigma2_border;
+  r->flags = gr->flags; r->shx = gr->shadow_x; r->shy = gr->shadow_y;
+  for (i = 0; i < gr->n_glyphs; i++) {
+    const ASS_NvGpuGlyph *g = &gr->glyphs[i];
+    double a = g->m[0][0], b = g->m[0][1], c = g->m[1][0], d = g->m[1][1];
+    double q = (a * a + b * b + c * c + d * d) * 0.5, p = (a * a + b * b - c * c - d * d) * 0.5, r2 = a * c + b * d;
+    double sMax = sqrt(q + sqrt(p * p + r2 * r2)), sMin = sMax > 0 ? fabs(a * d - b * c) / sMax : 0;
+    double cw = (double)g->cbox[2] - g->cbox[0], ch = (double)g->cbox[3] - g->cbox[1], T, need;
+    int lg, spread, w, h;
+    unsigned long long hs, chave;
+    AssGpuGlifo *o = &r->g[r->n];
+    if (!(sMax > 1e-7) || !(sMin > 1e-9) || cw < 0 || ch < 0) continue;
+    /* A texel of at most half a screen pixel (thin strokes keep their shape),
+     * the field at most 256 texels across. */
+    lg = (int)ceil(log2(0.5 / sMax));
+    if (lg < -4) lg = -4;
+    while (ldexp(1.0, lg) * 256.0 < (cw > ch ? cw : ch)) lg++;
+    T = ldexp(1.0, lg);
+    need = gr->border + 3.0 * sqrt(gr->sigma2_border > gr->sigma2_fill ? gr->sigma2_border : gr->sigma2_fill) + 1.5;
+    spread = (int)ceil(need / (T * sMin)) + 1;
+    spread = spread < 3 ? 3 : spread > 24 ? 24 : (spread + 1) & ~1;
+    w = (int)ceil(cw / T) + 2 * spread + 1; h = (int)ceil(ch / T) + 2 * spread + 1;
+    if (w > 512 || h > 512) continue;
+    hs = ass_forma_hash(g);
+    chave = hs ^ ((unsigned long long)(unsigned)(lg + 64) * 0x9E3779B97F4A7C15ULL) ^ ((unsigned long long)(unsigned)spread << 40);
+    if (!chave) chave = 1;
+    o->ox = (float)(g->cbox[0] - spread * T); o->oy = (float)(g->cbox[1] - spread * T); o->T = (float)T;
+    o->escala = 255.0f * (float)spread / 127.0f;
+    o->sdf = ass_sdf_obter(chave, g, o->ox, o->oy, o->T, spread, w, h);
+    if (!o->sdf) continue;
+    { int x, y; for (y = 0; y < 2; y++) for (x = 0; x < 3; x++) o->m[y][x] = (float)g->m[y][x]; }
+    r->n++;
+  }
+  gpuRuns++; gpuGlifos += r->n;
+  if (assGpuQN < ASS_GPU_RUNS_QUADRO) { assGpuQ[assGpuQN].de = gr; assGpuQ[assGpuQN].para = r; assGpuQN++; }
+  return r;
+}
+#endif /* ASS_GPU_OK */
+
 /* `dst` gets the picture of `im`: the last frame's buffer when libass says it
  * is the same one, else a copy. hashear: the texture key now (else later, in
  * ass_frame_chaves). 0 = no memory. */
@@ -961,6 +1296,24 @@ static int ass_img_encher(AssCpuImage *dst, const ASS_Image *im, int hashear) {
   size_t bytes = (size_t)im->w * (size_t)im->h;
   unsigned char *b;
   int y;
+#if ASS_GPU_OK
+  /* GPU subtitles: a window of its run's mask, no pixels (never read them). */
+  { const ASS_NvGpuRun *gr = ass_nv_image_gpu(im);
+    if (gr) {
+      ptrdiff_t off = im->bitmap - gr->base;
+      AssGpuRun *r = ass_gpu_run_de(gr);
+      if (!r || gr->w <= 0) return 0;
+      dst->gpu = r; dst->bitmap = NULL; dst->compart = 0; dst->chave = 0;
+      dst->gx = (int)(off % gr->w); dst->gy = (int)(off / gr->w);
+      if (im->type == IMAGE_TYPE_CHARACTER) dst->gmodo = 1;
+      else if (im->type == IMAGE_TYPE_OUTLINE) dst->gmodo = (gr->flags & ASS_NV_GPU_FILL_IN_BORDER) ? 2 : 3;
+      else {   /* the shadow: a copy of the border (fixed unless the fill shows in it) or of the fill */
+        dst->gmodo = !(gr->flags & ASS_NV_GPU_BORDER) ? 1 : (gr->flags & ASS_NV_GPU_FILL_IN_SHADOW) ? 2 : 3;
+        dst->subX = (float)(gr->shadow_x & 63) / 64.0f; dst->subY = (float)(gr->shadow_y & 63) / 64.0f;
+      }
+      return 1;
+    } }
+#endif
 #if ASS_REUSO_OK
   unsigned long long id = 0;
   if (assperf_get(AP_REUSO)) {
@@ -1008,6 +1361,9 @@ static int ass_frame_copiar2(ASS_Image *a, ASS_Image *b, float escB, AssCpuFrame
   size_t total = 0;
   memset(out, 0, sizeof *out);
   ass_reuso_comecar();
+#if ASS_GPU_OK
+  ass_gpu_quadro_comecar();
+#endif
   for (p = a; p; p = p->next) {
     if (p->bitmap && p->w > 0 && p->h > 0 && p->stride >= p->w) n++;
     if (n > 4096) return 0;
@@ -1048,6 +1404,7 @@ static int ass_frame_copiar2(ASS_Image *a, ASS_Image *b, float escB, AssCpuFrame
     dst->w = im->w; dst->h = im->h; dst->stride = im->w;
     dst->type = im->type; dst->color = im->color;
     dst->esc = doB ? escB : 0.0f;
+    if (dst->gpu) bytes = 0;   /* GPU subtitles: geometry only */
     total += bytes; i++;
   }
   out->count = i; out->bytes = total;
@@ -1641,6 +1998,27 @@ static void ass_aplicar_assperf_locked(void) {
 #endif
     } }
 #endif
+#if ASS_GPU_OK
+  /* GPU subtitles (Settings > Language and subtitles, AP_GPU): decided ONCE
+   * per track (owner 02/12/2026: no GPU/CPU switching mid-file), from the
+   * setting and what the GL thread found (assGpuCapaz, assGpuMotivo). */
+  if (assTrack != assGpuTrilha) {
+    int quer = assperf_get(AP_GPU), capaz = __atomic_load_n(&assGpuCapaz, __ATOMIC_ACQUIRE), lig;
+    assGpuTrilha = assTrack;
+    lig = quer && capaz == 1;
+    if (lig != __atomic_load_n(&assGpuLig, __ATOMIC_ACQUIRE)) assTrackStyleVer++;
+    __atomic_store_n(&assGpuLig, lig, __ATOMIC_RELEASE);
+    ass_nv_set_gpu_shapes(assRenderer, lig);
+#if ASS_DIVIDIR
+    if (assRendererB) ass_nv_set_gpu_shapes(assRendererB, lig);
+#endif
+    { const char *por = !quer ? "setting off" : capaz == 1 ? "setting on" :
+                        capaz < 0 ? "setting on, GL check not done yet" : assGpuMotivo;
+      printf("[ass] gpu subtitles: %s for this track (%s)%s\n", lig ? "GPU" : "CPU", por,
+             quer && !lig ? ": stays on the CPU" : ""); }
+    fflush(stdout);
+  }
+#endif
 }
 
 /* ===== EVENT TIME INDEX (22/11/2026) =========================================
@@ -1897,8 +2275,98 @@ static long long ass_idx_prox(long long t) {
   return i < idxN ? idxIni[i] : LLONG_MAX;
 }
 static int ass_int_cmp(const void *a, const void *b) { int x = *(const int *)a, y = *(const int *)b; return x - y; }
-/* Events with Start <= ate and End > t, in track order (as the old walk). */
+/* KEEP THE LINE SET BETWEEN FRAMES (02/12/2026). Fate OP on the S95C: `scan`
+ * 4.6-6.3 ms a frame (log 7), two walks of every line starting in t-2 s..t+1 s
+ * plus a qsort each, every frame. Each caller (window width ate - t) keeps
+ * its last list; while the track and the index are unchanged and time moves
+ * forward a little, the next list is the last one minus the lines that ended
+ * plus the lines that started since (merged in track order). Any change of
+ * the track (an embedded batch, a prune) or a jump: the full walk. */
+#define ASS_CAND_SLOTS 2
+static struct {
+  int *v; int n, cap;
+  long long t, ate, largura;
+  const ASS_Track *trk; const ASS_Event *evs; int idxN; unsigned mut; int valido;
+} assCand[ASS_CAND_SLOTS];
+static long candIncr, candCheio;   /* [ass] cost line */
+static int ass_idx_candidatos_cheio(long long t, long long ate, const int **out);
 static int ass_idx_candidatos(long long t, long long ate, const int **out) {
+  int s, i, nVelho, nNovo = 0, a, b, k = 0, *novo;
+  const ASS_Event *ev = assTrack->events;
+  unsigned mut = __atomic_load_n(&assTrackMut, __ATOMIC_ACQUIRE);
+  for (s = 0; s < ASS_CAND_SLOTS; s++)
+    if (assCand[s].valido && assCand[s].largura == ate - t) break;
+  if (s == ASS_CAND_SLOTS) {   /* a new width: the slot used least recently (here: the first free or 1) */
+    for (s = 0; s < ASS_CAND_SLOTS && assCand[s].valido; s++) {}
+    if (s == ASS_CAND_SLOTS) s = ASS_CAND_SLOTS - 1;
+  }
+  if (!(assCand[s].valido && assCand[s].largura == ate - t && assCand[s].trk == assTrack &&
+        assCand[s].evs == ev && assCand[s].idxN == idxN && assCand[s].mut == mut &&
+        t >= assCand[s].t && ate >= assCand[s].ate && t - assCand[s].t <= 2000)) {
+    int n = ass_idx_candidatos_cheio(t, ate, out);
+    if (n < 0) { assCand[s].valido = 0; return n; }
+    if (n > assCand[s].cap) {
+      int *nv = (int *)realloc(assCand[s].v, (size_t)(n + 64) * sizeof *nv);
+      if (!nv) { assCand[s].valido = 0; return n; }
+      assCand[s].v = nv; assCand[s].cap = n + 64;
+    }
+    memcpy(assCand[s].v, *out, (size_t)n * sizeof *assCand[s].v);
+    assCand[s].n = n; assCand[s].t = t; assCand[s].ate = ate; assCand[s].largura = ate - t;
+    assCand[s].trk = assTrack; assCand[s].evs = ev; assCand[s].idxN = idxN; assCand[s].mut = mut;
+    assCand[s].valido = 1;
+    candCheio++;
+    return n;
+  }
+  /* Lines that started in (old ate, ate], sorted, then merged with the old list minus the ended ones. */
+  a = ass_idx_lb(assCand[s].ate + 1);
+  b = ass_idx_lb(ate + 1);
+  if (b < a) b = a;
+  if (!ass_idx_cresce(&idxCand, &idxCandCap, (b - a) + idxLongoN + assCand[s].n + 1)) { assCand[s].valido = 0; *out = NULL; return -1; }
+  novo = idxCand + assCand[s].n;   /* the new ones go after room for the merge */
+  for (i = a; i < b; i++) {
+    const ASS_Event *e = &ev[idxOrd[i]];
+    if (e->Duration > ASS_IDX_CURTO) continue;
+    if (e->Start + e->Duration > t) novo[nNovo++] = idxOrd[i];
+  }
+  for (i = 0; i < idxLongoN; i++) {
+    const ASS_Event *e = &ev[idxLongo[i]];
+    if (e->Start > assCand[s].ate && e->Start <= ate && e->Start + e->Duration > t) novo[nNovo++] = idxLongo[i];
+  }
+  if (nNovo > 1) qsort(novo, (size_t)nNovo, sizeof *novo, ass_int_cmp);
+  nVelho = 0;
+  for (i = 0; i < assCand[s].n; i++) {   /* the old list, ended lines out (in place, in order) */
+    const ASS_Event *e = &ev[assCand[s].v[i]];
+    if (e->Start + e->Duration > t) assCand[s].v[nVelho++] = assCand[s].v[i];
+  }
+  { int x = 0, y = 0;   /* merge into idxCand: the new ones sit after the old count, never overrun */
+    int *dst = idxCand;
+    int *tmp = assCand[s].v;
+    if (nVelho + nNovo > assCand[s].cap) {
+      int *nv = (int *)realloc(assCand[s].v, (size_t)(nVelho + nNovo + 64) * sizeof *nv);
+      if (!nv) { assCand[s].valido = 0; *out = NULL; return -1; }
+      assCand[s].v = tmp = nv; assCand[s].cap = nVelho + nNovo + 64;
+    }
+    /* novo lives at idxCand + old n >= nVelho: writing dst[k] with k < x + y never reaches novo[y]
+     * while k <= nVelho + y - 1 < old n + y. */
+    while (x < nVelho || y < nNovo) {
+      int v = (y >= nNovo || (x < nVelho && tmp[x] < novo[y])) ? tmp[x++] : novo[y++];
+      dst[k++] = v;
+    }
+    memcpy(assCand[s].v, dst, (size_t)k * sizeof *dst); }
+  assCand[s].n = k; assCand[s].t = t; assCand[s].ate = ate;
+  candIncr++;
+#ifdef ASS_CAND_VERIFY   /* PC harness: the carried list == the full walk */
+  { const int *f = NULL; int nf = ass_idx_candidatos_cheio(t, ate, &f);
+    if (nf != k || memcmp(f, assCand[s].v, (size_t)k * sizeof *f)) {
+      static long ruins; if (ruins++ < 5) printf("[ass] CAND MISMATCH t=%lld ate=%lld carried %d full %d\n", t, ate, k, nf);
+    }
+    memcpy(idxCand, assCand[s].v, (size_t)k * sizeof *idxCand); }
+#endif
+  *out = idxCand;
+  return k;
+}
+/* Events with Start <= ate and End > t, in track order (as the old walk). */
+static int ass_idx_candidatos_cheio(long long t, long long ate, const int **out) {
   int i, n = 0, a, b;
   const ASS_Event *ev = assTrack->events;
   a = ass_idx_lb(t - idxCurtoMax);
@@ -1943,6 +2411,9 @@ static void ass_b_criar_locked(void) {
 #endif
 #ifdef ASS_NV_API_EDGES
   ass_nv_set_edges(assRendererB, assperf_get(AP_ARESTAS));
+#endif
+#if ASS_GPU_OK
+  ass_nv_set_gpu_shapes(assRendererB, __atomic_load_n(&assGpuLig, __ATOMIC_ACQUIRE));
 #endif
   layBW = layBH = 0;
   printf("[ass] custom auto: second renderer (soft pass) created\n");
@@ -3204,7 +3675,8 @@ static void *ass_worker_loop(void *unused) {
       if (ass_estilo_autor_locked()) ass_marcar_sinais_locked(generation, t);
       cu[CU_SCAN] += ass_ms_desde(&cuT);
 #endif
-      int useRigid = ASS_NOVO && !__atomic_load_n(&assTextoSimples, __ATOMIC_ACQUIRE);
+      /* GPU subtitles: the rigid layers are cached bitmaps; a GPU track has none. */
+      int useRigid = ASS_NOVO && !__atomic_load_n(&assTextoSimples, __ATOMIC_ACQUIRE) && !__atomic_load_n(&assGpuLig, __ATOMIC_ACQUIRE);
       long long prox = LLONG_MAX, inicioMax = -1;
       int nIni = 0, nIniC = 0, nImg = 0, snapOk = 0;
       long chars = 0, charsC = 0;
@@ -3885,8 +4357,10 @@ static void ass_at_guardar(unsigned long long k, int w, int h, int pag, int x, i
   assAtTab[j].pag = (short)pag; assAtTab[j].ger = assAt[pag].ger;
   assAtUsadas++;
 }
+static void ass_masc_liberar(void);
 static void ass_at_liberar(void) {
   int i;
+  ass_masc_liberar();   /* GPU subtitles: the mask pages go with the atlas */
   for (i = 0; i < assAtN; i++) {
     if (assAt[i].tex) { gfx_tex_esquecer(assAt[i].tex); glDeleteTextures(1, &assAt[i].tex); }
     free(assAt[i].prat);
@@ -3998,6 +4472,11 @@ __attribute__((weak)) int gfx_lote_carregar(const GfxLoteQuad *q, int n, unsigne
 __attribute__((weak)) int gfx_lote_unidades(void) { return 1; }
 __attribute__((weak)) void gfx_lote_desenhar(const GLuint *tex, int nTex, int primeiro, int n) { (void)tex; (void)nTex; (void)primeiro; (void)n; }
 __attribute__((weak)) long gfx_lote_chamadas, gfx_lote_quads, gfx_lote_envios;
+__attribute__((weak)) const char *gfx_mascara_motivo(void) { return "no GPU mask pass in this build"; }
+__attribute__((weak)) int gfx_mascara_pagina(int lado, GLuint *tex, GLuint *fbo) { (void)lado; *tex = *fbo = 0; return 0; }
+__attribute__((weak)) void gfx_mascara_liberar(GLuint tex, GLuint fbo) { (void)tex; (void)fbo; }
+__attribute__((weak)) int gfx_mascara_desenhar(GLuint fbo, int lado, const int *limpar, int nLimpar, const GfxMascaraQuad *q, int n, const GLuint *sdfTex, int nTex) {
+  (void)fbo; (void)lado; (void)limpar; (void)nLimpar; (void)q; (void)n; (void)sdfTex; (void)nTex; return 0; }
 static int assAtFalhou, assMainAtlas;
 /* AP_ATLAS (Style row, live) and what this GL context can do. Fio GL. */
 static int ass_at_usar(void) {
@@ -4006,7 +4485,8 @@ static int ass_at_usar(void) {
     assAtFalhou = 1;
     printf("[ass] atlas off: the batched draw program did not link here\n");
   }
-  quer = !assAtFalhou && assperf_get(AP_ATLAS) && ass_at_lado_ok();
+  /* A GPU track draws only through the atlas: on whatever the Style row says. */
+  quer = !assAtFalhou && (assperf_get(AP_ATLAS) || __atomic_load_n(&assGpuLig, __ATOMIC_ACQUIRE)) && ass_at_lado_ok();
   if (quer != assAtLigado) {
     if (!quer && assAtLigado > 0) ass_at_liberar();
     if (quer) {   /* the flattened pictures' RGBA ring (up to 3 x 8 MB at 1080p) is not needed any more */
@@ -4027,37 +4507,28 @@ static int ass_cmp_alt_desc(const void *a, const void *b) {
   const int *x = (const int *)a, *y = (const int *)b;
   return y[1] != x[1] ? y[1] - x[1] : x[0] - y[0];
 }
-/* Places the images of assMain in the atlas (uploads the new ones). Returns
- * how many went per image (assMainPag -1). Fio GL. */
-static int ass_at_enviar(void) {
-  int i, n = assMain.count, nNovas = 0, fora = 0, ultima = assAtEscrita;
+/* Places `n` images in the atlas (uploads the new ones): pag[i] = page or -1,
+ * uv[i*4..] = its texture window. Returns how many have no page. Fio GL. */
+static int ass_at_colocar(AssCpuImage *const *lst, int n, short *pag, float *uv) {
+  int i, nNovas = 0, fora = 0, ultima = assAtEscrita;
   int *novas;
   long vivo[ASS_AT_PAGINAS];
   memset(vivo, 0, sizeof vivo);
-  if (n > assMainAtCap) {
-    short *np = (short *)realloc(assMainPag, (size_t)n * sizeof *np);
-    float *nu;
-    if (!np) return -1;
-    assMainPag = np;
-    nu = (float *)realloc(assMainUv, (size_t)n * 4u * sizeof *nu);
-    if (!nu) return -1;
-    assMainUv = nu; assMainAtCap = n;
-  }
   novas = (int *)malloc((size_t)(n ? n : 1) * 2u * sizeof *novas);
   if (!novas) return -1;
   /* 1. What is already there: those pages stay this frame. */
   for (i = 0; i < n; i++) {
-    AssCpuImage *im = &assMain.images[i];
+    AssCpuImage *im = lst[i];
     AssAtEnt *e;
-    assMainPag[i] = -1;
+    pag[i] = -1;
     if (im->rgba || !im->bitmap || im->w <= 0 || im->h <= 0) continue;
     if (im->w + 2 > ASS_AT_LADO || ass_at_alt(im->h) > ASS_AT_LADO) { atGrandes++; continue; }
     if (!im->chave) im->chave = ass_chave_bitmap(im->bitmap, im->w, im->h, 0u);
     e = ass_at_achar(im->chave, im->w, im->h);
     if (e) {
-      assMainPag[i] = e->pag;
-      assMainUv[i * 4 + 0] = (float)e->x / ASS_AT_LADO; assMainUv[i * 4 + 1] = (float)e->y / ASS_AT_LADO;
-      assMainUv[i * 4 + 2] = (float)(e->x + im->w) / ASS_AT_LADO; assMainUv[i * 4 + 3] = (float)(e->y + im->h) / ASS_AT_LADO;
+      pag[i] = e->pag;
+      uv[i * 4 + 0] = (float)e->x / ASS_AT_LADO; uv[i * 4 + 1] = (float)e->y / ASS_AT_LADO;
+      uv[i * 4 + 2] = (float)(e->x + im->w) / ASS_AT_LADO; uv[i * 4 + 3] = (float)(e->y + im->h) / ASS_AT_LADO;
       assAt[e->pag].fixa = assGlQuadro;
       vivo[e->pag] += (long)(im->w + 2) * ass_at_alt(im->h);
       atAcertos++;
@@ -4083,9 +4554,9 @@ static int ass_at_enviar(void) {
       }
       if (alvo < 0) break;
       for (i = 0; i < n; i++)
-        if (assMainPag[i] == alvo) {
-          assMainPag[i] = -1;
-          novas[nNovas * 2] = i; novas[nNovas * 2 + 1] = ass_at_alt(assMain.images[i].h);
+        if (pag[i] == alvo) {
+          pag[i] = -1;
+          novas[nNovas * 2] = i; novas[nNovas * 2 + 1] = ass_at_alt(lst[i]->h);
           nNovas++; atAcertos--;
         }
       ass_at_esvaziar(&assAt[alvo]);
@@ -4096,7 +4567,7 @@ static int ass_at_enviar(void) {
   if (nNovas > 0 && nNovas <= ASS_AT_SOLO) {
     /* 2a. A few: each into a shelf of its height, one upload each. */
     for (i = 0; i < nNovas; i++) {
-      AssCpuImage *im = &assMain.images[novas[i * 2]];
+      AssCpuImage *im = lst[novas[i * 2]];
       int alt = novas[i * 2 + 1], w2 = im->w + 2, pg = -1, s = -1, k;
       unsigned char *b;
       for (k = -1; k < assAtN && s < 0; k++) {   /* an open shelf of this height in a writable page */
@@ -4132,7 +4603,7 @@ static int ass_at_enviar(void) {
       y0 = p->topo; s0 = p->pratN;
       if (!(b = ass_at_buf((size_t)ASS_AT_LADO * (size_t)(ASS_AT_LADO - y0)))) break;
       for (; q < nNovas; q++) {   /* new shelves from row y0 down; they stay open for later single uploads */
-        const AssCpuImage *im = &assMain.images[novas[q * 2]];
+        const AssCpuImage *im = lst[novas[q * 2]];
         int alt = novas[q * 2 + 1], w2 = im->w + 2, x, y;
         if (pr < 0 || p->prat[pr].x + w2 > ASS_AT_LADO) {
           if (p->topo + alt > ASS_AT_LADO || (pr = ass_at_prateleira(p, alt)) < 0) break;
@@ -4169,7 +4640,7 @@ static int ass_at_enviar(void) {
       atBandas++;
       { int j;
         for (j = r0; j < q; j++) {
-          const AssCpuImage *im = &assMain.images[novas[j * 2]];
+          const AssCpuImage *im = lst[novas[j * 2]];
           int pos = novas[j * 2 + 1];
           ass_at_guardar(im->chave, im->w, im->h, pg, (pos & 0xFFFF) + 1, (pos >> 16) + 1);
         } }
@@ -4182,23 +4653,248 @@ static int ass_at_enviar(void) {
   free(novas);
   /* 3. Where each new one (and each repeat) went. */
   for (i = 0; i < n; i++) {
-    const AssCpuImage *im = &assMain.images[i];
+    const AssCpuImage *im = lst[i];
     AssAtEnt *e;
-    if (assMainPag[i] >= 0 || im->rgba || !im->bitmap || im->w <= 0 || im->h <= 0) continue;
+    if (pag[i] >= 0 || im->rgba || !im->bitmap || im->w <= 0 || im->h <= 0) continue;
     if (im->w + 2 > ASS_AT_LADO || ass_at_alt(im->h) > ASS_AT_LADO) continue;
-    assMainPag[i] = -1;
+    pag[i] = -1;
     e = ass_at_achar(im->chave, im->w, im->h);
     if (!e) continue;
-    assMainPag[i] = e->pag;
-    assMainUv[i * 4 + 0] = (float)e->x / ASS_AT_LADO; assMainUv[i * 4 + 1] = (float)e->y / ASS_AT_LADO;
-    assMainUv[i * 4 + 2] = (float)(e->x + im->w) / ASS_AT_LADO; assMainUv[i * 4 + 3] = (float)(e->y + im->h) / ASS_AT_LADO;
+    pag[i] = e->pag;
+    uv[i * 4 + 0] = (float)e->x / ASS_AT_LADO; uv[i * 4 + 1] = (float)e->y / ASS_AT_LADO;
+    uv[i * 4 + 2] = (float)(e->x + im->w) / ASS_AT_LADO; uv[i * 4 + 3] = (float)(e->y + im->h) / ASS_AT_LADO;
     assAt[e->pag].fixa = assGlQuadro;
   }
   atFora += fora;
   { int perImg = 0;
-    for (i = 0; i < n; i++) if (assMainPag[i] < 0) perImg++;
+    for (i = 0; i < n; i++) if (pag[i] < 0) perImg++;
     return perImg; }
 }
+
+/* ===== GPU SUBTITLES, GL side (02/12/2026) ==================================
+ * Per new picture: the distance fields of its GPU runs go into the alpha atlas
+ * with the bitmaps (one placement, so neither evicts the other), then each
+ * run's fill/border mask is drawn into an RGBA8 page (gfx_mascara_desenhar)
+ * and its images are drawn from that page by the batch (channel per quad).
+ * Mask pages come in ASS_MASC_CONJ sets used in turn, one set per new
+ * picture: a set is written again only three pictures later, when no queued
+ * draw reads it any more (as ASS_TC_RECICLA for the atlas). */
+#define ASS_MASC_LADO 1024
+#define ASS_MASC_CONJ 3
+#define ASS_MASC_POR_CONJ 2
+#define ASS_PAG_TOTAL (ASS_AT_PAGINAS + ASS_MASC_CONJ * ASS_MASC_POR_CONJ)
+typedef struct { GLuint tex, fbo; int topo, x, alt; } AssMascPag;
+static AssMascPag assMasc[ASS_MASC_CONJ][ASS_MASC_POR_CONJ];
+static int assMascConj, assMascN, assMascFalhou;
+/* [ass] 10s gpu (GL thread): runs drawn, glyph quads, runs with no room, ms. */
+static long gpuMascRuns, gpuMascQuads, gpuMascFora, gpuMascPassadas;
+static double gpuMascMs, gpuMascMax;
+
+static GLuint ass_pag_tex(int pg) {
+  if (pg < ASS_AT_PAGINAS) return pg >= 0 && pg < assAtN ? assAt[pg].tex : 0;
+  pg -= ASS_AT_PAGINAS;
+  return assMasc[pg / ASS_MASC_POR_CONJ][pg % ASS_MASC_POR_CONJ].tex;
+}
+static void ass_masc_liberar(void) {
+  int c, k;
+  for (c = 0; c < ASS_MASC_CONJ; c++) for (k = 0; k < ASS_MASC_POR_CONJ; k++)
+    if (assMasc[c][k].tex) gfx_mascara_liberar(assMasc[c][k].tex, assMasc[c][k].fbo);
+  memset(assMasc, 0, sizeof assMasc); assMascN = 0;
+}
+
+/* The images of assMain + the fields of its GPU runs, placed in one go. */
+static AssCpuImage **atLst; static short *atPag; static float *atUv; static int atLstCap;
+static AssCpuImage *atSdfImg; static int atSdfCap;
+#if ASS_GPU_OK
+static int ass_gpu_mascaras(AssGpuRun **runs, int nr, AssGpuSdf **sdfs, int ns, const short *sPag, const float *sUv);
+#endif
+static int ass_at_enviar(void) {
+  int i, n = assMain.count, nl = 0, ns = 0, nr = 0, perImg = 0;
+  AssGpuRun **runs = NULL;
+  AssGpuSdf **sdfs = NULL;
+  if (n > assMainAtCap) {
+    short *np = (short *)realloc(assMainPag, (size_t)n * sizeof *np);
+    float *nu;
+    if (!np) return -1;
+    assMainPag = np;
+    nu = (float *)realloc(assMainUv, (size_t)n * 4u * sizeof *nu);
+    if (!nu) return -1;
+    assMainUv = nu; assMainAtCap = n;
+  }
+#if ASS_GPU_OK
+  { int ng = 0;
+    for (i = 0; i < n; i++) if (assMain.images[i].gpu) ng += 1 + assMain.images[i].gpu->n;
+    if (ng) {
+      runs = (AssGpuRun **)malloc((size_t)ng * sizeof *runs);
+      sdfs = (AssGpuSdf **)malloc((size_t)ng * sizeof *sdfs);
+      if (!runs || !sdfs) { free(runs); free(sdfs); return -1; }
+      for (i = 0; i < n; i++) {
+        AssGpuRun *r = assMain.images[i].gpu;
+        int j, k;
+        if (!r) continue;
+        for (j = 0; j < nr && runs[j] != r; j++) {}
+        if (j < nr) continue;
+        runs[nr++] = r;
+        for (k = 0; k < r->n; k++) {
+          for (j = 0; j < ns && sdfs[j] != r->g[k].sdf; j++) {}
+          if (j == ns) sdfs[ns++] = r->g[k].sdf;
+        }
+      }
+    } }
+#endif
+  if (n + ns > atLstCap) {
+    int nc = n + ns + 64;
+    AssCpuImage **nl2 = (AssCpuImage **)realloc(atLst, (size_t)nc * sizeof *nl2);
+    short *np2;
+    float *nu2;
+    if (!nl2) { free(runs); free(sdfs); return -1; }
+    atLst = nl2;
+    np2 = (short *)realloc(atPag, (size_t)nc * sizeof *np2);
+    if (!np2) { free(runs); free(sdfs); return -1; }
+    atPag = np2;
+    nu2 = (float *)realloc(atUv, (size_t)nc * 4u * sizeof *nu2);
+    if (!nu2) { free(runs); free(sdfs); return -1; }
+    atUv = nu2; atLstCap = nc;
+  }
+  if (ns > atSdfCap) {
+    AssCpuImage *ni = (AssCpuImage *)realloc(atSdfImg, (size_t)(ns + 32) * sizeof *ni);
+    if (!ni) { free(runs); free(sdfs); return -1; }
+    atSdfImg = ni; atSdfCap = ns + 32;
+  }
+  for (i = 0; i < n; i++) if (!assMain.images[i].gpu) atLst[nl++] = &assMain.images[i];
+#if ASS_GPU_OK
+  for (i = 0; i < ns; i++) {
+    AssCpuImage *s = &atSdfImg[i];
+    memset(s, 0, sizeof *s);
+    s->w = sdfs[i]->w; s->h = sdfs[i]->h; s->stride = s->w; s->bitmap = sdfs[i]->px;
+    s->chave = sdfs[i]->chave ^ 0x5DF5DF5DF5DF5DFULL;   /* never an image's key */
+    atLst[nl + i] = s;
+  }
+#endif
+  ass_at_colocar(atLst, nl + ns, atPag, atUv);
+  { int k = 0;
+    for (i = 0; i < n; i++) {
+      if (assMain.images[i].gpu) { assMainPag[i] = -1; continue; }
+      assMainPag[i] = atPag[k];
+      memcpy(&assMainUv[i * 4], &atUv[k * 4], 4u * sizeof *assMainUv);
+      if (atPag[k] < 0) perImg++;
+      k++;
+    } }
+#if ASS_GPU_OK
+  if (nr) ass_gpu_mascaras(runs, nr, sdfs, ns, atPag + nl, atUv + (size_t)nl * 4u);
+  for (i = 0; i < n; i++) {   /* GPU images: their window of their run's mask */
+    const AssCpuImage *im = &assMain.images[i];
+    const AssGpuRun *r = im->gpu;
+    if (!r || r->mpag < 0) continue;
+    assMainPag[i] = (short)r->mpag;
+    assMainUv[i * 4 + 0] = (float)(r->mx + im->gx) / ASS_MASC_LADO;
+    assMainUv[i * 4 + 1] = (float)(r->my + im->gy) / ASS_MASC_LADO;
+    assMainUv[i * 4 + 2] = (float)(r->mx + im->gx + im->w) / ASS_MASC_LADO;
+    assMainUv[i * 4 + 3] = (float)(r->my + im->gy + im->h) / ASS_MASC_LADO;
+  }
+#endif
+  free(runs); free(sdfs);
+  return perImg;
+}
+
+#if ASS_GPU_OK
+static int ass_masc_pagina(int c, int k) {
+  AssMascPag *p = &assMasc[c][k];
+  if (p->tex) return 1;
+  if (assMascFalhou) return 0;
+  if (!gfx_mascara_pagina(ASS_MASC_LADO, &p->tex, &p->fbo)) { assMascFalhou = 1; return 0; }
+  assMascN++;
+  return 1;
+}
+static int ass_gpu_mascaras(AssGpuRun **runs, int nr, AssGpuSdf **sdfs, int ns, const short *sPag, const float *sUv) {
+  int c, i, k, pg;
+  struct timespec t0;
+  GfxMascaraQuad *q = NULL;
+  int *limpar = NULL, nq, nl, total = 0;
+  clock_gettime(CLOCK_MONOTONIC, &t0);
+  c = assMascConj = (assMascConj + 1) % ASS_MASC_CONJ;
+  for (k = 0; k < ASS_MASC_POR_CONJ; k++) { assMasc[c][k].topo = assMasc[c][k].x = assMasc[c][k].alt = 0; }
+  /* 1. A place for every run (1 texel of gap around it). */
+  for (i = 0; i < nr; i++) {
+    AssGpuRun *r = runs[i];
+    int rw = r->w + 2, rh = r->h + 2;
+    r->mpag = -1;
+    if (rw > ASS_MASC_LADO || rh > ASS_MASC_LADO || r->n == 0) { gpuMascFora++; continue; }
+    for (k = 0; k < ASS_MASC_POR_CONJ; k++) {
+      AssMascPag *p = &assMasc[c][k];
+      if (p->x + rw > ASS_MASC_LADO) { p->topo += p->alt; p->x = 0; p->alt = 0; }
+      if (p->topo + rh > ASS_MASC_LADO) continue;
+      if (!ass_masc_pagina(c, k)) break;
+      r->mpag = ASS_AT_PAGINAS + c * ASS_MASC_POR_CONJ + k;
+      r->mx = p->x + 1; r->my = p->topo + 1;
+      p->x += rw; if (rh > p->alt) p->alt = rh;
+      total += r->n;
+      break;
+    }
+    if (r->mpag < 0) gpuMascFora++;
+  }
+  /* The fields' pages are read by these draws. */
+  for (i = 0; i < ns; i++) if (sPag[i] >= 0) assAt[sPag[i]].desenho = assGlQuadro;
+  q = (GfxMascaraQuad *)malloc((size_t)(total ? total : 1) * sizeof *q);
+  limpar = (int *)malloc((size_t)(nr ? nr : 1) * 4u * sizeof *limpar);
+  if (!q || !limpar) { free(q); free(limpar); for (i = 0; i < nr; i++) runs[i]->mpag = -1; return 0; }
+  /* 2. Per mask page: clear its runs' places, then every glyph quad, in
+   * draws of at most 8 field pages. */
+  for (k = 0; k < ASS_MASC_POR_CONJ; k++) {
+    GLuint tex[8];
+    int slot[ASS_AT_PAGINAS], nTex = 0, primeiro = 1;
+    pg = ASS_AT_PAGINAS + c * ASS_MASC_POR_CONJ + k;
+    nq = nl = 0;
+    for (i = 0; i < ASS_AT_PAGINAS; i++) slot[i] = -1;
+    for (i = 0; i < nr; i++) {
+      AssGpuRun *r = runs[i];
+      int g;
+      if (r->mpag != pg) continue;
+      limpar[nl * 4] = r->mx - 1; limpar[nl * 4 + 1] = r->my - 1;
+      limpar[nl * 4 + 2] = r->w + 2; limpar[nl * 4 + 3] = r->h + 2; nl++;
+      for (g = 0; g < r->n; g++) {
+        const AssGpuGlifo *o = &r->g[g];
+        GfxMascaraQuad *m;
+        int si, cnt, sp;
+        float W, H;
+        for (si = 0; si < ns && sdfs[si] != o->sdf; si++) {}
+        if (si == ns || (sp = sPag[si]) < 0) continue;
+        if (slot[sp] < 0 && nTex == 8) {   /* a 9th field page: draw what we have */
+          gfx_mascara_desenhar(assMasc[c][k].fbo, ASS_MASC_LADO, primeiro ? limpar : NULL, primeiro ? nl : 0, q, nq, tex, nTex);
+          gpuMascPassadas++; primeiro = 0;
+          nq = 0; nTex = 0;
+          for (cnt = 0; cnt < ASS_AT_PAGINAS; cnt++) slot[cnt] = -1;
+        }
+        if (slot[sp] < 0) { slot[sp] = nTex; tex[nTex++] = assAt[sp].tex; }
+        m = &q[nq++];
+        W = (float)o->sdf->w * o->T; H = (float)o->sdf->h * o->T;
+        for (cnt = 0; cnt < 4; cnt++) {
+          float ux = (cnt & 1) ? W : 0.0f, uy = (cnt & 2) ? H : 0.0f;
+          float X = o->ox + ux, Y = o->oy + uy;
+          float sx = o->m[0][0] * X + o->m[0][1] * Y + o->m[0][2];
+          float sy = o->m[1][0] * X + o->m[1][1] * Y + o->m[1][2];
+          m->x[cnt] = (float)r->mx + (sx - (float)r->left);
+          m->y[cnt] = (float)r->my + (sy - (float)r->top);
+          m->u[cnt] = (cnt & 1) ? sUv[si * 4 + 2] : sUv[si * 4 + 0];
+          m->v[cnt] = (cnt & 2) ? sUv[si * 4 + 3] : sUv[si * 4 + 1];
+        }
+        m->escala = o->escala; m->borda = r->borda; m->s2f = r->s2f; m->s2b = r->s2b; m->pag = (float)slot[sp];
+      }
+      gpuMascRuns++;
+    }
+    if (nl || nq) {
+      if (nTex == 0) tex[nTex++] = assAt[0].tex;   /* nothing to sample: only the clears */
+      gfx_mascara_desenhar(assMasc[c][k].fbo, ASS_MASC_LADO, primeiro ? limpar : NULL, primeiro ? nl : 0, q, nq, tex, nTex);
+      gpuMascPassadas++;
+    }
+    gpuMascQuads += nq;
+  }
+  free(q); free(limpar);
+  gfx_tex_esquecer(0);
+  { double ms = ass_ms_desde(&t0); gpuMascMs += ms; if (ms > gpuMascMax) gpuMascMax = ms; }
+  return 1;
+}
+#endif
 
 /* Sobe (se o quadro e novo) e desenha assMain. Fio GL. */
 /* "[ass] 10s tv" (Tizen 4-6 playback damage, 16/11): what drawing the subtitles
@@ -4302,6 +4998,7 @@ static int ass_main_desenhar_corpo(float x, float y, float alpha, int corAtiva, 
       unsigned long long ch;
       assMainTex[i] = 0; assMainIdx[i] = -1;
       if (usarAt && assMainPag[i] >= 0) continue;
+      if (im->gpu || !im->bitmap) continue;   /* a GPU run with no mask place this picture: not drawn */
       ch = im->chave ? im->chave : ass_chave_bitmap(im->bitmap, im->w, im->h, 0u);
       assMainTex[i] = ass_tc_obter(im, ch, &assMainIdx[i]);
       if (usarAt) atSolto++;
@@ -4348,7 +5045,7 @@ static int ass_main_desenhar_corpo(float x, float y, float alpha, int corAtiva, 
      * libass's order; images on per-image textures end a run and are drawn
      * between runs, as before. */
     int nq = 0, nRuns = 0, cur = -1, U = gfx_lote_unidades(), r;
-    int slot[ASS_AT_PAGINAS];
+    int slot[ASS_PAG_TOTAL];
     static struct { float x, y, alpha, gama, contraste; int cor, cr, cg, cb, n; unsigned at; } ult;
     if (U > ASS_AT_PAGINAS) U = ASS_AT_PAGINAS;
     if (assMain.count > assMainQuadCap) {
@@ -4375,10 +5072,10 @@ static int ass_main_desenhar_corpo(float x, float y, float alpha, int corAtiva, 
         int k;
         cur = nRuns++;
         assRunImg[cur] = i; assRunQ0[cur] = nq; assRunQn[cur] = 0; assRunNTex[cur] = 0;
-        for (k = 0; k < ASS_AT_PAGINAS; k++) slot[k] = -1;
+        for (k = 0; k < ASS_PAG_TOTAL; k++) slot[k] = -1;
       }
-      if (slot[pg] < 0) { slot[pg] = assRunNTex[cur]; assRunTex[cur * ASS_AT_PAGINAS + assRunNTex[cur]++] = assAt[pg].tex; }
-      assAt[pg].desenho = assGlQuadro;
+      if (slot[pg] < 0) { slot[pg] = assRunNTex[cur]; assRunTex[cur * ASS_AT_PAGINAS + assRunNTex[cur]++] = ass_pag_tex(pg); }
+      if (pg < ASS_AT_PAGINAS) assAt[pg].desenho = assGlQuadro;
       q = &assMainQuad[nq++];
       assRunQn[cur]++;
       ass_cor_final(im, corAtiva, cr, cg, cb, gama, contraste, &rr, &gg, &bb, &op);
@@ -4387,7 +5084,7 @@ static int ass_main_desenhar_corpo(float x, float y, float alpha, int corAtiva, 
       q->w = (float)im->w / e; q->h = (float)im->h / e;
       q->u0 = assMainUv[i * 4 + 0]; q->v0 = assMainUv[i * 4 + 1];
       q->u1 = assMainUv[i * 4 + 2]; q->v1 = assMainUv[i * 4 + 3];
-      q->r = rr; q->g = gg; q->b = bb; q->a = alpha * op; q->pag = (float)slot[pg];
+      q->r = rr; q->g = gg; q->b = bb; q->a = alpha * op; q->pag = (float)slot[pg]; q->modo = (float)im->gmodo;
     }
     { int mesmo = ult.x == x && ult.y == y && ult.alpha == alpha && ult.gama == (float)gama &&
                   ult.contraste == (float)contraste && ult.cor == corAtiva && ult.cr == cr && ult.cg == cg &&
@@ -4841,6 +5538,7 @@ static int ass_carregar(const char *corpo, size_t tamanho, unsigned geracao, int
   ass_rigid_free_ctx_locked();
   ass_rigid_clear();
   if (assTrack) ass_free_track(assTrack);
+  ass_gpu_trilha_fim();
   assTrack = track;
   assTrackStyleVer++;
   { int fb = __atomic_load_n(&assFallbacks, __ATOMIC_RELAXED);
@@ -4875,7 +5573,7 @@ static int ass_carregar(const char *corpo, size_t tamanho, unsigned geracao, int
   pthread_mutex_unlock(&assTrava);
   if (!ass_worker_iniciar()) {
     pthread_mutex_lock(&assTrava);
-    if (assTrack == track) { ass_authored_styles_free(); ass_rigid_free_ctx_locked(); ass_rigid_clear(); ass_free_track(assTrack); assTrack = NULL; }
+    if (assTrack == track) { ass_authored_styles_free(); ass_rigid_free_ctx_locked(); ass_rigid_clear(); ass_free_track(assTrack); ass_gpu_trilha_fim(); assTrack = NULL; }
     assEventos = 0; __atomic_add_fetch(&assTrackMut, 1, __ATOMIC_RELEASE);
     __atomic_store_n(&assTrackAtivo, 0, __ATOMIC_RELEASE);
     ass_diag("libass: worker de render indisponivel");
@@ -5119,7 +5817,7 @@ void assrender_limpar(void) {
   ass_authored_styles_free();
   ass_rigid_free_ctx_locked();
   ass_rigid_clear();
-  if (assTrack) { ass_free_track(assTrack); assTrack = NULL; }
+  if (assTrack) { ass_free_track(assTrack); ass_gpu_trilha_fim(); assTrack = NULL; }
   __atomic_store_n(&assTrackMatriz, -1, __ATOMIC_RELEASE);
   assEventos = 0; __atomic_add_fetch(&assTrackMut, 1, __ATOMIC_RELEASE);
   assCoberturaIni = assCoberturaFim = 0;
@@ -5143,7 +5841,7 @@ void assrender_limpar_fontes(void) {
   ass_authored_styles_free();
   ass_rigid_free_ctx_locked();
   ass_rigid_clear();
-  if (assTrack) { ass_free_track(assTrack); assTrack = NULL; }
+  if (assTrack) { ass_free_track(assTrack); ass_gpu_trilha_fim(); assTrack = NULL; }
   __atomic_store_n(&assTrackMatriz, -1, __ATOMIC_RELEASE);
   assEventos = 0; __atomic_add_fetch(&assTrackMut, 1, __ATOMIC_RELEASE); assFontes = 0; assResolucaoFonte = 0;
   assCoberturaIni = assCoberturaFim = 0;
@@ -5290,6 +5988,17 @@ void assrender_aplicar_invalidacao(void) {
 #endif
   }
   pthread_mutex_unlock(&assFilaTrava);
+#if ASS_GPU_OK
+  /* GPU subtitles: what this TV's GL can do, once, on the GL thread, before
+   * a track decides (the worker reads it when a track starts). */
+  if (__atomic_load_n(&assGpuCapaz, __ATOMIC_ACQUIRE) < 0) {
+    const char *m = gfx_mascara_motivo();
+    snprintf(assGpuMotivo, sizeof assGpuMotivo, "%s", m ? m : "");
+    __atomic_store_n(&assGpuCapaz, m ? 0 : 1, __ATOMIC_RELEASE);
+    printf("[ass] gpu subtitles: this TV %s%s\n", m ? "cannot draw them: " : "can draw them (derivatives, RGBA8 targets)", m ? m : "");
+    fflush(stdout);
+  }
+#endif
 }
 
 static double ass_mono(void) {
@@ -5453,10 +6162,10 @@ static void ass_medir_locked(long long agora, int temTexto, long long inicioMax)
         for (ci = 0; ci < CU_N; ci++)
           o += snprintf(b + o, sizeof b - (size_t)o, "%s %s=%.1f/%.1f", ci ? "" : "", cuNome[ci],
                         cuSoma[ci] / (double)cuQuadros, cuMax[ci]);
-        printf("[ass] cost (ms avg/max per frame, %ld frames):%s | events=%ld active avg=%.0f index rebuilds=%ld in place=%ld | "
+        printf("[ass] cost (ms avg/max per frame, %ld frames):%s | events=%ld active avg=%.0f index rebuilds=%ld in place=%ld line sets carried=%ld walked=%ld | "
                "flat=%ld of %ld busy frames | overload=%ld of %ld frames (images avg/max %ld/%ld) | "
                "images left out=%ld | sig cache hits=%ld parses=%ld\n",
-               cuQuadros, b, cuEventos, (double)cuAtivos / (double)cuQuadros, idxReconstrucoes, idxIncrementais,
+               cuQuadros, b, cuEventos, (double)cuAtivos / (double)cuQuadros, idxReconstrucoes, idxIncrementais, __atomic_exchange_n(&candIncr, 0L, __ATOMIC_RELAXED), __atomic_exchange_n(&candCheio, 0L, __ATOMIC_RELAXED),
                assFlatFeitos, assFlatQuadros, assSobreQuadros, cuQuadros,
                assSobreQuadros ? assSobreImgsSoma / assSobreQuadros : 0L, assSobreImgsMax,
                __atomic_exchange_n(&assTcFora, 0L, __ATOMIC_RELAXED), assSigAcertos, assSigCalculos);
@@ -5553,6 +6262,24 @@ static void ass_medir_locked(long long agora, int temTexto, long long inicioMax)
                      assAtFalhou ? "off (no batched draw)" : assperf_get(AP_ATLAS) ? "on" : "off",
                      pg, pg * (double)ASS_AT_LADO * ASS_AT_LADO / 1048576.0, pico, pico * (double)ASS_AT_LADO * ASS_AT_LADO / 1048576.0,
                      nov, ba, so, by / 1024.0, ac, ch, lq, le, sol, gr, fo, rs); }
+#if ASS_GPU_OK
+          /* GPU subtitles: the worker's distance fields (made once per shape)
+           * and the GL thread's mask passes, with the RAM both hold. */
+          if (__atomic_load_n(&assGpuLig, __ATOMIC_ACQUIRE) || assperf_get(AP_GPU)) {
+            long sf = __atomic_exchange_n(&gpuSdfFeitos, 0L, __ATOMIC_RELAXED), ru = __atomic_exchange_n(&gpuRuns, 0L, __ATOMIC_RELAXED);
+            long gl = __atomic_exchange_n(&gpuGlifos, 0L, __ATOMIC_RELAXED), sb = __atomic_exchange_n(&gpuSdfBytes, 0L, __ATOMIC_RELAXED);
+            long mr = __atomic_exchange_n(&gpuMascRuns, 0L, __ATOMIC_RELAXED), mq = __atomic_exchange_n(&gpuMascQuads, 0L, __ATOMIC_RELAXED);
+            long mf = __atomic_exchange_n(&gpuMascFora, 0L, __ATOMIC_RELAXED), mp = __atomic_exchange_n(&gpuMascPassadas, 0L, __ATOMIC_RELAXED);
+            double sms, mms, mmx;
+            __atomic_exchange(&gpuSdfMs, &(double){0.0}, &sms, __ATOMIC_RELAXED);
+            __atomic_exchange(&gpuMascMs, &(double){0.0}, &mms, __ATOMIC_RELAXED);
+            __atomic_exchange(&gpuMascMax, &(double){0.0}, &mmx, __ATOMIC_RELAXED);
+            printf("[ass] 10s gpu: track=%s | worker: runs %ld (glyphs %ld), new distance fields %ld (%.0f KB, %.1f ms), field cache %.1f MB | "
+                   "GL: masks %ld in %ld passes (%ld quads, no room %ld), %.1f ms (max %.1f) | mask pages %d = %.0f MB\n",
+                   __atomic_load_n(&assGpuLig, __ATOMIC_ACQUIRE) ? "GPU" : "CPU", ru, gl, sf, sb / 1024.0, sms,
+                   assSdfBytes / 1048576.0, mr, mp, mq, mf, mms, mmx, assMascN, assMascN * 4.0 * ASS_MASC_LADO * ASS_MASC_LADO / 1048576.0);
+          }
+#endif
 #endif
 #ifdef NV_TPK
           printf("[mkvfix] 10s: mode=%s | to the TV %.2f MB/s (%.1f Mbit/s), blocked sending %lldms, waiting on the CDN %lldms, "

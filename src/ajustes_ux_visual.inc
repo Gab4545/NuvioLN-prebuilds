@@ -285,6 +285,7 @@ static const char *ajVisualIcone(int op) {
     case AJ_DEBRID_TB: return "aj_key-round";
     case AJ_TB_PLANO: return "aj_package";
     case AJ_LEG_QUEIMAR: return "aj_captions";
+    case AJ_LEG_GPU: return "aj_captions";
     case AJ_TB_AUDIO: return "aj_audio-lines";
     case AJ_DEBRID_PM: return "aj_key-round";
     case AJ_DEBRID_AD: return "aj_key-round";

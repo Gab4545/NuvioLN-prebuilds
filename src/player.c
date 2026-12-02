@@ -561,10 +561,10 @@ static double posGravar(void) {
 // session: a long earlier session made the age huge at the first frame, so the
 // wait never applied and the protection disappeared silently from the second
 // episode on.
-// Only the Tizen 4/5 build asks: on every other target nv_intro_skip_ready() answers
-// yes without looking, so sampling the seek state there would be work for an
-// answer nobody reads.
-#if defined(NV_TPK) && defined(NV_TPK40)
+// Every Tizen (#21 fix-up): the refusal hold and one retry of a refused skip. The
+// seek-in-flight rule is 4/5 only, inside nv_intro_skip_ready. Other platforms do
+// not report refused seeks: the skip there behaves as it always did.
+#ifdef NV_TPK
 static unsigned skipRefusalsSeen;   // video_busca_falhas() value already counted
 static Uint32 skipRefusalAt;        // when that refusal was seen
 static int skipRefusalSeen;         // a refusal happened in this playback
@@ -595,11 +595,11 @@ static void observeSkipRefusal(void) {
 }
 #endif
 static int canSkip(void) {
-#if defined(NV_TPK) && defined(NV_TPK40)
+#ifdef NV_TPK
   long refusalAgeMs = -1;
   observeSkipRefusal();
   if (skipRefusalSeen) refusalAgeMs = (long)(SDL_GetTicks() - skipRefusalAt);
-  return nv_intro_skip_ready((double)posSeg, video_busca_em_voo(), refusalAgeMs);
+  return nv_intro_skip_ready(video_busca_em_voo(), refusalAgeMs);
 #else
   return 1;
 #endif
@@ -2112,7 +2112,7 @@ void player_abrir(int indiceCatalogo, const char *url) {
   // Fileira de capitulos do titulo anterior nao fica aberta no novo (o indice
   // e a rolagem eram de outra lista).
   capFoco = 0; capSel = 0; capRol = 0.0f;
-#if defined(NV_TPK) && defined(NV_TPK40)
+#ifdef NV_TPK
   // The refused-seek wait belongs to this playback: the refusal counter only
   // grows for the whole process, so without clearing here the stamp would come
   // from the previous session.
@@ -6117,7 +6117,7 @@ void player_atualizar(float dt, Uint32 agora) {
         audioext_salto_previsto(puloDestino(tr[i].fim));
       }
   }
-#if defined(NV_TPK) && defined(NV_TPK40)
+#ifdef NV_TPK
   // Observe refused seeks before `!creditosAuto.buscaPendente` short-circuits `canSkip()`,
   // otherwise a refused auto-skip waits 8 s (CREDITOSAUTO_LIMITE_MS) plus the 2 s hold.
   if (!ehCanal() && comVideo) observeSkipRefusal();
@@ -6139,7 +6139,7 @@ void player_atualizar(float dt, Uint32 agora) {
       pularTrecho(tipoT == INTRO_CREDITOS ? fimT : puloDestino(fimT));
       creditosauto_buscar(&creditosAuto, posSeg);
       video_buscar(posSeg);
-#if defined(NV_TPK) && defined(NV_TPK40)
+#ifdef NV_TPK
       if (skipLastType != tipoT || skipLastEnd != fimT) {
         skipLastType = tipoT; skipLastEnd = fimT; skipAttempts = 0;
       }

@@ -991,6 +991,21 @@ int main(int argc,char **argv) {
     assert(!intro_auto_ja(INTRO_RESUMO,70.0));
     puts("ok  rebobinar nao pula de novo; nova reproducao zera");
   }
+  // #21 fix-up: the markers reloading in the SAME playback (duration learned,
+  // late TMDB id: ~5 reloads in log 16) must not forget the skip already made,
+  // or the same intro is skipped twice. Closing the player does forget it.
+  { IntroTrecho r[]={{10,90,INTRO_ABERTURA,0}};
+    intro_desligar(); intro_shot_rede(r,1,NULL,0);
+    assert(!intro_auto_ja(INTRO_ABERTURA,90.0));
+    intro_auto_marcar(INTRO_ABERTURA,90.0);
+    intro_shot_rede(r,1,NULL,0);                    // the markers reloaded
+    assert(intro_auto_ja(INTRO_ABERTURA,90.0));
+    intro_shot_rede(r,1,NULL,0);
+    assert(intro_auto_ja(INTRO_ABERTURA,90.0));
+    intro_desligar(); intro_shot_rede(r,1,NULL,0);   // closed, opened again
+    assert(!intro_auto_ja(INTRO_ABERTURA,90.0));
+    puts("ok  a marker reload keeps the skip done; closing the player forgets it");
+  }
 
   testarBackup();
   return 0;

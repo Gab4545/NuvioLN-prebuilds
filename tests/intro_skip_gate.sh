@@ -1,5 +1,5 @@
 #!/bin/bash
-# The automatic intro skip must not fire before the player can seek. Without the
+# The automatic intro skip must not fire on top of a seek the TV cannot take. Without the
 # rule it fires 3 ms after "playing", the seek is refused with InvalidState, the
 # player dies and the reconnect repeats it 3 of 3.
 # The test calls the production rule (src/intro_skip_gate.h), not a copy of it.
@@ -8,9 +8,9 @@ set -eu
 cd "$(dirname "$0")/.."
 DIR=$(mktemp -d "${TMPDIR:-/tmp}/nuvio-intro-skip-gate.XXXXXX")
 trap 'rm -rf "$DIR"' EXIT
-# The rule only exists in the Tizen 4/5 build (src/intro_skip_gate.h), so the test sets the
-# same define the package does. A second binary without it proves the gate does
-# not leak into 6+ builds.
+# The seek-in-flight rule exists only in the Tizen 4/5 build (src/intro_skip_gate.h), so the
+# first test sets that define. A second binary without it checks the 6+ answers (hold and
+# one retry, no seek-in-flight rule).
 cc -Isrc -DNV_TPK40 -O1 -Wall -Wextra -o "$DIR/test" tests/intro_skip_gate.c -lm
 "$DIR/test"
 cc -Isrc -O1 -Wall -Wextra -o "$DIR/test_6plus" tests/intro_skip_gate_6plus.c

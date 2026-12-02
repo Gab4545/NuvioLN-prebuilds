@@ -1619,7 +1619,6 @@
   T("Código %s · digite em plex.tv/link", "コード %s · plex.tv/link で入力してください"),
   T("Código do amigo", "フレンドのコード"),
   T("Cópia atual", "現在のコピー"),
-  T("Cópia em bloco", "ブロックコピー"),
   T("DE · Deutschland", "DE · Deutschland"),
   T("DESMARCAR COMO ASSISTIDO", "未視聴に戻す"),
   T("DIAS ATIVOS", "アクティブ日数"),

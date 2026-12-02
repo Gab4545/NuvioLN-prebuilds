@@ -1619,7 +1619,6 @@
   T("Código %s · digite em plex.tv/link", "Kód: %s · add meg a plex.tv/link oldalon"),
   T("Código do amigo", "Az ismerősöd kódja"),
   T("Cópia atual", "Jelenlegi példány"),
-  T("Cópia em bloco", "Blokkos másolás"),
   T("DE · Deutschland", "DE · Deutschland"),
   T("DESMARCAR COMO ASSISTIDO", "JELÖLÉS NEM MEGNÉZETTKÉNT"),
   T("DIAS ATIVOS", "AKTÍV NAPOK"),

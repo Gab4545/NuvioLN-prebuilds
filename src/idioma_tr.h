@@ -1619,7 +1619,6 @@
   T("Código %s · digite em plex.tv/link", "Kod %s · plex.tv/link adresine girin"),
   T("Código do amigo", "Arkadaşının kodu"),
   T("Cópia atual", "Geçerli kopya"),
-  T("Cópia em bloco", "Blok kopyalama"),
   T("DE · Deutschland", "DE · Deutschland"),
   T("DESMARCAR COMO ASSISTIDO", "İZLENMEDİ OLARAK İŞARETLE"),
   T("DIAS ATIVOS", "AKTİF GÜNLER"),

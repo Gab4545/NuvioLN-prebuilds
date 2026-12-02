@@ -1,15 +1,33 @@
 # Plan: vectors on the GPU, blur only where needed (handoff, 02/12/2026)
 
-Status (02/12/2026, after log 15): GPU subtitles removed (log 8); atlas
+Status (02/12/2026, after log 16): GPU subtitles removed (log 8); atlas
 fixed On and Every frame fixed Auto (log 9); picture sync 171/203 (log 12);
 render modes make no difference on Fate (logs 10-11); Keep lines and the
-fast copy + key fixed On (logs 13-15); one last A/B row, Block copy, for
-log 16. After that the owner stops tuning libass ("I dont think we can
-improve libass further"). Branch `ccr-47095d5d-b2r5v9`.
+fast copy + key fixed On (logs 13-15); Block copy fixed On (log 16). The
+owner stops tuning libass here ("I dont think we can improve libass
+further"). Open: subtitle lines missing on the first pass after a seek into
+a dense part (the windowed download falls behind; see log 16). Branch
+`ccr-47095d5d-b2r5v9`.
 
 ## 0. Handoff (02/12/2026)
 
-### Logs 13-15: Keep lines and Fast copy -> fixed On; Block copy row
+### Log 16: Block copy -> fixed On; the first pass after a seek misses lines
+- Fate OP, heavy part (~1,100-1,300 lines on screen): copy 6.8 ms a frame
+  Off vs ~5.7 On (4.6-6.6), 37-44 fps Off vs 42-48 On; light parts equal
+  (~2.9 ms). Blocks alive up to 33 (8.3 MB, peak 42); the app's RSS the same
+  330-350 MB both ways. Owner: a little smoother -> row removed, fixed On
+  (`ASS_NOVO`); the saved key `bloco_imagens` is ignored.
+- Kaguya phone scene (1330-1352 s): render avg 6.7 ms (max 36), new lines
+  6 ms late on average (max 39), 50-60 fps.
+- Missing text in the Fate OP was NOT Block copy: the track (89,808 blocks)
+  is downloaded only around the playhead, and libass's event count kept
+  growing pass after pass (15,534 -> 59,047) until the 4th seek back to
+  2:10; the 5th pass (Block copy On again) drew the same line counts as the
+  Off pass. The first seek back also cut the parked body from 12.4 MB to
+  1.7 MB (3,343 blocks for 126-157 s). Next: on a seek into a dense part,
+  fetch ~30 s ahead before drawing, or fetch the OP early from the chapters.
+
+### Logs 13-15: Keep lines and Fast copy -> fixed On; Block copy row (log 16)
 - Log 13 (Fate OP): Keep lines took scan-snap ~3 -> ~1.5 ms, but
   scan-signs rose by about the same, so scan stayed ~5.4 ms (likely memory
   bound on the TV). Fast copy: no change on Fate.

@@ -1618,7 +1618,6 @@
   { "Código %s · digite em plex.tv/link", "Code %s · enter it at plex.tv/link" },
   { "Código do amigo", "Your friend's code" },
   { "Cópia atual", "Current copy" },
-  { "Cópia em bloco", "Block copy" },
   { "DE · Deutschland", "DE · Deutschland" },
   { "DESMARCAR COMO ASSISTIDO", "MARK AS UNWATCHED" },
   { "DIAS ATIVOS", "ACTIVE DAYS" },

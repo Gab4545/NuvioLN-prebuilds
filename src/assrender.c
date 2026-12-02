@@ -271,11 +271,11 @@ static unsigned char *ass_buf_novo(size_t n) {
   c->ref = 1; c->pad = 0; c->chave = 0; c->bloco = NULL;
   return (unsigned char *)(c + 1);
 }
-/* IMAGE BLOCKS (AP_BLOCO, A/B for log 16). Fate OP: ~700 new images a
- * frame, one malloc (and later one free) each, ~8 us an image of `copy` on
- * the S95C together with the reuse bookkeeping. With the switch, new images
- * up to 16 KB are cut from 256 KB blocks one after another; a block is freed
- * when its last image goes (each image holds a reference on its block; the
+/* IMAGE BLOCKS (.tpk, fixed On after log 16: a little smoother in the Fate
+ * OP, no RAM growth). Fate OP: ~700 new images a frame, one malloc (and later
+ * one free) each, ~8 us an image of `copy` on the S95C together with the
+ * reuse bookkeeping. New images up to 16 KB are cut from 256 KB blocks one
+ * after another; a block is freed when its last image goes (each image holds a reference on its block; the
  * worker holds one on the block it is filling). A long-lived image keeps its
  * whole block: blocks stop at 48 MB in all (then plain malloc), and the log
  * shows how many are alive. Worker only (the rigid cache keeps plain malloc:
@@ -299,10 +299,7 @@ static __attribute__((unused)) unsigned char *ass_buf_novo_quadro(size_t n) {
   size_t precisa = (sizeof(AssBufCab) + (n ? n : 1) + 15u) & ~(size_t)15u;
   AssBloco *b = assBlocoAtual;
   AssBufCab *c;
-  if (!(ASS_NOVO && assperf_get(AP_BLOCO))) {
-    if (b) { assBlocoAtual = NULL; ass_bloco_soltar(b); }
-    return ass_buf_novo(n);
-  }
+  if (!ASS_NOVO) return ass_buf_novo(n);
   if (n > ASS_BLOCO_IMG_MAX) { assBlocoFora++; return ass_buf_novo(n); }
   if (!b || b->usado + precisa > b->cap) {
     if (b) { assBlocoAtual = NULL; ass_bloco_soltar(b); }
@@ -5777,11 +5774,11 @@ static void ass_medir_locked(long long agora, int temTexto, long long inicioMax)
                assSobreQuadros ? assSobreImgsSoma / assSobreQuadros : 0L, assSobreImgsMax,
                __atomic_exchange_n(&assTcFora, 0L, __ATOMIC_RELAXED), assSigAcertos, assSigCalculos);
       }
-      /* The A/B switches (Subtitles > Style), so every log says which way it
-       * ran, and what each one did in these 10 s. */
-      printf("[ass] 10s switches: image blocks=%d | blocks alive %ld = %.1f MB (peak %ld), images in blocks %ld, outside %ld | kept lines=%ld new=%ld (rigid-able %ld) | "
+      /* What the fixed copy savings (image blocks, kept lines, shared
+       * images) did in these 10 s. */
+      printf("[ass] 10s switches: blocks alive %ld = %.1f MB (peak %ld), images in blocks %ld, outside %ld | kept lines=%ld new=%ld (rigid-able %ld) | "
              "reuse: shared=%ld rigid shared=%ld copied=%ld (%.1f MB not copied)%s\n",
-             assperf_get(AP_BLOCO), __atomic_load_n(&assBlocosVivos, __ATOMIC_RELAXED),
+             __atomic_load_n(&assBlocosVivos, __ATOMIC_RELAXED),
              __atomic_load_n(&assBlocosBytes, __ATOMIC_RELAXED) / (1024.0 * 1024.0),
              __atomic_exchange_n(&assBlocosPico, __atomic_load_n(&assBlocosVivos, __ATOMIC_RELAXED), __ATOMIC_RELAXED),
              assBlocoImgs, assBlocoFora, snapGuardadas, snapNovas, snapRigidos,

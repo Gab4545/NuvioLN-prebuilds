@@ -1619,7 +1619,6 @@
   T("Código %s · digite em plex.tv/link", "Kodas %s · įveskite jį plex.tv/link"),
   T("Código do amigo", "Jūsų draugo kodas"),
   T("Cópia atual", "Dabartinė kopija"),
-  T("Cópia em bloco", "Kopijavimas bloku"),
   T("DE · Deutschland", "DE · Deutschland"),
   T("DESMARCAR COMO ASSISTIDO", "PAŽYMĖTI KAIP NEPERŽIŪRĖTĄ"),
   T("DIAS ATIVOS", "AKTYVIOS DIENOS"),

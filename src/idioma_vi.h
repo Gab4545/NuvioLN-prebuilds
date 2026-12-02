@@ -1619,7 +1619,6 @@
   T("Código %s · digite em plex.tv/link", "Mã %s · nhập tại plex.tv/link"),
   T("Código do amigo", "Mã của bạn bè"),
   T("Cópia atual", "Bản sao hiện tại"),
-  T("Cópia em bloco", "Sao chép theo khối"),
   T("DE · Deutschland", "DE · Deutschland"),
   T("DESMARCAR COMO ASSISTIDO", "ĐÁNH DẤU CHƯA XEM"),
   T("DIAS ATIVOS", "NGÀY HOẠT ĐỘNG"),

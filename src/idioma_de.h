@@ -1618,7 +1618,6 @@
   T("Código %s · digite em plex.tv/link", "Code %s · auf plex.tv/link eingeben"),
   T("Código do amigo", "Code des Freundes"),
   T("Cópia atual", "Aktuelle Kopie"),
-  T("Cópia em bloco", "Blockkopie"),
   T("DE · Deutschland", "DE · Deutschland"),
   T("DESMARCAR COMO ASSISTIDO", "ALS UNGESEHEN MARKIEREN"),
   T("DIAS ATIVOS", "AKTIVE TAGE"),

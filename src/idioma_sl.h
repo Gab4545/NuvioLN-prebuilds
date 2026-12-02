@@ -1619,7 +1619,6 @@
   T("Código %s · digite em plex.tv/link", "Koda %s · vnesite jo na plex.tv/link"),
   T("Código do amigo", "Koda vašega prijatelja"),
   T("Cópia atual", "Trenutna kopija"),
-  T("Cópia em bloco", "Bločno kopiranje"),
   T("DE · Deutschland", "DE · Deutschland"),
   T("DESMARCAR COMO ASSISTIDO", "OZNAČI KOT NEOGLEDANO"),
   T("DIAS ATIVOS", "AKTIVNI DNEVI"),

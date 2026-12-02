@@ -48,8 +48,8 @@ enum {
    * ignored): fast event index, shared images, outline LOD 1/8 px, edge
    * mode 1, every frame Auto, texture atlas (tools/tpk/libass-hybrid/
    * GPU-VECTORS-PLAN.md); since logs 13-15 also kept lines and the fast
-   * copy + key. A/B switch for log 16, Off = as before: */
-  AP_BLOCO,          // 1 = new images of a frame share big memory blocks instead of one malloc each
+   * copy + key; since log 16 also image blocks (new images share 256 KB
+   * blocks instead of one malloc each). */
   AP_N
 };
 /* The renderer's test rows are gone (owner 23/11/2026, "we have good values"):

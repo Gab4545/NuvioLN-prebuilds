@@ -1618,7 +1618,6 @@
   T("Código %s · digite em plex.tv/link", "Cod %s · introdu-l la plex.tv/link"),
   T("Código do amigo", "Codul prietenului"),
   T("Cópia atual", "Copia curentă"),
-  T("Cópia em bloco", "Copiere în bloc"),
   T("DE · Deutschland", "DE · Deutschland"),
   T("DESMARCAR COMO ASSISTIDO", "MARCHEAZĂ CA NEVIZIONAT"),
   T("DIAS ATIVOS", "ZILE ACTIVE"),

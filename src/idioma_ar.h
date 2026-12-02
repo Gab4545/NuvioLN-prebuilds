@@ -1619,7 +1619,6 @@
   T("Código %s · digite em plex.tv/link", "الرمز %s · أدخله في plex.tv/link"),
   T("Código do amigo", "رمز صديقك"),
   T("Cópia atual", "النسخة الحالية"),
-  T("Cópia em bloco", "نسخ ككتلة"),
   T("DE · Deutschland", "DE · ألمانيا"),
   T("DESMARCAR COMO ASSISTIDO", "تعليم كغير مشاهَد"),
   T("DIAS ATIVOS", "أيام النشاط"),

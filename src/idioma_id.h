@@ -1619,7 +1619,6 @@
   T("Código %s · digite em plex.tv/link", "Kode %s · masukkan di plex.tv/link"),
   T("Código do amigo", "Kode temanmu"),
   T("Cópia atual", "Salinan saat ini"),
-  T("Cópia em bloco", "Salin per blok"),
   T("DE · Deutschland", "DE · Deutschland"),
   T("DESMARCAR COMO ASSISTIDO", "TANDAI BELUM DITONTON"),
   T("DIAS ATIVOS", "HARI AKTIF"),

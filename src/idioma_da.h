@@ -1619,7 +1619,6 @@
   T("Código %s · digite em plex.tv/link", "Kode %s · indtast den på plex.tv/link"),
   T("Código do amigo", "Din vens kode"),
   T("Cópia atual", "Nuværende kopi"),
-  T("Cópia em bloco", "Blokkopiering"),
   T("DE · Deutschland", "DE · Deutschland"),
   T("DESMARCAR COMO ASSISTIDO", "MARKER SOM IKKE SET"),
   T("DIAS ATIVOS", "AKTIVE DAGE"),

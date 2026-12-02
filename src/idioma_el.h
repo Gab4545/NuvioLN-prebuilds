@@ -1619,7 +1619,6 @@
   T("Código %s · digite em plex.tv/link", "Κωδικός %s · εισαγάγετέ τον στο plex.tv/link"),
   T("Código do amigo", "Ο κωδικός του φίλου σου"),
   T("Cópia atual", "Τρέχον αντίγραφο"),
-  T("Cópia em bloco", "Αντιγραφή σε μπλοκ"),
   T("DE · Deutschland", "DE · Deutschland"),
   T("DESMARCAR COMO ASSISTIDO", "ΣΗΜΕΙΩΣΗ ΩΣ ΜΗ ΠΡΟΒΛΗΜΕΝΟ"),
   T("DIAS ATIVOS", "ΕΝΕΡΓΕΣ ΗΜΕΡΕΣ"),

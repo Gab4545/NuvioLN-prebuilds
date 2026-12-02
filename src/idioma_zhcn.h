@@ -1619,7 +1619,6 @@
   T("Código %s · digite em plex.tv/link", "代码 %s · 请在 plex.tv/link 输入"),
   T("Código do amigo", "好友的代码"),
   T("Cópia atual", "当前副本"),
-  T("Cópia em bloco", "块复制"),
   T("DE · Deutschland", "DE · Deutschland"),
   T("DESMARCAR COMO ASSISTIDO", "标记为未看"),
   T("DIAS ATIVOS", "活跃天数"),

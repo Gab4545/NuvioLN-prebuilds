@@ -41,6 +41,9 @@ void assrender_fios_ambiente(void);
 /* Fontes extraidas de attachments Matroska. O nome e apenas informativo para
  * libass; os bytes sao copiados antes do retorno. */
 int  assrender_adicionar_fonte(const char *nome, const void *dados, size_t tamanho);
+/* Fonts added after the track is on screen: redo the font choice and render
+ * again, without reloading the document. Returns the fallback picks redone. */
+int  assrender_fontes_tarde(void);
 
 /* Sobrescreve apenas a cor dos glifos quando a pessoa mudou a cor no player.
  * Mantem os bitmaps de contorno/sombra e os tempos de karaoke produzidos pelo

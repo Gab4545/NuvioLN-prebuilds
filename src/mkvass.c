@@ -643,6 +643,7 @@ typedef struct {
   FonteFamilias anexadas;   // every name the attached fonts answer to (built once)
   int anexadasLidas, semFonteN;   // semFonteN: requested families with no attached font, last logged
   unsigned char *fonteDada;
+  int fontesTarde;   // .tpk: fonts arrived with the track on screen; the next batch adds them (no reload)
   // PRE-BUSCA: `prebusca` = ainda nao adotado (nao entrega); `escolher` decide
   // o ordinal pelo idioma; `fracIni` e onde o player vai comecar; `ordinal` e a
   // faixa escolhida (-1 = nenhuma).
@@ -2280,6 +2281,15 @@ static int avancarFontes(Fio *f, int esperar) {
   // A proxima entrega e "primeira" de novo: limpa, passa as fontes, recarrega.
   // Tambem numa retomada (herdar): o fio anterior pode ter caido antes das
   // fontes. Orfao (entregas < 0) continua orfao.
+#if ASS_NOVO
+  /* .tpk (owner 02/12/2026, log 18): the track is already on screen. The
+   * reload cleared the picture and froze the app for 0.45 s; the next batch
+   * adds the fonts on demand and redoes only the font choice
+   * (assrender_fontes_tarde). Android/LG keep the reload: their engine takes
+   * every font at the first load. */
+  if (f->entregas > 0 && !f->texto && !f->imagem && legenda_ligada_em(f->legG)) f->fontesTarde = 1;
+  else
+#endif
   if (f->entregas >= 0) f->entregas = 0;
   // Retomada so recarrega se as fontes ainda nao estao no libass desta geracao.
   { int temFontes;
@@ -3649,11 +3659,24 @@ static int entregarCorpoSeAtual(Fio *f, const char *corpo) {
       // corpo e de uma faixa que saiu.
       if (legenda_geracao() == f->legG) {
         unsigned g, velha = f->legG;
+        /* The whole document is parsed below (4 MB, 0.35-0.45 s on the S95C,
+         * logs 17-18). The main loop reads this lock every frame
+         * (mkvass_nogo): held here, the app froze for the whole parse. Same
+         * as the batch path (#412); entregaTrava still orders the deliveries
+         * and *_corpo_se checks the subtitle generation. */
+        pthread_mutex_unlock(&estadoDoFio(f)->trava);
+        travado = 0;
         assrender_limpar_fontes();
         if (f->fonteDada) memset(f->fonteDada, 0, (size_t)f->nFontes);   // a lista do libass recomeca aqui
         entregarFontes(f, corpo, 1);
+        f->fontesTarde = 0;   // every font goes with this load
         g = legenda_definir_corpo_se(corpo, f->legG);
-        if (g) { f->legG = g; ok = 1; estadoDoFio(f)->fontesLegG = f->nFontes ? g : 0; }
+        if (g) {
+          f->legG = g; ok = 1;
+          pthread_mutex_lock(&estadoDoFio(f)->trava);
+          estadoDoFio(f)->fontesLegG = f->nFontes ? g : 0;
+          pthread_mutex_unlock(&estadoDoFio(f)->trava);
+        }
         /* The same track loaded again (the attached fonts arrived: logs 13
          * and 15, owner 19/11/2026): the Signs & Songs matching follows it to
          * the new generation. It stayed on the first one, so no line was ever
@@ -3667,7 +3690,18 @@ static int entregarCorpoSeAtual(Fio *f, const char *corpo) {
       // pelo assrender. `f` pertence apenas a este coletor.
       pthread_mutex_unlock(&estadoDoFio(f)->trava);
       travado = 0;
-      if (legenda_geracao() == f->legG) entregarFontes(f, corpo, 0);
+      if (legenda_geracao() == f->legG) {
+        entregarFontes(f, corpo, 0);
+        if (f->fontesTarde) {   // see the note where fontesTarde is set
+          f->fontesTarde = 0;
+          assrender_fontes_tarde();
+          pthread_mutex_lock(&estadoDoFio(f)->trava);
+          estadoDoFio(f)->fontesLegG = f->nFontes ? f->legG : 0;
+          pthread_mutex_unlock(&estadoDoFio(f)->trava);
+          printf("[mkvass] attached fonts arrived with the subtitles on screen: added on demand, no reload\n");
+          fflush(stdout);
+        }
+      }
       ok = legenda_atualizar_corpo_se(corpo, f->legG);
     }
     if (ok) f->entregas++;

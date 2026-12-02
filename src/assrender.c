@@ -5508,6 +5508,42 @@ void assrender_aliviar(void) {
   ass_pouca_memoria_texturas();
 }
 
+/* The attached fonts arrived after the track was already on screen (owner
+ * 02/12/2026, log 18, Kaguya at 22:17: 21 s late). mkvass used to load the
+ * whole document again for them: a new generation cleared the picture (the
+ * subtitles vanished) and the reload of 4 MB froze the app for 0.45 s. The
+ * fonts are already in libass (assrender_adicionar_fonte); here only the font
+ * choice is redone (31 ms in the log) and the frames re-rendered. The picture
+ * on screen stays until the next render replaces it. */
+int assrender_fontes_tarde(void) {
+  int fb = 0, refez = 0;
+  long ms = 0;
+  pthread_mutex_lock(&assTrava);
+  if (assRenderer && assTrack && assFonteNovaTarde) {
+    fb = __atomic_load_n(&assFallbacks, __ATOMIC_RELAXED);
+    if (fb > 0) {
+      struct timespec a, b;
+      clock_gettime(CLOCK_MONOTONIC, &a);
+      ass_aplicar_fontes_locked();
+      // Images kept for reuse were drawn with the fallback fonts.
+      ass_rigid_free_ctx_locked();
+      ass_rigid_clear();
+      clock_gettime(CLOCK_MONOTONIC, &b);
+      ms = (long)((b.tv_sec - a.tv_sec) * 1000L + (b.tv_nsec - a.tv_nsec) / 1000000L);
+      refez = 1;
+    }
+  }
+  pthread_mutex_unlock(&assTrava);
+  if (!refez) return 0;
+  pthread_mutex_lock(&assFilaTrava);
+  assValidoDe = LLONG_MAX; assValidoAte = LLONG_MIN;   // "render only on changes": the fonts changed
+  assTemUltimoPedido = 0;
+  pthread_mutex_unlock(&assFilaTrava);
+  fprintf(stderr, "[ass] attached fonts arrived with the track on screen, after %d fallback font pick(s): "
+          "font choice redone in %ld ms, no reload\n", fb, ms);
+  return fb;
+}
+
 int assrender_adicionar_fonte(const char *nome, const void *dados, size_t tamanho) {
   if (!nome || !*nome || !dados || !tamanho || tamanho > (size_t)INT_MAX) return 0;
   pthread_mutex_lock(&assTrava);
@@ -6312,6 +6348,7 @@ void assrender_fios_ambiente(void) {}
 int assrender_adicionar_fonte(const char *nome, const void *dados, size_t tamanho) {
   (void)nome; (void)dados; (void)tamanho; return 0;
 }
+int assrender_fontes_tarde(void) { return 0; }
 void assrender_definir_cor(int enabled, int r, int g, int b) {
   (void)enabled; (void)r; (void)g; (void)b;
 }

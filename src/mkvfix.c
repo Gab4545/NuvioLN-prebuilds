@@ -704,7 +704,7 @@ typedef struct {
   uint64_t numOculta[MKVFIX_OCULTAS];  // their TrackNumbers (0 = unknown): the relay keeps their blocks (mkvass_relay_antes)
   uint64_t vazia[MKVFIX_OCULTAS];  // Void mode: track numbers whose blocks become Void (mkvfix.h)
   int nVazia;                      // publicado antes do estado final
-  int64_t attStart, attEnd;        // Void mode: Attachments span served locally as Void (-1 = none)
+  int64_t attStart, attEnd;        // Void/Hidden mode: Attachments span served locally as Void (-1 = none)
   unsigned char attHdr[MKVFIX_ATT_VOID_HDR];
   int attHdrN;
   atomic_int estado;
@@ -904,7 +904,7 @@ static void sondaLegendas(Sess *s, const unsigned char *b, long n, const MkvfixC
   free(q);
 }
 
-// Void mode: if the first SeekHead lists a large Attachments element (>= 64 KB),
+// Void or Hidden mode: if the first SeekHead lists a large Attachments element (>= 64 KB),
 // record its exact byte span and prebuild an equal-length EBML Void header so
 // the local server can synthesize zeros instead of relaying fonts from the CDN.
 static void probeAttachments(Sess *s, const unsigned char *b, long n, const MkvfixCab *c, int64_t total) {
@@ -939,8 +939,8 @@ static void probeAttachments(Sess *s, const unsigned char *b, long n, const Mkvf
         s->attStart = attStart;
         s->attEnd = attStart + totalLen - 1;
         s->attHdrN = hn;
-        printf("[mkvfix] Void mode: Attachments (%.1f MB at %lld-%lld) will be served locally as Void\n",
-               totalLen / 1048576.0, (long long)s->attStart, (long long)s->attEnd);
+        printf("[mkvfix] %s mode: Attachments (%.1f MB at %lld-%lld) will be served locally as Void\n",
+               s->nVazia > 0 ? "Void" : "Hidden", totalLen / 1048576.0, (long long)s->attStart, (long long)s->attEnd);
         fflush(stdout);
       }
     }
@@ -1035,7 +1035,12 @@ legendas:
   MF_PASSO("probe: subtitle tracks", n, total);
   sondaLegendas(s, b, n, &c, total);
   if (s->cancelar) goto fim;
-  if (s->nVazia > 0 && total > 0) {
+  // Void mode (Tizen 4-6) and Hidden mode (7+) alike (#17 fix-up, owner
+  // 02/12/2026): the TV player never uses embedded fonts; the app's subtitle
+  // reader (mkvass) fetches them from the CDN itself (memFontesPegar on the
+  // original URL), never through this server. Log 16 (S95C, Tizen 9): ~6.6 MB
+  // of fonts relayed for nothing on every open.
+  if ((s->nVazia > 0 || s->nOculta > 0) && total > 0) {
     MF_PASSO("probe: Attachments", n, total);
     probeAttachments(s, b, n, &c, total);
     if (s->cancelar) goto fim;
@@ -1898,7 +1903,7 @@ static void *atender(void *u) {
   if (e.head) { enviarCab(&e); goto sai; }
   t0 = agoraMs();
   { MkvfixAttSlice sl;
-    if (s->nVazia > 0 && s->attStart >= 0)
+    if (s->attStart >= 0)   // set by probeAttachments (Void or Hidden mode)
       mkvfix_range_split_att(e.ini, e.fim, s->attStart, s->attEnd, &sl);
     else
       mkvfix_range_split_att(e.ini, e.fim, -1, -1, &sl);
@@ -1941,7 +1946,7 @@ static void *atender(void *u) {
         sendLocalVoid(&e, sl.voidStart, sl.voidEnd);
       }
       if (sl.hasSuffix && !e.falhouEnvio && !s->cancelar && e.prox == sl.sufStart) {
-        mkvfix_void_iniciar(&e.vz, s->vazia, s->nVazia, sl.sufStart);
+        if (s->nVazia > 0) mkvfix_void_iniciar(&e.vz, s->vazia, s->nVazia, sl.sufStart);
         e.fimRalo = 0;
         fetchCdn(&e, sl.sufEnd);
       }

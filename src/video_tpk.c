@@ -714,7 +714,7 @@ static struct {
   int avisou;            // "nao da para buscar" ja foi dito nesta fonte
   // Legendas de texto escondidas da TV (mkvfix.h): a abertura espera a sonda
   // quando o cabecalho ja mostrou ASS/SSA; senao, uma reabertura cedo.
-  int esperando; Uint32 esperaDesde;
+  int esperando; Uint32 esperaDesde, esperaMs;   // esperaMs: MF_ESPERA_MS or MF_ESPERA_CURTA_MS
   int reabriuLeg;
   Uint32 ligouEm;        // ultima reabertura pelo servidor local (mfLigar)
   /* The last seek asked (owner 23/11/2026, log 11): the early reopen for the
@@ -1151,6 +1151,11 @@ static void mfSondar(void) {
 // centenas de ms) e o player ja nasce no servidor local; sem resposta em
 // MF_ESPERA_MS, abre o link como sempre e a reabertura cedo cobre depois.
 #define MF_ESPERA_MS 4000u
+// Header NOT read before opening (#17 fix-up): the check runs at open anyway,
+// so wait for it this long and the TV opens ONCE, through the local server if
+// it must, instead of opening directly (fonts and all from the CDN) and being
+// reopened. The check takes 0.2-0.8 s; past this, the direct open as before.
+#define MF_ESPERA_CURTA_MS 1500u
 #define MF_SEGURA_MS 3000u   // um seek espera a sonda no maximo isto (a sonda leva 0,2-0,4 s)
 static int mkvTemAss(void) {
   for (int i = 0; i < mkvN; i++)
@@ -1764,15 +1769,20 @@ static int mfEsperarAntes(const char *url, const char *cab) {
   // 403/timeout sem ele) nunca abre direto: repassa pelo servidor local do
   // mkvfix, cujo curl manda os cabecalhos em todo Range.
   int relay = cab && mkvfix_cab_fora_da_tv(cab);
-  if (!relay && (mkvEstado != 3 || !mkvTemAss())) return 0;
+  // Header not read yet (and not an MP4): the check decides before the TV
+  // opens, with the short cap (MF_ESPERA_CURTA_MS).
+  int semCab = !relay && mkvEstado != 3 && !fonteMp4;
+  if (!relay && !semCab && !mkvTemAss()) return 0;
   mkvfix_modo_ass(modoAss());
   mf.sondou = 1; mf.esperando = 1; mf.esperaDesde = SDL_GetTicks();
+  mf.esperaMs = semCab ? MF_ESPERA_CURTA_MS : MF_ESPERA_MS;
   snprintf(mfEspUrl, sizeof mfEspUrl, "%s", url ? url : "");
   snprintf(mfEspCab, sizeof mfEspCab, "%s", cab ? cab : "");
   if (cdn.arquivo) mkvfix_sondar_arquivo(hostUrl, hostCab, cdn.usenet, cdn.item, cdn.file);
   else if (relay) mkvfix_sondar_relay(hostUrl, hostCab, strcmp(urlAtual, hostUrl) ? urlAtual : NULL);
   else mkvfix_sondar(hostUrl, hostCab, strcmp(urlAtual, hostUrl) ? urlAtual : NULL);
   printf(relay ? "[mkvfix] a fonte exige cabecalho que o player da TV nao envia: abrindo pelo servidor local\n"
+       : semCab ? "[mkvfix] header not read yet: checking the file before the TV opens it (up to 1.5 s)\n"
               : "[mkvfix] the file has ASS/SSA subtitles: checking it before the TV opens it\n");
   fflush(stdout);
   // O player anterior nao segue tocando durante a sonda (como no cdnAbrir).
@@ -1810,7 +1820,7 @@ static void mfBombear(void) {
   if (mf.esperando) {
     char u[256];
     e = mkvfix_estado();
-    if (e == MKVFIX_SONDANDO && SDL_GetTicks() - mf.esperaDesde < MF_ESPERA_MS) return;
+    if (e == MKVFIX_SONDANDO && SDL_GetTicks() - mf.esperaDesde < mf.esperaMs) return;
     mf.esperando = 0;
     if (!ativo || parado || !hAbrir) return;
     if ((mkvfix_ocultas() > 0 || mkvfix_relay()) && mkvfix_url(u, sizeof u)) {

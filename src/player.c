@@ -203,6 +203,9 @@ extern int trakt_scrobble_alvo(int, const TraktScrobbleAlvo *, double, double,
 // fica perto de 100 ms) e menor que o tempo de reacao de quem soltou de
 // proposito.
 #define PLR_SCRUB_FIM_MS  SALTO_FIM_MS   // sem Seekr; com ele salto_fim_ms()
+// The skip preview must rest this long before the subtitle reader follows it
+// (a press repeats faster than this; a pause to look is longer).
+#define MKVASS_PREVIA_REPOUSO_MS 400u
 // Duracao de reserva, em segundos, para quando o `meta` do catalogo nao traz
 // tempo de filme (as series trazem "3 temporadas", que nao e duracao de nada).
 // 1h54 e so um numero plausivel para o layout ter o que mostrar — assim que o
@@ -5743,7 +5746,20 @@ void player_atualizar(float dt, Uint32 agora) {
     // Move a janela de colheita da legenda ASS embutida (#92). Barato: so
     // acorda o fio quando a posicao andou meio segundo.
     NV_PASSO("player: mkvass/legsync");
-    mkvass_passo(posSeg);
+    /* While the person is still pressing skip, the subtitle reader stays put
+     * until the preview rests (owner 02/12/2026, log 18: 14 presses from
+     * 19:07 to 22:03 made it fetch lines at 19:46, 21:40 and 21:46, places
+     * only flown past, and it was still busy when the video landed at 21:59:
+     * that line came 1.5 s late). Lines far from where it lands are still
+     * dropped, just once, at the landing. */
+    { static float legPos, prevRepouso; static Uint32 prevDesde; static int prevTem;
+      float p = posSeg;
+      if (scrubbing) {
+        if (!prevTem || fabsf(posSeg - prevRepouso) >= 0.5f) { prevRepouso = posSeg; prevDesde = agora; prevTem = 1; }
+        if ((Uint32)(agora - prevDesde) < MKVASS_PREVIA_REPOUSO_MS) p = legPos;
+      } else prevTem = 0;
+      legPos = p;
+      mkvass_passo(p); }
     // Folga do buffer de video para a VARREDURA pausar (webOS informa o fim
     // do buffer; no Tizen video_buffer_fim e 0 = desconhecido, sem pausa).
     { double bf = video_buffer_fim();

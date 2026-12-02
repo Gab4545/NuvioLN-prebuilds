@@ -263,11 +263,63 @@ typedef struct {
  * point at the same buffer: a reference, no copy, the texture key kept. The
  * buffers are never written after they are filled, so sharing is safe across
  * the worker, the queue and the GL thread. */
-typedef struct { int ref; int pad; unsigned long long chave; } AssBufCab;   // 16 bytes: the data stays aligned
+/* `bloco`: the image block it lives in (ass_buf_novo_quadro), NULL = its own malloc. */
+typedef struct { int ref; int pad; unsigned long long chave; void *bloco; } __attribute__((aligned(16))) AssBufCab;   // 32 bytes: the data stays aligned
 static unsigned char *ass_buf_novo(size_t n) {
   AssBufCab *c = (AssBufCab *)malloc(sizeof *c + (n ? n : 1));
   if (!c) return NULL;
-  c->ref = 1; c->pad = 0; c->chave = 0;
+  c->ref = 1; c->pad = 0; c->chave = 0; c->bloco = NULL;
+  return (unsigned char *)(c + 1);
+}
+/* IMAGE BLOCKS (AP_BLOCO, A/B for log 16). Fate OP: ~700 new images a
+ * frame, one malloc (and later one free) each, ~8 us an image of `copy` on
+ * the S95C together with the reuse bookkeeping. With the switch, new images
+ * up to 16 KB are cut from 256 KB blocks one after another; a block is freed
+ * when its last image goes (each image holds a reference on its block; the
+ * worker holds one on the block it is filling). A long-lived image keeps its
+ * whole block: blocks stop at 48 MB in all (then plain malloc), and the log
+ * shows how many are alive. Worker only (the rigid cache keeps plain malloc:
+ * its entries live long). */
+typedef struct { int ref; int pad; size_t usado, cap; } __attribute__((aligned(16))) AssBloco;
+#define ASS_BLOCO_LADO (256u * 1024u)
+#define ASS_BLOCO_IMG_MAX (16u * 1024u)
+#define ASS_BLOCO_TETO (48LL * 1024 * 1024)
+static AssBloco *assBlocoAtual;                 /* worker */
+static long assBlocosVivos, assBlocosPico;      /* __atomic: [ass] 10s switches */
+static long long assBlocosBytes;                /* __atomic */
+static long assBlocoImgs, assBlocoFora;         /* worker: images cut from blocks / too big or over the cap */
+static void ass_bloco_soltar(AssBloco *b) {
+  if (__atomic_sub_fetch(&b->ref, 1, __ATOMIC_ACQ_REL) == 0) {
+    __atomic_sub_fetch(&assBlocosVivos, 1, __ATOMIC_RELAXED);
+    __atomic_sub_fetch(&assBlocosBytes, (long long)(sizeof *b + b->cap), __ATOMIC_RELAXED);
+    free(b);
+  }
+}
+static __attribute__((unused)) unsigned char *ass_buf_novo_quadro(size_t n) {
+  size_t precisa = (sizeof(AssBufCab) + (n ? n : 1) + 15u) & ~(size_t)15u;
+  AssBloco *b = assBlocoAtual;
+  AssBufCab *c;
+  if (!(ASS_NOVO && assperf_get(AP_BLOCO))) {
+    if (b) { assBlocoAtual = NULL; ass_bloco_soltar(b); }
+    return ass_buf_novo(n);
+  }
+  if (n > ASS_BLOCO_IMG_MAX) { assBlocoFora++; return ass_buf_novo(n); }
+  if (!b || b->usado + precisa > b->cap) {
+    if (b) { assBlocoAtual = NULL; ass_bloco_soltar(b); }
+    if (__atomic_load_n(&assBlocosBytes, __ATOMIC_RELAXED) + (long long)ASS_BLOCO_LADO > ASS_BLOCO_TETO) { assBlocoFora++; return ass_buf_novo(n); }
+    b = (AssBloco *)malloc(sizeof *b + ASS_BLOCO_LADO);
+    if (!b) return ass_buf_novo(n);
+    b->ref = 1; b->pad = 0; b->usado = 0; b->cap = ASS_BLOCO_LADO;
+    { long v = __atomic_add_fetch(&assBlocosVivos, 1, __ATOMIC_RELAXED);
+      if (v > __atomic_load_n(&assBlocosPico, __ATOMIC_RELAXED)) __atomic_store_n(&assBlocosPico, v, __ATOMIC_RELAXED); }
+    __atomic_add_fetch(&assBlocosBytes, (long long)(sizeof *b + b->cap), __ATOMIC_RELAXED);
+    assBlocoAtual = b;
+  }
+  c = (AssBufCab *)((unsigned char *)(b + 1) + b->usado);
+  b->usado += precisa;
+  c->ref = 1; c->pad = 0; c->chave = 0; c->bloco = b;
+  __atomic_add_fetch(&b->ref, 1, __ATOMIC_RELAXED);
+  assBlocoImgs++;
   return (unsigned char *)(c + 1);
 }
 static unsigned char *ass_buf_ref(unsigned char *p) {
@@ -278,7 +330,10 @@ static void ass_buf_soltar(unsigned char *p) {
   AssBufCab *c;
   if (!p) return;
   c = (AssBufCab *)p - 1;
-  if (__atomic_sub_fetch(&c->ref, 1, __ATOMIC_ACQ_REL) == 0) free(c);
+  if (__atomic_sub_fetch(&c->ref, 1, __ATOMIC_ACQ_REL) == 0) {
+    if (c->bloco) ass_bloco_soltar((AssBloco *)c->bloco);
+    else free(c);
+  }
 }
 static unsigned long long ass_buf_chave(const unsigned char *p) { return ((const AssBufCab *)p - 1)->chave; }
 static void ass_buf_chave_definir(unsigned char *p, unsigned long long k) { ((AssBufCab *)p - 1)->chave = k; }
@@ -881,7 +936,7 @@ static void ass_fila_publicar_locked(AssCpuFrame *f) {
 /* assperf (texcache): chave do CONTEUDO de uma imagem, para a textura de um
  * letreiro que nao mudou nao subir de novo. Palavra de 4 bytes por vez (o
  * ARMv7 da TV), linha a linha do bitmap ja compacto. Nunca 0. */
-/* FAST KEY (AP_COPIA_RAPIDA, A/B for log 13): the key above does a 64-bit
+/* FAST KEY (.tpk; A/B in logs 13-15, fixed On): the key above does a 64-bit
  * multiply per 4 bytes, several instructions on the TV's ARMv7, and runs as
  * a second pass over each new image after its copy (Fate OP: ~690 new images
  * a frame, `copy` 5-6 ms). This one is two 32-bit murmur3 lanes, 8 bytes a
@@ -911,7 +966,7 @@ static unsigned long long ass_cr_fim(const AssChaveR *s, int w, int h) {
   k = ((unsigned long long)a << 32) | b;
   return k ? k : 1;
 }
-static int ass_chave_rapida(void) { return ASS_NOVO && assperf_get(AP_COPIA_RAPIDA); }
+static int ass_chave_rapida(void) { return ASS_NOVO; }   /* fixed since log 15 (keys 0.3-0.5 ms -> 0 in Kaguya) */
 static unsigned long long ass_chave_bitmap(const unsigned char *b, int w, int h, unsigned extra) {
   unsigned long long hsh = 0x9E3779B97F4A7C15ULL ^ ((unsigned long long)(unsigned)w << 32) ^ (unsigned)h ^
                            ((unsigned long long)extra << 17);
@@ -1011,7 +1066,7 @@ static int ass_img_encher(AssCpuImage *dst, const ASS_Image *im, int hashear) {
       reusoAcertos++; reusoBytesPoupados += (double)bytes;
       return 1;
     }
-    b = ass_buf_novo(bytes);
+    b = ass_buf_novo_quadro(bytes);
     if (!b) return 0;
     if (ass_chave_rapida()) {   /* copy and key in one pass (the key is always needed with the atlas) */
       AssChaveR s;
@@ -1292,7 +1347,7 @@ typedef struct {
   int missN;
 } AssRigidCtx;
 
-/* KEPT LINES (AP_SNAP_PARCIAL, A/B for log 13). Fate OP: ~1,230 lines on
+/* KEPT LINES (.tpk; A/B in logs 13-14, fixed On). Fate OP: ~1,230 lines on
  * screen, and every frame each one was looked up in the signature cache, its
  * Text scanned for animation tags and copied into the snapshot, with fresh
  * libass collision state (scan-snap 3.2-3.5 ms on the S95C). With the switch,
@@ -2421,7 +2476,7 @@ achou:
   return 1;
 }
 
-/* AP_SNAP_PARCIAL helpers (see snapAnt). */
+/* Kept-lines helpers (see snapAnt). */
 static int snap_mesmo(const ASS_Event *a, const ASS_Event *b) {
   return a->Text == b->Text && a->Start == b->Start && a->Duration == b->Duration &&
          a->ReadOrder == b->ReadOrder && a->Layer == b->Layer && a->Style == b->Style &&
@@ -2480,7 +2535,7 @@ static int ass_snap_build_locked(AssRigidCtx *w, unsigned generation, long long 
                                  int *nIni, long *chars, int *nIniC, long *charsC,
                                  long long *inicioMax) {
   int i, activeN = 0, anima = 0;
-  int parcial = ASS_NOVO && assperf_get(AP_SNAP_PARCIAL);
+  int parcial = ASS_NOVO;   /* kept lines: fixed On since log 13 (scan-snap ~3 -> ~1.5 ms in Fate) */
   *validoDe = t; *validoAte = LLONG_MAX; *prox = LLONG_MAX;
   *nIni = *nIniC = 0; *chars = *charsC = 0; *inicioMax = -1;
   w->hitN = 0; w->missN = 0;
@@ -5724,13 +5779,16 @@ static void ass_medir_locked(long long agora, int temTexto, long long inicioMax)
       }
       /* The A/B switches (Subtitles > Style), so every log says which way it
        * ran, and what each one did in these 10 s. */
-      printf("[ass] 10s switches: keep lines=%d fast copy=%d | kept lines=%ld new=%ld (rigid-able %ld) | reuse: shared=%ld rigid shared=%ld copied=%ld "
-             "(%.1f MB not copied)%s\n",
-             assperf_get(AP_SNAP_PARCIAL), assperf_get(AP_COPIA_RAPIDA), snapGuardadas, snapNovas, snapRigidos,
+      printf("[ass] 10s switches: image blocks=%d | blocks alive %ld = %.1f MB (peak %ld), images in blocks %ld, outside %ld | kept lines=%ld new=%ld (rigid-able %ld) | "
+             "reuse: shared=%ld rigid shared=%ld copied=%ld (%.1f MB not copied)%s\n",
+             assperf_get(AP_BLOCO), __atomic_load_n(&assBlocosVivos, __ATOMIC_RELAXED),
+             __atomic_load_n(&assBlocosBytes, __ATOMIC_RELAXED) / (1024.0 * 1024.0),
+             __atomic_exchange_n(&assBlocosPico, __atomic_load_n(&assBlocosVivos, __ATOMIC_RELAXED), __ATOMIC_RELAXED),
+             assBlocoImgs, assBlocoFora, snapGuardadas, snapNovas, snapRigidos,
              reusoAcertos, reusoRigid, reusoCopias, reusoBytesPoupados / (1024.0 * 1024.0),
              ASS_REUSO_OK ? "" : " [libass without ids: rigid only]");
       reusoAcertos = reusoRigid = reusoCopias = 0; reusoBytesPoupados = 0;
-      snapGuardadas = snapNovas = snapRigidos = 0;
+      snapGuardadas = snapNovas = snapRigidos = 0; assBlocoImgs = assBlocoFora = 0;
       memset(cuSoma, 0, sizeof cuSoma); memset(cuMax, 0, sizeof cuMax);
       cuQuadros = 0; cuAtivos = 0; idxReconstrucoes = 0; idxIncrementais = 0;
       assFlatFeitos = assFlatQuadros = 0; assSigAcertos = assSigCalculos = 0;

@@ -47,9 +47,9 @@ enum {
   /* Fixed since 02/12/2026 (logs 4-9; no rows, their saved keys are
    * ignored): fast event index, shared images, outline LOD 1/8 px, edge
    * mode 1, every frame Auto, texture atlas (tools/tpk/libass-hybrid/
-   * GPU-VECTORS-PLAN.md). A/B switches for log 13 (Fate OP), Off = as before: */
-  AP_SNAP_PARCIAL,   // 1 = the snapshot keeps the last frame's copy of a line still on screen (no re-check, no new libass state)
-  AP_COPIA_RAPIDA,   // 1 = a new image is copied and hashed in one pass, with a 32-bit hash (cheap on ARMv7)
+   * GPU-VECTORS-PLAN.md); since logs 13-15 also kept lines and the fast
+   * copy + key. A/B switch for log 16, Off = as before: */
+  AP_BLOCO,          // 1 = new images of a frame share big memory blocks instead of one malloc each
   AP_N
 };
 /* The renderer's test rows are gone (owner 23/11/2026, "we have good values"):

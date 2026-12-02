@@ -18,12 +18,13 @@
 /* The person's options start here and live in assperf.txt. Keys of the
  * removed test rows (txtres, blurres, todos_quadros, divididos, pos_inteira,
  * hinting, caches_pequenos, pequenos_100; since 02/12/2026 also indice_rapido,
- * reuso, contorno_simples, arestas, todo_quadro, atlas, gpu_legendas) are
+ * reuso, contorno_simples, arestas, todo_quadro, atlas, gpu_legendas,
+ * snap_parcial, copia_rapida) are
  * ignored when read and dropped on the next save. */
 static const struct { const char *chave; int min, max, padrao; } PESSOA[AP_N] __attribute__((unused)) = {
   [AP_ESCALA] = { "escala", 0, 7, 5 }, [AP_GAMA] = { "gamma", -20, 20, 0 }, [AP_CONTRASTE] = { "contrast", -30, 20, 0 },
   [AP_LIBASS] = { "libass", 0, 1, 1 }, [AP_ASSTAM] = { "asstam", 50, 200, 100 }, [AP_ASSOPAC] = { "assopac", 20, 100, 100 },
-  [AP_SNAP_PARCIAL] = { "snap_parcial", 0, 1, 0 }, [AP_COPIA_RAPIDA] = { "copia_rapida", 0, 1, 0 },
+  [AP_BLOCO] = { "bloco_imagens", 0, 1, 0 },
 };
 
 static int val[AP_N] __attribute__((unused));   // read off the .tpk only by the tests

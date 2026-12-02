@@ -1,11 +1,36 @@
 # Plan: vectors on the GPU, blur only where needed (handoff, 02/12/2026)
 
-Status (02/12/2026, after log 12): GPU subtitles removed (log 8); atlas
+Status (02/12/2026, after log 15): GPU subtitles removed (log 8); atlas
 fixed On and Every frame fixed Auto (log 9); picture sync 171/203 (log 12);
-render modes make no difference on Fate (logs 10-11); two A/B rows for
-Fate in the Style column (log 13). Branch `ccr-47095d5d-b2r5v9`.
+render modes make no difference on Fate (logs 10-11); Keep lines and the
+fast copy + key fixed On (logs 13-15); one last A/B row, Block copy, for
+log 16. After that the owner stops tuning libass ("I dont think we can
+improve libass further"). Branch `ccr-47095d5d-b2r5v9`.
 
 ## 0. Handoff (02/12/2026)
+
+### Logs 13-15: Keep lines and Fast copy -> fixed On; Block copy row
+- Log 13 (Fate OP): Keep lines took scan-snap ~3 -> ~1.5 ms, but
+  scan-signs rose by about the same, so scan stayed ~5.4 ms (likely memory
+  bound on the TV). Fast copy: no change on Fate.
+- Log 14 (Kaguya): each copied image ~10-15 % cheaper with Fast copy (near
+  noise).
+- Log 15: the keys step 0.3-0.5 ms Off vs 0.0 On. Both rows removed, fixed
+  On (`ASS_NOVO`); their saved keys `snap_parcial` / `copia_rapida` are
+  ignored. PC pictures were identical with both (Fate, Kaguya, Apothecary).
+- New row **Block copy** (`bloco_imagens`, `AP_BLOCO`, Style column, Off by
+  default, live): new images of a frame are cut from shared 256 KB blocks
+  instead of one malloc each (images > 16 KB, or past 48 MB of blocks, keep
+  their own malloc). Each image holds a reference on its block; the block is
+  freed when its last image goes. `[ass] 10s switches` shows blocks alive /
+  MB / peak and images in / outside blocks. PC (`step0/lod/0212c`): Fate
+  copy 0.4 -> 0.3-0.4 ms, 8-9 blocks alive (~2 MB, peak ~50); pictures
+  identical (`px_c.sh`, 0/255); ASan clean on Fate and Kaguya; atlas check
+  0 mismatches. Downside to watch: one long-lived image keeps its whole
+  256 KB block alive (free RAM on the log).
+Log 16: Fate OP 2:00-3:05 with Block copy Off / On, ~30 s each; read
+`[ass] cost` copy= and `10s switches` blocks alive / free RAM. Keep it only
+if copy drops clearly with no RAM growth; else remove the row.
 
 ### Log 12 (build of e8f190bde): where Fate's frame goes -> two switches
 Fate OP once settled (~1,230 lines on screen), ms a frame: libassA 25-27,

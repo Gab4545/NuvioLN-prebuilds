@@ -46,9 +46,11 @@ import androidx.media3.exoplayer.LoadControl
 import androidx.media3.exoplayer.Renderer
 import androidx.media3.exoplayer.RendererCapabilities
 import androidx.media3.exoplayer.analytics.AnalyticsListener
+import androidx.media3.exoplayer.audio.AudioRendererEventListener
 import androidx.media3.exoplayer.audio.AudioSink
 import androidx.media3.exoplayer.audio.DefaultAudioSink
 import androidx.media3.exoplayer.mediacodec.MediaCodecDecoderException
+import androidx.media3.exoplayer.mediacodec.MediaCodecSelector
 import androidx.media3.exoplayer.source.DefaultMediaSourceFactory
 import androidx.media3.extractor.DefaultExtractorsFactory
 import space.nuvio.nativelegacy.audiosync.SyncLog
@@ -183,6 +185,8 @@ object NvPlayer {
     // probing, -1 none. pedirJa starts the network probe now instead of at 5 s.
     @JvmStatic external fun nativeFpsContentor(pedirJa: Boolean): Float
     @JvmStatic external fun nativeStereoDownmix(): Boolean
+    // Ajustes > Saida de audio (0 Automatico .. 7 Estereo; SaidaAudioEscolha).
+    @JvmStatic external fun nativeSaidaAudio(): Int
     @JvmStatic external fun nativeEvento(tipo: Int, a: Int, b: Int)
     // flags (#287): 1 = forcada (SELECTION_FLAG_FORCED), 2 = SDH
     // (ROLE_FLAG_DESCRIBES_MUSIC_AND_SOUND); nome = Format.label.
@@ -199,6 +203,11 @@ object NvPlayer {
     @JvmStatic external fun nativeHdr(hdr: String, dv: Int, atmos: Int)
     @JvmStatic external fun nativeErroTexto(texto: String)
     @JvmStatic external fun nativeAudioLog(texto: String)
+    /** The FFmpeg renderer's [audio-out] lines into the app log (#345). */
+    @JvmStatic fun logAudioSaida(linha: String) {
+        try { nativeAudioLog(linha) } catch (_: UnsatisfiedLinkError) { }
+    }
+    private fun saidaAudioAtual(): Int = try { nativeSaidaAudio() } catch (_: UnsatisfiedLinkError) { 0 }
     @JvmStatic external fun nativeRetomada(geracao: Int, aceita: Int)
     @JvmStatic external fun nativeFitPassiva(rede: Long, geracao: Int, origem: String, kbps: IntArray, fimMs: Long)
     @JvmStatic external fun nativeAudioEstado(fmt: Int)
@@ -677,6 +686,8 @@ object NvPlayer {
 
     private class RecursosPlayer(val carga: CargaPlayer, val alvoMs: Int, val idiomaAudio: String = "") {
         val stereoDownmix = nativeStereoDownmix()
+        val saidaEscolha = saidaAudioAtual()
+        var saida: SaidaAudio? = null
         lateinit var p: ExoPlayer
         lateinit var origem: OrigemPlayer
         lateinit var rede: (Long) -> DataSource.Factory
@@ -1007,7 +1018,7 @@ object NvPlayer {
             val r = s?.recursos
             if (preparoPedido == pedidosPreparo.get() && s != null && r != null && s.token == token &&
                 s.url == url && s.cab == cabecalhos && s.inicioMs == inicio && s.fracao == f &&
-                s.idiomaAudio == idiomaAudio && r.stereoDownmix == nativeStereoDownmix() &&
+                s.idiomaAudio == idiomaAudio && r.stereoDownmix == nativeStereoDownmix() && r.saidaEscolha == saidaAudioAtual() &&
                 s.buffer == bufferPreset && s.cacheMb == cacheMbPedido && (!r.construido() || r.p.playerError == null) &&
                 (f == 0 || s.inicioAceito || s.fracaoPendente > 0)) {
                 preparo = null
@@ -1663,14 +1674,26 @@ object NvPlayer {
             // The sync-by-audio listener (Reshaped's PlaybackAudioTap) and the
             // PCM/bitstream report sit at the sink input; F07 gain stays in its processors.
             val reserva = ReservaAudio(act).also { r.reserva = it }
+            // Saida de audio: the platform renderer refuses what FFmpeg must convert
+            // (SaidaAudio); float output only for LPCM 24 (Sonic needs integer PCM:
+            // at another speed SaidaAudioSink hands 16 bits down).
+            val saida = SaidaAudio(act, r.saidaEscolha) { r.velocidadePcm }.also { r.saida = it }
             r.renderizadores = object : androidx.media3.exoplayer.DefaultRenderersFactory(act) {
                 override fun buildAudioSink(context: Context, enableFloatOutput: Boolean,
                                             enableAudioTrackPlaybackParams: Boolean): AudioSink =
-                    // Sonic needs integer PCM; float output bypasses audio processors.
-                    SaidaAudioSink(reserva.controlador.wrapAudioSink(DefaultAudioSink.Builder(context).setEnableFloatOutput(false)
+                    SaidaAudioSink(reserva.controlador.wrapAudioSink(DefaultAudioSink.Builder(context).setEnableFloatOutput(saida.floatAbaixo)
                         .setEnableAudioTrackPlaybackParams(false)
                         .setAudioProcessors(if (r.stereoDownmix) arrayOf(stereoDownmixProcessor(), r.proc) else arrayOf(r.proc)).build()),
-                        r.estadoAudio, { r.velocidadePcm || r.stereoDownmix }, { r.adotado })
+                        r.estadoAudio, { r.velocidadePcm || r.stereoDownmix }, { r.adotado },
+                        { saida.aceitaBitstream(it) }, { saida.floatPermitido() }, saida.floatAbaixo,
+                        { r.proc.ganho }, r.stereoDownmix)
+
+                override fun buildAudioRenderers(context: Context, extensionRendererMode: Int,
+                                                 mediaCodecSelector: MediaCodecSelector, enableDecoderFallback: Boolean,
+                                                 audioSink: AudioSink, eventHandler: Handler,
+                                                 eventListener: AudioRendererEventListener, out: ArrayList<Renderer>) =
+                    saida.renderers(getCodecAdapterFactory(), mediaCodecSelector, enableDecoderFallback,
+                        audioSink, eventHandler, eventListener, out)
             }.setExtensionRendererMode(androidx.media3.exoplayer.DefaultRenderersFactory.EXTENSION_RENDERER_MODE_ON)
                 .setEnableDecoderFallback(true)
             // Reshaped's audio tap: compressed audio is copied as it is demuxed (ahead of playback).
@@ -1697,7 +1720,8 @@ object NvPlayer {
             reserva.controlador.setSpotSource(url, url, http, DefaultExtractorsFactory(),
                 localEngine = limited || adaptativo || urlLocal(url))
             if (construir) construirPlayer(act, r)
-            Log.i(TAG, "[audio] stereoDownmix=${r.stereoDownmix} forcePcm=${r.stereoDownmix} tunnelingAllowed=${!r.stereoDownmix}")
+            Log.i(TAG, "[audio] saida=${r.saidaEscolha} stereoDownmix=${r.stereoDownmix} forcePcm=${r.stereoDownmix} " +
+                "tunnelingAllowed=${!r.stereoDownmix && r.saida?.tunelPermitido() != false} route=${r.saida?.rota()}")
             Log.i(TAG, "[player] buffer preset=$preset min=${minMs / 1000}s max=${maxMs / 1000}s teto=${bytes shr 20}MB preparo=$preparando")
             return r
         } catch (e: Exception) {
@@ -1714,7 +1738,8 @@ object NvPlayer {
         val seletor = if (r.idiomaAudio.isNotEmpty()) SeletorAudioPreparo(act, r.idiomaAudio)
                       else DefaultTrackSelector(act)
         seletor.parameters = seletor.parameters.buildUpon()
-            .setTunnelingEnabled(nativeTunneling() && !r.stereoDownmix).build()
+            // Converting (Dolby, Stereo) or float output: no tunneling (SaidaAudioEscolha.tunelPermitido).
+            .setTunnelingEnabled(nativeTunneling() && !r.stereoDownmix && r.saida?.tunelPermitido() != false).build()
         builder.setTrackSelector(seletor)
         r.fioPreparo?.let { builder.setPlaybackLooper(it.looper) }
         r.bandaPreparo?.let { builder.setBandwidthMeter(it) }
@@ -2814,6 +2839,7 @@ object NvPlayer {
         override fun onAudioInputFormatChanged(eventTime: AnalyticsListener.EventTime, format: Format,
                                                decoderReuseEvaluation: DecoderReuseEvaluation?) {
             relatarAudio(minha, "entrada mime=${format.sampleMimeType} canais=${format.channelCount} hz=${format.sampleRate}")
+            if (atual(minha)) recursosAtuais?.saida?.let { relatarAudio(minha, it.linha(format)) }
             if (atual(minha)) entradaDoador = DoadorFonte.ehDoador(format)
         }
 

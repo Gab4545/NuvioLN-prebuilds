@@ -62,7 +62,6 @@ with tempfile.TemporaryDirectory(prefix="nuvio-cacheboost-android-", dir=os.envi
     deps.append(aar_jar("androidx.core", "core", "1.13.1", tmp))
     deps.append(jar("androidx.annotation", "annotation-jvm", "1.6.0"))
     deps.append(aar_jar("androidx.annotation", "annotation-experimental", "1.4.0", tmp))
-    deps.append(aar_jar("org.jellyfin.media3", "media3-ffmpeg-decoder", "1.8.0+1", tmp))
     guava = jar("com.google.guava", "guava", "33.3.1-android")
     deps.append(guava)
     sources = [kt / n for n in ("NvPlayer.kt", "ParaleloDataSource.kt", "PassivoMedidor.kt", "NuvioActivity.kt",
@@ -76,9 +75,12 @@ with tempfile.TemporaryDirectory(prefix="nuvio-cacheboost-android-", dir=os.envi
                                    "SubtitleAudioAligner.kt", "SubtitleCandidatePool.kt", "SubtitleSpeechTrack.kt",
                                    "SyncLog.kt")] + \
         [kt.parents[2] / "androidx" / "media3" / "decoder" / "ffmpeg" / "AudioSyncFfmpegDecoder.kt"]
-    java_roots = []
+    # FFmpeg audio classes vendored from NuvioTV (Java, next to AudioSyncFfmpegDecoder.kt).
+    ffmpeg_java = kt.parents[2] / "androidx" / "media3" / "decoder" / "ffmpeg"
+    sources += sorted(ffmpeg_java.glob("*.java"))
+    java_roots = ["-Xjava-source-roots=" + str(kt.parents[2])]
     if sdl.is_dir():
-        java_roots = ["-Xjava-source-roots=" + str(sdl)]
+        java_roots += ["-Xjava-source-roots=" + str(sdl)]
         sources.append(sdl)
     else:
         # A Activity real so devolve o foco aqui; SDL nao e necessario neste teste.
@@ -96,7 +98,7 @@ with tempfile.TemporaryDirectory(prefix="nuvio-cacheboost-android-", dir=os.envi
         print("note: SDL Java sources missing; NuvioActivity.kt stubbed here")
     kotlinc(sources, tmp / "app", os.pathsep.join(map(str, deps)), java_roots + (["-Werror"] if os.environ.get("NV_KT_WERROR") else []))
     print("compile-check: NvPlayer/CacheMidia/CacheSessao/GanhoMath/GanhoAudioProcessor (+ParaleloDataSource/PassivoMedidor"
-          + ("/NuvioActivity" if java_roots else "") + ") against android-35 + Media3 1.8.0: OK")
+          + ("/NuvioActivity" if sdl.is_dir() else "") + ") against android-35 + Media3 1.8.0: OK")
 
     replay = tmp / "Replay.kt"
     replay.write_text(r"""

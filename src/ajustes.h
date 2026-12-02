@@ -940,4 +940,5 @@ int ajustes_buffer_conversion_connections(void);
 int ajustes_buffer_conversion_stream(void);
 
 int ajustes_android_estereo(void); /* Android stereo PCM downmix */
+int ajustes_android_saida_audio(void); /* Android audio output: 0 Auto, 1 Original, 2 LPCM 24, 3 LPCM 16, 4 DD 5.1, 5 DD+ 5.1, 6 DD 2.0, 7 Stereo */
 #endif

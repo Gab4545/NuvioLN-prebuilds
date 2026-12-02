@@ -2,6 +2,7 @@
 
 package androidx.media3.decoder.ffmpeg
 
+import androidx.media3.common.C
 import androidx.media3.common.Format
 
 /**
@@ -11,14 +12,16 @@ import androidx.media3.common.Format
  * FFmpeg's channel order (FL, FR, FC, LFE, ...).
  */
 internal class AudioSyncFfmpegDecoder(format: Format) {
-    // Upstream Media3 1.8.0 constructor (Jellyfin's media3-ffmpeg-decoder and our own AAR):
-    // Reshaped's 7-argument form belongs to its downmix fork of the extension.
+    // NuvioTV's 7-argument constructor (the decoder vendored in this package):
+    // no downmix (0 channels, no layout), float PCM.
     private val decoder = FfmpegAudioDecoder(
         format,
         BUFFER_COUNT,
         BUFFER_COUNT,
         format.maxInputSize.takeIf { it > 0 } ?: DEFAULT_INPUT_SIZE,
-        /* outputFloat= */ true,
+        0,
+        null,
+        C.ENCODING_PCM_FLOAT,
     )
 
     val name: String get() = decoder.name

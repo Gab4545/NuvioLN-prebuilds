@@ -592,7 +592,7 @@ static void rPacoteRem(void) {   // um pacote sai e os outros fecham o espaco
 // --- som e video desta TV ---------------------------------------------------------------
 static void rDts(void) {   // DTS -> estereo (2 caixas) ou 5.1 (6 caixas); .tpk desligado: so a TV
 #ifdef NV_ANDROID
-  int s51 = valor[AJ_DTS_AC3] == 0, i;   // Android: 0 = Original (todos os canais), 1 = Estereo
+  int s51 = valor[AJ_DTS_AC3] < 6, i;   // Android: Automatico..Dolby Digital+ 5.1 = multicanal; 6 DD 2.0, 7 Estereo
 #else
   int s51 = valor[AJ_DTS_AC3] == 1, i;
 #endif

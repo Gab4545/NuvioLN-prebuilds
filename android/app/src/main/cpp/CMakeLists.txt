@@ -153,8 +153,9 @@ target_link_libraries(main PRIVATE SDL2::SDL2 SDL2_image SDL2_ttf webpdemux webp
 # com o ~1 MB do bionic. O nucleo tem vetores grandes na pilha dos fios.
 target_link_options(main PRIVATE "-Wl,--wrap=pthread_create" "-Wl,--wrap=fclose" "-Wl,--wrap=rename")
 
-# Seek-bar thumbnails made on the device (src/miniatura*.c): a thumbnail-only
-# static FFmpeg per ABI, built by tools/android/ffmpeg-miniaturas.sh. Without
+# Seek-bar thumbnails made on the device (src/miniatura*.c) and the audio
+# donor (src/dts/doador_android.c): a small static FFmpeg per ABI, built by
+# tools/android/ffmpeg-miniaturas.sh. Without
 # the folder the app builds as before and the seek bar has no thumbnails.
 # --exclude-libs keeps its symbols private to libmain (Media3's FFmpeg audio
 # decoder is a separate .so with its own copy).
@@ -166,8 +167,19 @@ if(NUVIO_MINI_FFMPEG AND NOT EXISTS "${MINI_FF}/lib/libavcodec.a")
 elseif(NUVIO_MINI_FFMPEG)
   target_compile_definitions(main PRIVATE NV_MINI_FFMPEG)
   target_include_directories(main PRIVATE "${MINI_FF}/include")
-  target_link_libraries(main PRIVATE "${MINI_FF}/lib/libavformat.a" "${MINI_FF}/lib/libavcodec.a" "${MINI_FF}/lib/libavutil.a")
-  target_link_options(main PRIVATE "-Wl,--exclude-libs,libavformat.a:libavcodec.a:libavutil.a")
+  # The audio donor (src/dts/doador_android.c) needs libswresample (the match
+  # decodes both audios to mono); a cache built before it was added has none:
+  # thumbnails only, the donor engine reports itself unavailable.
+  if(EXISTS "${MINI_FF}/lib/libswresample.a")
+    target_compile_definitions(main PRIVATE NV_MINI_SWR)
+    target_link_libraries(main PRIVATE "${MINI_FF}/lib/libavformat.a" "${MINI_FF}/lib/libavcodec.a"
+                          "${MINI_FF}/lib/libswresample.a" "${MINI_FF}/lib/libavutil.a")
+    target_link_options(main PRIVATE "-Wl,--exclude-libs,libavformat.a:libavcodec.a:libswresample.a:libavutil.a")
+  else()
+    message(WARNING "thumbnail FFmpeg in ${MINI_FF} has no libswresample.a (rerun tools/android/ffmpeg-miniaturas.sh): ${ANDROID_ABI} without the audio donor")
+    target_link_libraries(main PRIVATE "${MINI_FF}/lib/libavformat.a" "${MINI_FF}/lib/libavcodec.a" "${MINI_FF}/lib/libavutil.a")
+    target_link_options(main PRIVATE "-Wl,--exclude-libs,libavformat.a:libavcodec.a:libavutil.a")
+  endif()
 endif()
 
 # Nucleo EBML/NAL do mkv.c em Rust (piloto, docs/plans/rust-mapa.md): so com a

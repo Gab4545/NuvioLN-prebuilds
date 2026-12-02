@@ -5780,7 +5780,7 @@ void player_atualizar(float dt, Uint32 agora) {
         else if (retomarFonteSeg >= 0.0 || retomarPct > 0) {
           if (retomadaNaPreparacao) { printf("[player] retomada: a abertura nao aplicou o ponto salvo; seek depois do pronto\n"); fflush(stdout); }
           marco("abrir: seek para o ponto salvo");
-          video_buscar(retomarFonteSeg >= 0.0 ? retomarFonteSeg : d*retomarPct/100.0);
+          video_tpk_buscar_retomada(retomarFonteSeg >= 0.0 ? retomarFonteSeg : d*retomarPct/100.0);
         }
       }
 #else

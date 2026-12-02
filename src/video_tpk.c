@@ -142,9 +142,12 @@ static atomic_int temErroDetalhe;
 // Counted from the first FRAME, not from EV_TOCANDO - see escolhasPendentes.
 static volatile int comecou;                 // the FRAME arrived (not EV_TOCANDO)
 static Uint32 comecouEm;                     // when the frame arrived (SDL clock)
-// The frame evidence, Tizen 4/5 only: an absolute position opens the gate on a
-// resumed episode before anything is decoded (src/firstframe.h).
+// The frame evidence, every Tizen: an absolute position opens the gate on a
+// resumed episode before anything is decoded (src/firstframe.h; log 16 on
+// Tizen 9 printed "first frame at 156.42s" the moment the player reopened).
+// Stepped ONCE per tick (escolhasPendentes); quadroVisto is that tick's answer.
 static NvFirstFrame firstFrame;
+static int quadroVisto;
 static volatile int audioComecou;            // audio only needs the first tick
 static int audioPend = -1, legPend = -1;     // choice waiting to be written
 // A seek landing right after a track write resets demuxer selection to track 0.
@@ -248,8 +251,15 @@ static atomic_int adiPedidoMs = -1;
 static atomic_int buscaAlvoMs = -1;
 #ifdef NV_TPK40
 // A seek asked for before a frame is decoded. Coalesced: only the latest target
-// matters, and it leaves when the gate opens (escolhasPendentes).
+// matters, and it leaves when the gate opens (escolhasPendentes), or
+// FIRST_SEEK_PRAZO_MS after playback started if the gate never opens (a stall
+// at the start must not swallow every seek).
 static double firstSeekPend = -1.0;
+static Uint32 firstSeekTocandoEm;            // playing with a seek held, since
+#define FIRST_SEEK_PRAZO_MS 8000u
+// 1 while video_buscar runs for a seek that must not be held: the app's own
+// resume seek (video_tpk_buscar_retomada) and a held seek leaving.
+static int buscaSemPortao;
 #endif
 // ---- RELOGIO DA LEGENDA (dono 25/10) ------------------------------------------
 // Leituras reais da posicao, carimbadas pelo host no MEIO da consulta
@@ -1904,9 +1914,9 @@ static void abrirSessao(void) {
   audioNaoSup = faixasLidas = audioLogado = 0;
   comecou = 0; comecouEm = 0; audioComecou = 0; audioPend = legPend = -1; legReescrever = -1;
 #ifdef NV_TPK40
-  firstSeekPend = -1.0;
+  firstSeekPend = -1.0; firstSeekTocandoEm = 0;
 #endif
-  nv_firstframe_reset(&firstFrame);
+  nv_firstframe_reset(&firstFrame); quadroVisto = 0;
   legEscrito = -1; seekNearWrite = 0; legEsperaSeekEm = 0;
   atomic_store(&legSeekChegou, 0);
   if (!travaLeg) travaLeg = SDL_CreateMutex();
@@ -3281,42 +3291,50 @@ static void sondaMkv(double pos) {
 // when it fell after the first frame (see the commit message for the table); the
 // one session where it worked was the one whose buffer was slow.
 #define LEG_ACOMODAR_MS 2500u
-// The frame is proven by the position passing 0.25 s - the same signal the hole
-// of #188 uses (player.c). It is the only "there is a picture" evidence Tizen
-// exposes through .NET. Deliberately no ceiling: the one slow-buffer session that
-// worked took 4519 ms, so a timeout would fire mid-buffer and restore the bug.
-#define LEG_QUADRO_S   0.25
+// The frame is proven by the position MOVING 0.10 s away from the first reading
+// after ready (src/firstframe.h, #18 KeijoMika), on every Tizen. It used to be
+// "position past 0.25 s", which a resume satisfies at once: the player reports
+// the resume target before any frame is decoded. It is the only "there is a
+// picture" evidence Tizen exposes through .NET. Deliberately no ceiling: the one
+// slow-buffer session that worked took 4519 ms, so a timeout would fire
+// mid-buffer and restore the bug.
 // Progressivo: o relogio cru do player (video_pos ainda soma o deslocamento).
+// Advances the gate's state: call it once per tick (escolhasPendentes).
 static int temQuadro(void) {
   double p = cv.ativo && cv.prog ? (hPos && pronto ? hPos() / 1000.0 : 0) : posReal();
-#ifdef NV_TPK40
-  // Tizen 4/5: advancement, not magnitude. A bare position reads the resume target
-  // on a resumed episode and opened this gate with no frame decoded.
   return nv_firstframe_step(&firstFrame, pronto, p);
-#else
-  return pronto && p >= LEG_QUADRO_S;
-#endif
 }
 static void escolhasPendentes(void) {
   Uint32 agora = SDL_GetTicks();
+  quadroVisto = temQuadro();
 #ifdef NV_TPK40
-  // Advance the gate first so a held seek dispatches on the exact frame the gate
-  // opens, before any deferred audio or subtitle write on the same tick.
-  if (temQuadro() && firstSeekPend >= 0.0) {
-    double target = firstSeekPend;
-    firstSeekPend = -1.0;
-    printf("[video] held seek sent at the first frame: %.3f s\n", target);
-    fflush(stdout);
-    video_buscar(target);
+  // Tizen 4/5: a seek held before the first frame leaves on the tick the gate
+  // opens, before any deferred audio or subtitle write. If the gate never opens
+  // (a stall at the start), it leaves FIRST_SEEK_PRAZO_MS after playing began.
+  if (firstSeekPend >= 0.0) {
+    if (!tocando) firstSeekTocandoEm = 0;
+    else if (!firstSeekTocandoEm) firstSeekTocandoEm = agora ? agora : 1u;
+    int prazo = firstSeekTocandoEm && (Sint32)(agora - firstSeekTocandoEm) >= (Sint32)FIRST_SEEK_PRAZO_MS;
+    if (quadroVisto || prazo) {
+      double target = firstSeekPend;
+      firstSeekPend = -1.0; firstSeekTocandoEm = 0;
+      printf(quadroVisto ? "[video] held seek sent at the first frame: %.3f s\n"
+                         : "[video] held seek sent: no first frame 8 s after playing began: %.3f s\n",
+             target);
+      fflush(stdout);
+      buscaSemPortao = 1;
+      video_buscar(target);
+      buscaSemPortao = 0;
+    }
   }
   // Tizen 4/5: the host accepting Start is not a decoded frame, so an audio write
   // here lands in a demuxer that is not ready. On a resume it never was "the first
   // tick" either: the position reads the resume target at once.
-  if (!audioComecou && temQuadro()) audioComecou = 1;
+  if (!audioComecou && quadroVisto) audioComecou = 1;
 #else
   // Audio keeps its own state on the other targets: it leaves on the first tick and
   // never had this defect there, so it must not be made to wait for the frame.
-  if (!audioComecou && (tocando || temQuadro())) audioComecou = 1;
+  if (!audioComecou && (tocando || quadroVisto)) audioComecou = 1;
 #endif
 #ifdef NV_TPK40
   if (audioComecou && audioPend >= 0 && atomic_load(&buscaAlvoMs) < 0) {
@@ -3329,11 +3347,11 @@ static void escolhasPendentes(void) {
     if (hEscolher) hEscolher(0, faixaAudio[i].numero);
   }
   // The subtitle window counts from this, the first frame.
-  if (!comecou && temQuadro()) {
+  if (!comecou && quadroVisto) {
     comecou = 1; comecouEm = agora;
-    // The position is the frame evidence and this logs it: on a RESUMED episode
-    // the seek target can read >= LEG_QUADRO_S before any frame is decoded, and
-    // the log would show "first frame" at 2730.12s one tick into the session.
+    // The position is the frame evidence and this logs it. With the old "past
+    // 0.25 s" test a RESUMED episode logged "first frame" at 2730.12s one tick
+    // into the session; now the clock must have moved.
     printf("[video] tpk: first frame at %.2fs\n", video_pos());
     if (cv.ativo && !cv.tocou)
       printf("[dts-tpk] primeiro quadro do convertido %u ms depois de abrir (modo %s, %s)\n",
@@ -4029,7 +4047,7 @@ void video_bombear(void) {
 #ifdef NV_TPK40
   // Tizen 4/5: wait for a decoded frame before sending a host seek after a
   // reconnect or reopen; progressive converted streams reopen a new URL instead.
-  if (reconBuscarMs >= 0 && pronto && tocando && ((cv.ativo && cv.prog) || temQuadro())) {
+  if (reconBuscarMs >= 0 && pronto && tocando && ((cv.ativo && cv.prog) || quadroVisto)) {
 #else
   if (reconBuscarMs >= 0 && pronto && tocando) {
 #endif
@@ -4240,9 +4258,9 @@ void video_parar(void) {
   capmkv_zerar();   // fio de capitulos em voo nao alimenta o proximo titulo
   audioPend = legPend = -1; comecou = 0; comecouEm = 0; audioComecou = 0; legReescrever = -1;
 #ifdef NV_TPK40
-  firstSeekPend = -1.0;
+  firstSeekPend = -1.0; firstSeekTocandoEm = 0;
 #endif
-  nv_firstframe_reset(&firstFrame);
+  nv_firstframe_reset(&firstFrame); quadroVisto = 0;
   legEscrito = -1; seekNearWrite = 0; legEsperaSeekEm = 0;
   atomic_store(&legSeekChegou, 0);
   legendaLimpar(1);
@@ -4311,7 +4329,10 @@ void video_buscar(double s) {
   // the reconnect then retries the same impossible seek. Hold the latest target and
   // let escolhasPendentes send it once the gate opens. Progressive converted streams
   // reopen a new HTTP stream instead of calling buscarHost, so they pass through.
-  if (!firstFrame.arrived && !(cv.ativo && cv.prog)) {
+  // So do the app's own resume seek (player.c already waits for pronto+tocando;
+  // holding it would play the episode start before jumping) and a held seek
+  // leaving (buscaSemPortao).
+  if (!firstFrame.arrived && !(cv.ativo && cv.prog) && !buscaSemPortao) {
     firstSeekPend = s;
     printf("[video] seek to %.3f s held until the first frame\n", s);
     fflush(stdout);
@@ -4623,6 +4644,17 @@ int video_busca_em_voo(void) {
          || firstSeekPend >= 0.0
 #endif
          ;
+}
+// The app's own resume seek (player.c, after pronto + tocando): never held for
+// the first frame on Tizen 4/5 (#18 fix-up); a plain seek everywhere else.
+void video_tpk_buscar_retomada(double s) {
+#ifdef NV_TPK40
+  buscaSemPortao = 1;
+  video_buscar(s);
+  buscaSemPortao = 0;
+#else
+  video_buscar(s);
+#endif
 }
 unsigned video_busca_falhas(void) { return atomic_load(&buscaFalhas); }
 // The TV itself still seeking (sent, not confirmed, or reopening): without the

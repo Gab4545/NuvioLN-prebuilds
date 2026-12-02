@@ -139,7 +139,9 @@
 #define MKVASS_RECUO_MAX_MS 8000L
 #endif
 static long pausasCdn;   // how many CDN pauses the module has made (tests)
-static _Atomic long pontosLidos; // how many points the playhead search examined (tests)
+#ifdef MKVASS_CONTAR_PONTOS
+static _Atomic long pontosLidos; // how many points the playhead search examined (tests only)
+#endif
 // #385: os fios do mkvass sao leitura LATERAL ao video (rede_lateral). Fraca:
 // os testes que trocam rede.c por um transporte local nao precisam defini-la.
 /* Network use of the subtitle reader (owner 24/11/2026, burn-in sound after
@@ -181,7 +183,9 @@ static int conexaoRecusada(int e) { return e == 6 || e == 7 || e == 35; }
 #define MKVASS_BOCA_SEG 5.0
 // Reopen in both directions when the playhead moves away from where the mouth
 // sealed. A backward seek also lands on an unread cluster and would otherwise
-// wait for the full window scan.
+// wait for the full window scan. Plain playback also crosses 5 s every 5 s;
+// then the playhead's cluster is usually read already and the mouth seals
+// again at once (one cheap search, no read).
 #define BOCA_REABRE(pos, bocaPos) (fabs((pos) - (bocaPos)) > MKVASS_BOCA_SEG)
 // Fora do urgente, uma entrega a cada isto no maximo: cada entrega reparseia
 // o corpo inteiro (legenda.c e libass).
@@ -3250,7 +3254,9 @@ static int pontoDoPlayhead(const Fio *f, double pos) {
   while (lo <= hi) {
     int m = lo + (hi - lo) / 2;
     double t = segundosDe(f, f->pontos[m].tempo);
+#ifdef MKVASS_CONTAR_PONTOS
     atomic_fetch_add_explicit(&pontosLidos, 1, memory_order_relaxed);
+#endif
     if (t <= pos) { achou = m; lo = m + 1; } else hi = m - 1;
   }
   return achou;
@@ -3377,19 +3383,14 @@ static int varrerLaco(Fio *f) {
       }
       if (f->varreInteira) posicionarVarredura(f, pos);
       // Instant-first mode: while the playhead's cluster is unread, target it
-      // first so current speech arrives on the first read. Reopen after a seek
-      // in either direction so a new position does not wait for the window scan.
+      // first so current speech arrives on the first read. Reopen when the
+      // playhead moves > 5 s either way (a seek, or plain playback: see
+      // BOCA_REABRE) so a new position does not wait for the window scan.
       if (f->bocaSelada && BOCA_REABRE(pos, f->bocaPos)) f->bocaSelada = 0;
-      // Tizen 4/5 only (`NV_TPK40`, the NV_TPK40 package). The measured case is a
-      // Tizen 5.0 set whose demuxer starts the scan far from the playhead; there
-      // is no log from a Tizen 6+ one, so the ordering stays where the evidence
-      // is. The binary search below is not gated: it is the same answer, cheaper,
-      // on every target.
-#ifdef NV_TPK40
+      // Every target (#20 fix-up): this scan path (tracks missing from Cues, or
+      // Cues unreadable) is shared C with nothing Tizen-4/5 specific in it.
+      // First measured on a Tizen 5.0 set (KeijoMika).
       int boca = !f->bocaSelada;
-#else
-      int boca = 0;
-#endif
       i = proximoVarre(f, pos, boca);
       // If the playhead's cluster is already read or missing, seal the mouth,
       // move the mark to the current playhead and fall back to normal scan in

@@ -4,7 +4,7 @@
 //
 // This test isolates the next-chunk choice (proximoVarre), which is where the order is decided. It includes src/mkvass.c to reach the static function, the same pattern as tests/faixas_sem_tv.c.
 //
-// The order is gated to the Tizen 4/5 package (NV_TPK40) inside mkvass.c, so both sides are built: with the define the mouth must pick the instant, and without it the scan must behave exactly as it did before.
+// The order runs on every target (#20 fix-up; first measured on Tizen 5.0). The search counter is test-only (MKVASS_CONTAR_PONTOS).
 //
 //   bash tests/mkvass_boca_ordem.sh
 
@@ -66,9 +66,9 @@ int main(void) {
   f.nPontos = 2;
   ok(proximoVarre(&f, 40.0, 1) == 1, "the instant wins even with an earlier point in the list");
 
-  // The binary search is not gated: on any target it returns the instant's
-  // point, it is only cheaper. What is gated is the ORDER the scan reads in, so
-  // without NV_TPK40 the scan must behave as it always did.
+  // The binary search returns the instant's point, only cheaper than a walk;
+  // with the mouth off (boca = 0) the scan must still choose a chunk as it
+  // always did.
   {
     static Ponto grande[3129];
     int k;

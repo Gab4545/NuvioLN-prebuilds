@@ -1,11 +1,26 @@
 # Plan: vectors on the GPU, blur only where needed (handoff, 02/12/2026)
 
-Status (02/12/2026, after log 9): GPU subtitles removed (log 8); texture
-atlas fixed On (log 9); picture sync defaults 171/208. Next: TV log of the
-build after `ASS: atlas fixed On`; see "Log 9" for what to read. Branch
-`ccr-47095d5d-b2r5v9`.
+Status (02/12/2026, after logs 10-11): GPU subtitles removed (log 8); atlas
+fixed On and Every frame fixed Auto (log 9); picture sync 171/208; render
+modes make no difference on Fate (logs 10-11). Branch `ccr-47095d5d-b2r5v9`.
 
 ## 0. Handoff (02/12/2026)
+
+### Logs 10-11 (build 2 Dec 00:18, atlas + Every frame fixed): render modes
+- Fate OP, same stretches (109.9-155 s, 156-199 s): High / Medium / Low auto
+  are the same: libassA 18-27 ms, render 28-41 ms in all three (Low draws
+  text at 50 % and saves nothing). Fate's cost is per line (~1,000-1,270
+  active lines: parse/layout), not pixels. Keep High auto; no row change.
+- Fate: free RAM 219-251 MB (High), 284-310 (Low/Medium); TV 311-358 % busy.
+- Kaguya 22:12 after a seek: UI 21-27 fps for ~30 s, but TV busy 397 % with
+  the app at 69 % (nv-assrender 23 %): the TV itself (seek, position query
+  avg 73 ms / max 774 ms), not the subtitles. Rest of Kaguya 56-60 fps.
+- Apothecary OP (40-77 s): every picture on time (224-234 of ~240 one-frame
+  steps), render 20-29 ms, UI 48-58 fps.
+- scan:signs / scan:snap were masked by logrede.c ("word:...=" looks like a
+  URL scheme): renamed scan-signs / scan-snap.
+Kept on purpose: the CPU flatten and per-image path, the fallback when a TV's
+GL lacks the batched draw (only the S95C has run the atlas so far).
 
 ### Log 9 (same 1 Dec 22:00 build, GPU off): Texture atlas On vs Off -> fixed On
 Fate/strange Fake OP (equal libass load, libassA 27 ms): atlas On render

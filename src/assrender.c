@@ -2968,8 +2968,8 @@ static void ass_frame_chaves(AssCpuFrame *f) {
  * libass pass A / B, rigid misses, copy/merge, flatten, texture keys). Under
  * assFilaTrava. */
 enum { CU_SCAN, CU_A, CU_B, CU_MISS, CU_COPIA, CU_FLAT, CU_CHAVE, CU_SINAIS, CU_SNAP, CU_N };
-/* scan = forecast + signs + snapshot; scan:signs and scan:snap are its parts (log 9: Fate scan 6-8 ms on the S95C). */
-static const char *const cuNome[CU_N] = { "scan", "libassA", "libassB", "misses", "copy", "flat", "keys", "scan:signs", "scan:snap" };
+/* scan = forecast + signs + snapshot; scan-signs and scan-snap are its parts (log 9: Fate scan 6-8 ms on the S95C). */
+static const char *const cuNome[CU_N] = { "scan", "libassA", "libassB", "misses", "copy", "flat", "keys", "scan-signs", "scan-snap" };   /* no "x:" names: logrede.c masks "word:...=" as a URL scheme */
 static double cuSoma[CU_N], cuMax[CU_N];
 static long cuQuadros, cuEventos, cuAtivos;
 static double ass_ms_desde(const struct timespec *t0) {

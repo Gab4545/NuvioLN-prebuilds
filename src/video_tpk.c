@@ -1815,6 +1815,34 @@ double video_tpk_mf_alvo_estado(int ready, int reopening, double keptPos, int re
   return video_tpk_mf_alvo(reopening, keptPos, pendMs, seekAgeMs, seekTarget,
                            ready ? nowPos : 0.0, from);
 }
+static void guardarMkv(const MkvFaixa *fx, int n);
+/* Resume by percent (owner 02/12/2026, logs 17-18, Kaguya at 89%): the TV
+ * opened before the file's length was known, so the open could not carry the
+ * point. It played from 0:00 for ~2 s, then the app seeked, and the subtitle
+ * reader, seeing 0:00, threw away the lines it had fetched for the resume
+ * point. The check before the open (mfEsperarAntes) gives the subtitle
+ * pre-fetch time to read the header: read the length from it now, without
+ * the network, so hostAbrir sends the point with the open (X-Nuvio-Start). */
+static void mfDuracaoAntesDeAbrir(void) {
+  unsigned char *cab = NULL; long cabN = 0;
+  MkvFaixa *fx;
+  int n;
+  if (mkvDurArq > 0 || ini.estado != 0 || ini.enviado || ini.seg > 1.0 || ini.pct <= 0 || !urlAtual[0]) return;
+  if (!mkvass_cabecalho(urlAtual, NULL, NULL) || !mkvass_cabecalho(urlAtual, &cab, &cabN)) {
+    printf("[video] saved point: the subtitle pre-fetch has no header yet, the file's length stays unknown\n");
+    fflush(stdout);
+    return;
+  }
+  fx = calloc(MKV_MAX_FAIXAS, sizeof *fx);
+  n = fx ? mkv_faixas_do_trecho(cab, cabN, fx, MKV_MAX_FAIXAS, NULL, 0, NULL) : 0;
+  if (n > 0 && mkvEstado == 1) {
+    printf("[mkv] sonda pelo trecho da pre-busca (%ld bytes, sem rede, antes de abrir): %d faixa(s)\n", cabN, n);
+    guardarMkv(fx, n); mkvEstado = 3;
+  } else mkvDurArq = mkv_ultima_duracao();   // Info comes before Tracks: the length reads from a cut header too
+  free(fx); free(cab);
+  printf("[video] saved point: file length %s before the open\n", mkvDurArq > 0 ? "read from the header" : "not in the header");
+  fflush(stdout);
+}
 static void mfBombear(void) {
   int e;
   if (mf.esperando) {
@@ -1823,6 +1851,7 @@ static void mfBombear(void) {
     if (e == MKVFIX_SONDANDO && SDL_GetTicks() - mf.esperaDesde < mf.esperaMs) return;
     mf.esperando = 0;
     if (!ativo || parado || !hAbrir) return;
+    mfDuracaoAntesDeAbrir();
     if ((mkvfix_ocultas() > 0 || mkvfix_relay()) && mkvfix_url(u, sizeof u)) {
       mf.ativo = 1;
       printf("[mkvfix] the TV opens the file through the local server (%s), %u ms\n",

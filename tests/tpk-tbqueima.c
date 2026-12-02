@@ -226,10 +226,40 @@ static void queimadoTocando(const char *url, double ponto) {
   zerarHost(); pedidos = 0;
 }
 
+// The same start with Info (TimecodeScale 1 ms, Duration 1497 s) before Tracks.
+static void cabecalhoComDuracao(void) {
+  unsigned char c[256]; long n = 0; float d = 1497000.0f; unsigned char db[4]; unsigned u;
+  memcpy(&u, &d, 4); db[0] = (unsigned char)(u >> 24); db[1] = (unsigned char)(u >> 16); db[2] = (unsigned char)(u >> 8); db[3] = (unsigned char)u;
+  montarCabecalho();
+  memcpy(c, cabMkv, 5); n = 5;                                    // EBML header
+  { static const unsigned char info[] = { 0x15, 0x49, 0xA9, 0x66, 0x80 | 14,
+      0x2A, 0xD7, 0xB1, 0x83, 0x0F, 0x42, 0x40, 0x44, 0x89, 0x84 };
+    memcpy(c + n, info, sizeof info); n += (long)sizeof info;
+    memcpy(c + n, db, 4); n += 4; }
+  memcpy(c + n, cabMkv + 5, (size_t)(cabMkvN - 5)); n += cabMkvN - 5;
+  memcpy(cabMkv, c, (size_t)n); cabMkvN = n;
+}
+
 int main(void) {
   nv_tpk_video_registrar(hAbrir, hSem, hPausar, hBuscar, hInt, hJanela, hPos);
   nv_tpk_video_registrar_faixas(hEscolher);
   video_tpk_tela_publicar(1);
+
+  // 0. Resume by PERCENT, header not read when the player opens (owner
+  //    02/12/2026, logs 17-18, Kaguya at 89%): the pre-fetch brings it during
+  //    the check before the TV opens. The open must carry the point
+  //    (89% of 1497 s), not play from 0:00 and seek after ready.
+  cabecalhoComDuracao();
+  temCab = 0; fase = 2; memoria = 1;
+  zerarHost(); pedidos = 0; resultado = TBB_BUSCANDO;
+  video_definir_reconexao(1);
+  video_tocar_retomada("http://x/kaguya.mkv", 0.0, 89.0);
+  temCab = 1;   // the subtitle pre-fetch read the header meanwhile
+  bombearPor(MF_ESPERA_MS + 300);
+  ok("percent resume, header late: one open", nAbrir == 1 && strstr(ultUrl, "kaguya.mkv") != NULL);
+  ok("percent resume, header late: the point goes with the open (89% of 1497 s)", strstr(ultCab, "X-Nuvio-Start: 13323") != NULL);
+  video_parar(); bombearPor(100); zerarHost();
+  memoria = 0;
   montarCabecalho();
 
   // 1. Header known at the open, saved point: the original opens first, at the point.

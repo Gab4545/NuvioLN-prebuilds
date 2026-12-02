@@ -5,6 +5,7 @@
 package space.nuvio.nativelegacy.mkv;
 
 import static java.lang.Math.max;
+import static java.lang.Math.min;
 
 import androidx.annotation.Nullable;
 import androidx.media3.common.ParserException;
@@ -22,6 +23,13 @@ import java.util.zip.Inflater;
 public final class MatroskaZlib {
 
   private static final int INITIAL_CAPACITY = 512;
+  /**
+   * No real sample comes near this (a DTS-HD MA frame is ~6 KB, a 4K PGS frame a few MB): a larger one is a
+   * broken or hostile file. Unbounded, a 1 MB zlib bomb took the whole heap (review 02/12/2026).
+   */
+  static final int MAX_SAMPLE_BYTES = 64 << 20;
+  /** A buffer grown past this for one big sample is dropped before the next one. */
+  private static final int KEEP_BYTES = 1 << 20;
 
   private byte[] compressed = new byte[0];
   private byte[] inflated = new byte[INITIAL_CAPACITY];
@@ -37,6 +45,10 @@ public final class MatroskaZlib {
 
   /** Reads {@code size} compressed bytes from {@code input} and returns the inflated sample. */
   public ParsableByteArray inflate(ExtractorInput input, int size) throws IOException {
+    if (size < 0 || size > MAX_SAMPLE_BYTES) {
+      throw ParserException.createForMalformedContainer(
+          "Zlib Matroska sample of " + size + " bytes", /* cause= */ null);
+    }
     if (compressed.length < size) {
       compressed = Arrays.copyOf(compressed, max(size, compressed.length * 2));
     }
@@ -54,7 +66,10 @@ public final class MatroskaZlib {
       z.reset();
     }
     z.setInput(data, offset, length);
-    grow(max(length * 4, INITIAL_CAPACITY));
+    if (inflated.length > KEEP_BYTES) {
+      inflated = new byte[INITIAL_CAPACITY];
+    }
+    grow((int) min(max(length * 4L, INITIAL_CAPACITY), MAX_SAMPLE_BYTES));
     int total = 0;
     try {
       while (!z.finished()) {
@@ -84,9 +99,14 @@ public final class MatroskaZlib {
     return sample;
   }
 
-  private void grow(int capacity) {
-    if (inflated.length < capacity) {
-      inflated = Arrays.copyOf(inflated, max(capacity, inflated.length * 2));
+  private void grow(int capacity) throws ParserException {
+    if (inflated.length >= capacity) {
+      return;
     }
+    if (inflated.length >= MAX_SAMPLE_BYTES) {
+      throw ParserException.createForMalformedContainer(
+          "Zlib Matroska sample inflates past " + (MAX_SAMPLE_BYTES >> 20) + " MB", /* cause= */ null);
+    }
+    inflated = Arrays.copyOf(inflated, (int) min(max(capacity, inflated.length * 2L), MAX_SAMPLE_BYTES));
   }
 }

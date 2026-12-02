@@ -236,13 +236,18 @@ typedef struct {
   int cruzou;                          // the redirect left the original origin: no headers
   int64_t total, pos, proxSeq;         // proxSeq: the byte after the last range (a read straight on asks more)
   int adiante;                         // blocks the next range asks for
-  volatile int parar;                  // cancelled: the reads and FFmpeg's interrupt see it
+  volatile int parar;                  // cancelled: the reads and FFmpeg's interrupt see it (PARAR/PARADO;
+                                       // rede.c reads it with __atomic_load_n)
   int falhas, status;
   long pedidos; long long lidos;
   Bloco cache[BLOCOS]; unsigned relogio;
   AVIOContext *io;
   AVFormatContext *ic;
 } Leitor;
+// The stop flag is set by other threads (stop/back, the watchdogs) while the
+// reads poll it: atomic accesses (TSan, review 02/12/2026).
+#define PARAR(l)  __atomic_store_n(&(l)->parar, 1, __ATOMIC_RELAXED)
+#define PARADO(l) __atomic_load_n(&(l)->parar, __ATOMIC_RELAXED)
 
 static double agoraMs(void) {
   struct timespec t;
@@ -250,10 +255,10 @@ static double agoraMs(void) {
   return t.tv_sec * 1000.0 + t.tv_nsec / 1e6;
 }
 static void dormirL(Leitor *l, int ms) {
-  for (; ms > 0 && !l->parar; ms -= 50) usleep(50000);
+  for (; ms > 0 && !PARADO(l); ms -= 50) usleep(50000);
 }
 static long lerFonte(Leitor *l, int64_t ini, int64_t fim, unsigned char *dst) {
-  for (int tent = 0; tent < 3 && !l->parar; tent++) {
+  for (int tent = 0; tent < 3 && !PARADO(l); tent++) {
     long n = 0; int64_t total = -1; int st = 0, cross = 0;
     char fin[8192] = "";
     const char *url = l->final[0] ? l->final : l->url;
@@ -324,11 +329,11 @@ static int buscar(Leitor *l, int64_t b) {
 }
 static int lerIo(void *u, uint8_t *dst, int quer) {
   Leitor *l = u;
-  if (l->parar) return AVERROR_EXIT;
+  if (PARADO(l)) return AVERROR_EXIT;
   if (l->pos >= l->total) return AVERROR_EOF;
   int64_t b = l->pos / BLOCO;
   Bloco *k = achar(l, b);
-  if (!k) { if (buscar(l, b) < 0) return l->parar ? AVERROR_EXIT : AVERROR(EIO); k = achar(l, b); }
+  if (!k) { if (buscar(l, b) < 0) return PARADO(l) ? AVERROR_EXIT : AVERROR(EIO); k = achar(l, b); }
   k->uso = ++l->relogio;
   int off = (int)(l->pos - b * BLOCO);
   int n = k->n - off;
@@ -349,7 +354,7 @@ static int64_t seekIo(void *u, int64_t off, int whence) {
   if (l->pos < 0) l->pos = 0;
   return l->pos;
 }
-static int interrompido(void *u) { return ((Leitor *)u)->parar; }
+static int interrompido(void *u) { return PARADO((Leitor *)u); }
 static Leitor *leitorNovo(const char *url, const char *cab) {
   Leitor *l = calloc(1, sizeof *l);
   if (!l) return NULL;
@@ -386,7 +391,7 @@ static int leitorDemux(Leitor *l, char *erro, size_t en) {
     if (got > 0) { guardarBlocos(l, 0, c, got); l->proxSeq = got; }
     free(c);
     if (got <= 0) {
-      if (l->parar) snprintf(erro, en, "cancelled");
+      if (PARADO(l)) snprintf(erro, en, "cancelled");
       else if (l->status) snprintf(erro, en, "did not answer a range (HTTP %d)", l->status);
       else snprintf(erro, en, "did not answer");
       return -1;
@@ -406,7 +411,7 @@ static int leitorDemux(Leitor *l, char *erro, size_t en) {
   av_dict_set(&op, "protocol_whitelist", "none", 0);
   r = avformat_open_input(&l->ic, NULL, NULL, &op);
   av_dict_free(&op);
-  if (r < 0) { l->ic = NULL; snprintf(erro, en, l->parar ? "cancelled" : "Container open (%d)", r); return -1; }
+  if (r < 0) { l->ic = NULL; snprintf(erro, en, PARADO(l) ? "cancelled" : "Container open (%d)", r); return -1; }
   if (l->ic->duration == AV_NOPTS_VALUE || l->ic->duration <= 0) {
     /* MOV fills only the stream durations (the container's comes from
      * find_stream_info, which this path skips because it reads packets). */
@@ -564,7 +569,7 @@ typedef struct {
 
 typedef struct Sessao {
   atomic_int refs;
-  volatile int cancel;
+  atomic_int cancel;                   // stop/back: set by doa_fechar while every session thread polls it
   pthread_mutex_t m;                   // state below
   pthread_cond_t c;
   int pronto, falhou, audio;           // audio: index in fx[]
@@ -838,7 +843,7 @@ static int prepFonte(Sessao *s, int k) {
   { Leitor *l = leitorNovo(fo->url, fo->cab);
     pthread_mutex_lock(&s->m);   // the donor's watchdog and doa_fechar read it
     fo->lt = l;
-    if (l && ((k && s->doadorVencido) || s->cancel)) l->parar = 1;
+    if (l && ((k && s->doadorVencido) || s->cancel)) PARAR(l);
     pthread_mutex_unlock(&s->m); }
   if (!fo->lt) { snprintf(fo->motivo, sizeof fo->motivo, "out of memory"); fo->falhou = 1; return 0; }
   if (s->cancel) return 0;
@@ -886,6 +891,11 @@ static int prepFonte(Sessao *s, int k) {
   // no audio and the player waited forever).
   // ANDROID: no segment is served from here; the index is still read for the
   // subtitle Cues (the subtitle match) and a wide search's seeks.
+  // A header with no usable stream (a broken Tracks element: FFmpeg drops
+  // what it cannot read) has no stream 0 to seek through: not this title.
+  if (!ic->nb_streams) {
+    snprintf(fo->motivo, sizeof fo->motivo, "%s: no audio or video track in its header", quem); fo->falhou = 1; return 0;
+  }
   { double t1 = agoraMs();
     int r = -1, mais = -1;
     fo->sBusca = v >= 0 ? v : 0;
@@ -987,7 +997,7 @@ static void *vigiaDoador(void *u) {
     if (pthread_cond_timedwait(&s->c, &s->m, &ts) == ETIMEDOUT) break;
   if (!s->doadorFeito && !s->cancel && s->fo[1].lt) {
     s->doadorVencido = 1;
-    s->fo[1].lt->parar = 1;
+    PARAR(s->fo[1].lt);
   }
   pthread_mutex_unlock(&s->m);
   soltar(s);
@@ -1916,8 +1926,8 @@ void doa_fechar(void) {
   if (!s) return;
   s->cancel = 1;
   pthread_mutex_lock(&s->m);
-  { int k; for (k = 0; k < TBA_FONTES; k++) if (s->fo[k].lt) s->fo[k].lt->parar = 1; }
-  if (s->mLt) s->mLt->parar = 1;
+  { int k; for (k = 0; k < TBA_FONTES; k++) if (s->fo[k].lt) PARAR(s->fo[k].lt); }
+  if (s->mLt) PARAR(s->mLt);
   pthread_mutex_unlock(&s->m);
   tapDesligar(s);
   pthread_mutex_lock(&s->mm); s->mArmD = 0; pthread_mutex_unlock(&s->mm);
@@ -2104,65 +2114,12 @@ int doa_diferenca(int *corte, int *velocidade, int *ppm) {
   soltar(s);
   return v;
 }
-typedef struct { const char *url, *cab; DoaSonda *out; int max, r; } Sonda;
-static void *sondarFio(void *u) {
-  Sonda *p = u;
-  Leitor *e;
-  AVFormatContext *ic;
-  char erro[128];
-  int i, n = 0;
-  rede_lateral(1);
-  p->r = -1;
-  if (!(e = leitorNovo(p->url, p->cab))) return NULL;
-  if (leitorDemux(e, erro, sizeof erro) < 0) {
-    printf("[doador] tracks of another version: did not open (%s)\n", erro);
-    fflush(stdout);
-    leitorFechar(e);
-    return NULL;
-  }
-  ic = e->ic;
-  if (ic->duration > 0 && ic->duration < (int64_t)DOA_CLIP_S * AV_TIME_BASE) {
-    printf("[doador] tracks: %.0f s file, the debrid placeholder clip\n", ic->duration / 1e6);
-    fflush(stdout);
-    leitorFechar(e);
-    p->r = -3;
-    return NULL;
-  }
-  for (i = 0; i < (int)ic->nb_streams && n < p->max; i++) {
-    AVStream *st = ic->streams[i];
-    AVDictionaryEntry *l, *t;
-    Faixa f;
-    if (st->codecpar->codec_type != AVMEDIA_TYPE_AUDIO) continue;
-    memset(&f, 0, sizeof f);
-    f.id = st->codecpar->codec_id; f.canais = st->codecpar->ch_layout.nb_channels;
-    if (modoDe(&f) == M_FORA) continue;   // not offered by the session either
-    l = av_dict_get(st->metadata, "language", NULL, 0);
-    t = av_dict_get(st->metadata, "title", NULL, 0);
-    memset(&p->out[n], 0, sizeof p->out[n]);
-    p->out[n].si = i; p->out[n].canais = f.canais;
-    snprintf(p->out[n].codec, sizeof p->out[n].codec, "%s", avcodec_get_name(f.id));
-    snprintf(p->out[n].lingua, sizeof p->out[n].lingua, "%s", l && strcmp(l->value, "und") ? l->value : "");
-    snprintf(p->out[n].titulo, sizeof p->out[n].titulo, "%s", t ? t->value : "");
-    n++;
-  }
-  printf("[doador] tracks of another version: %d audio track(s) offered\n", n);
-  fflush(stdout);
-  leitorFechar(e);
-  p->r = n;
-  return NULL;
-}
-int doa_sondar(const char *url, const char *cab, DoaSonda *out, int max) {
-  Sonda p;
-  if (!url || !*url || !out || max <= 0) return -1;
-  p.url = url; p.cab = cab ? cab : ""; p.out = out; p.max = max; p.r = -1;
-  lateral(sondarFio, &p);
-  return p.r;
-}
 typedef struct {
   pthread_mutex_t m;
   pthread_cond_t c;
   Leitor *e;
   int feito, vencido, prazo;
+  int cancelada;                       // a newer hold-OK probe replaced this one
   atomic_int refs;
 } PreVigia;
 static void preSoltar(PreVigia *v) {
@@ -2180,10 +2137,117 @@ static void *preVigiar(void *u) {
   pthread_mutex_lock(&v->m);
   while (!v->feito)
     if (pthread_cond_timedwait(&v->c, &v->m, &ts) == ETIMEDOUT) break;
-  if (!v->feito && v->e) { v->vencido = 1; v->e->parar = 1; }
+  if (!v->feito && v->e) { v->vencido = 1; PARAR(v->e); }
   pthread_mutex_unlock(&v->m);
   preSoltar(v);
   return NULL;
+}
+// HOLD-OK PROBE UNDER A DEADLINE (review 02/12/2026): the track list of
+// another version is read under the pre-open's watchdog, and a newer probe
+// cancels the one before it (the menu only shows the newest). Before, a dead
+// link held C's only debrid connection (rede.c debridEntrar) for as long as
+// rede.c's own timeouts, and nothing could stop it.
+#ifndef DOA_SONDA_PRAZO_MS
+#define DOA_SONDA_PRAZO_MS 15000
+#endif
+static pthread_mutex_t sondaTrava = PTHREAD_MUTEX_INITIALIZER;
+static PreVigia *sondaAtual;          // the running probe (holds a reference to it)
+static void sondaParar(PreVigia *v) {
+  pthread_mutex_lock(&v->m);
+  if (!v->feito && v->e) { v->cancelada = 1; PARAR(v->e); }
+  pthread_mutex_unlock(&v->m);
+}
+// Starts the watchdog and makes v the running probe (the previous one is cancelled).
+static void sondaVigiar(PreVigia *v) {
+  PreVigia *antes;
+  pthread_t t;
+  atomic_fetch_add(&v->refs, 1);
+  if (pthread_create(&t, NULL, preVigiar, v) == 0) pthread_detach(t); else atomic_fetch_sub(&v->refs, 1);
+  atomic_fetch_add(&v->refs, 1);   // sondaAtual's
+  pthread_mutex_lock(&sondaTrava);
+  antes = sondaAtual; sondaAtual = v;
+  if (antes) sondaParar(antes);
+  pthread_mutex_unlock(&sondaTrava);
+  if (antes) preSoltar(antes);     // its sondaAtual reference
+}
+// The probe is over: the watchdog no longer touches its reader.
+static void sondaFim(PreVigia *v) {
+  Leitor *e;
+  pthread_mutex_lock(&v->m);
+  v->feito = 1;
+  pthread_cond_broadcast(&v->c);
+  e = v->e; v->e = NULL;
+  pthread_mutex_unlock(&v->m);
+  leitorFechar(e);
+  pthread_mutex_lock(&sondaTrava);
+  if (sondaAtual == v) { sondaAtual = NULL; preSoltar(v); }
+  pthread_mutex_unlock(&sondaTrava);
+  preSoltar(v);
+}
+// Why the header was not read: the deadline, a newer probe, or the reader's own error.
+static void sondaMotivo(PreVigia *v, char *erro, size_t n) {
+  pthread_mutex_lock(&v->m);
+  if (v->vencido) snprintf(erro, n, "no answer in %d s", v->prazo / 1000);
+  else if (v->cancelada) snprintf(erro, n, "replaced by a newer probe");
+  pthread_mutex_unlock(&v->m);
+}
+static PreVigia *sondaNova(void) {
+  PreVigia *v = calloc(1, sizeof *v);
+  if (!v) return NULL;
+  pthread_mutex_init(&v->m, NULL); pthread_cond_init(&v->c, NULL);
+  v->prazo = DOA_SONDA_PRAZO_MS;
+  atomic_init(&v->refs, 1);
+  return v;
+}
+typedef struct { const char *url, *cab; DoaSonda *out; int max, r; } Sonda;
+static void *sondarFio(void *u) {
+  Sonda *p = u;
+  PreVigia *v;
+  AVFormatContext *ic;
+  char erro[128];
+  int i, n = 0;
+  rede_lateral(1);
+  p->r = -1;
+  if (!(v = sondaNova())) return NULL;
+  if (!(v->e = leitorNovo(p->url, p->cab))) { preSoltar(v); return NULL; }
+  sondaVigiar(v);
+  if (leitorDemux(v->e, erro, sizeof erro) < 0) {
+    sondaMotivo(v, erro, sizeof erro);
+    printf("[doador] tracks of another version: did not open (%s)\n", erro);
+  } else if ((ic = v->e->ic)->duration > 0 && ic->duration < (int64_t)DOA_CLIP_S * AV_TIME_BASE) {
+    printf("[doador] tracks: %.0f s file, the debrid placeholder clip\n", ic->duration / 1e6);
+    p->r = -3;
+  } else {
+    for (i = 0; i < (int)ic->nb_streams && n < p->max; i++) {
+      AVStream *st = ic->streams[i];
+      AVDictionaryEntry *l, *t;
+      Faixa f;
+      if (st->codecpar->codec_type != AVMEDIA_TYPE_AUDIO) continue;
+      memset(&f, 0, sizeof f);
+      f.id = st->codecpar->codec_id; f.canais = st->codecpar->ch_layout.nb_channels;
+      if (modoDe(&f) == M_FORA) continue;   // not offered by the session either
+      l = av_dict_get(st->metadata, "language", NULL, 0);
+      t = av_dict_get(st->metadata, "title", NULL, 0);
+      memset(&p->out[n], 0, sizeof p->out[n]);
+      p->out[n].si = i; p->out[n].canais = f.canais;
+      snprintf(p->out[n].codec, sizeof p->out[n].codec, "%s", avcodec_get_name(f.id));
+      snprintf(p->out[n].lingua, sizeof p->out[n].lingua, "%s", l && strcmp(l->value, "und") ? l->value : "");
+      snprintf(p->out[n].titulo, sizeof p->out[n].titulo, "%s", t ? t->value : "");
+      n++;
+    }
+    printf("[doador] tracks of another version: %d audio track(s) offered\n", n);
+    p->r = n;
+  }
+  fflush(stdout);
+  sondaFim(v);
+  return NULL;
+}
+int doa_sondar(const char *url, const char *cab, DoaSonda *out, int max) {
+  Sonda p;
+  if (!url || !*url || !out || max <= 0) return -1;
+  p.url = url; p.cab = cab ? cab : ""; p.out = out; p.max = max; p.r = -1;
+  lateral(sondarFio, &p);
+  return p.r;
 }
 typedef struct { const char *url, *cab; int prazo; char *motivo; size_t n; int r; } Pre;
 static void *preabrirFio(void *u) {

@@ -1428,14 +1428,6 @@ object NvPlayer {
         }
     }
 
-    /** Blocking (a C worker thread): one line per audio track "id|mime|lang|channels|label", "" on failure. */
-    @JvmStatic fun doadorSondar(url: String, cab: String): String =
-        try { DoadorFonte.sondar(url, cab) } catch (e: Exception) {
-            if (e is InterruptedException) Thread.currentThread().interrupt()
-            Log.w(TAG, "[doador] android: probe failed: ${e.javaClass.simpleName}")
-            ""
-        }
-
     private fun doadorAbrirMain(url: String, cab: String, trilha: Int, posMs: Long) {
         val p = player
         val r = recursosAtuais

@@ -57,11 +57,25 @@ ff -f lavfi -i "$V" -i "$o/doador.wav" -i "$o/doa.srt" -t 91.5 -map 0:v -map 1:a
 # A PAL version: MP4 (track ids from tkhd), 25 fps, as long as the file at 25/23.976.
 ff -f lavfi -i "testsrc=size=160x90:rate=25" -i "$o/base.wav" -t 86.3137 -map 0:v -map 1:a -c:v mpeg4 -q:v 10 -c:a aac \
    -metadata:s:a:0 language=fre "$o/pal.mp4"
+# A header whose only track FFmpeg drops (unknown TrackType): no stream, 91 s.
+python3 - "$o/sem_faixas.mkv" <<'PY'
+import struct, sys
+def vint(n):
+    for l in range(1, 9):
+        if n < (1 << (7 * l)) - 1: return ((1 << (7 * l)) | n).to_bytes(l, 'big')
+def el(i, d): return bytes.fromhex(i) + vint(len(d)) + d
+def u(i, v): return el(i, v.to_bytes(max(1, (v.bit_length() + 7) // 8), 'big'))
+ebml = el('1A45DFA3', u('4286', 1) + u('42F7', 1) + u('42F2', 4) + u('42F3', 8) + el('4282', b'matroska') + u('4287', 4) + u('4285', 2))
+info = el('1549A966', u('2AD7B1', 1000000) + el('4489', struct.pack('>d', 91000.0)))
+tracks = el('1654AE6B', el('AE', u('D7', 1) + u('73C5', 1) + u('83', 0x55) + el('86', b'A_AAC')))
+cluster = el('1F43B675', u('E7', 0) + el('A3', b'\x81\x00\x00\x80' + bytes(16)))
+open(sys.argv[1], 'wb').write(ebml + el('18538067', info + tracks + cluster))
+PY
 # The debrid's placeholder clip (10 s; the test lowers DOA_CLIP_S to 30 s).
 ff -f lavfi -i "$V" -i "$o/base.wav" -t 10 -map 0:v -map 1:a -c:v mpeg4 -c:a aac "$o/clip.mkv"
 
 cc -std=gnu11 -O1 -g -Wall -Wextra -Wno-unused-parameter -fsanitize=address,undefined -fno-omit-frame-pointer \
-  -DNV_ANDROID -DNV_MINI_FFMPEG -DNV_MINI_SWR -DNV_DOADOR_ANDROID_TEST -DDOA_CLIP_S=30 \
+  -DNV_ANDROID -DNV_MINI_FFMPEG -DNV_MINI_SWR -DNV_DOADOR_ANDROID_TEST -DDOA_CLIP_S=30 -DDOA_SONDA_PRAZO_MS=2000 \
   -Isrc -I"$JNI" -I"$JNI/linux" $(pkg-config --cflags libavformat libavcodec libswresample libavutil) \
   tests/doador_android.c src/dts/doador_android.c \
   $(pkg-config --libs libavformat libavcodec libswresample libavutil) -pthread -lm -o "$o/t"

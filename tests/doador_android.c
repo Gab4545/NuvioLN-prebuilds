@@ -4,9 +4,11 @@
 #include "dts/doador_android.h"
 #include <libavformat/avformat.h>
 #include <math.h>
+#include <pthread.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <time.h>
 #include <unistd.h>
 
 // ---- rede stubs: Range reads of local files ----
@@ -16,10 +18,15 @@ char *rede_baixar_trecho64_final(const char *url, const char *headers, int64_t s
   FILE *f;
   int64_t t;
   char *b;
-  (void)headers; (void)cancelled;
+  (void)headers;
   if (final) final[0] = 0;
   if (cross) *cross = 0;
   *size = 0; *status = 0;
+  // A dead node: no answer until the read is cancelled (as rede.c's progress callback; 30 s cap).
+  if (strstr(url, "pendurado")) {
+    for (int w = 0; w < 30000 && !(cancelled && __atomic_load_n(cancelled, __ATOMIC_RELAXED)); w += 5) usleep(5000);
+    return NULL;
+  }
   if (!strncmp(url, "file://", 7)) url += 7;
   if (!(f = fopen(url, "rb"))) { *status = 404; return NULL; }
   fseeko(f, 0, SEEK_END); t = ftello(f);
@@ -35,6 +42,10 @@ char *rede_baixar_trecho64_final(const char *url, const char *headers, int64_t s
   return b;
 }
 void rede_lateral(int sim) { (void)sim; }
+
+static double agoraMs(void) { struct timespec t; clock_gettime(CLOCK_MONOTONIC, &t); return t.tv_sec * 1e3 + t.tv_nsec / 1e6; }
+static double sondaVelhaFim;
+static void *sondaVelha(void *u) { DoaSonda q[8]; doa_sondar((const char *)u, "", q, 8); sondaVelhaFim = agoraMs(); return NULL; }
 
 // ---- the player (hooks) ----
 static int nAbrir, nFechar, nMapa, nEscolher, abrirId = -2, escD = -2, escA = -2, ultSeek = -1, abrirOk = 1;
@@ -109,6 +120,19 @@ int main(int argc, char **argv) {
   CONFERE(n == 2 && !strcmp(so[0].lingua, "eng") && !strcmp(so[1].lingua, "ita"), "doa_sondar: the donor's 2 audio tracks (%d)", n);
   CONFERE(doa_sondar(caminho("clip.mkv"), "", so, 8) == -3, "doa_sondar: the placeholder clip is -3");
   CONFERE(doa_sondar(caminho("nada.mkv"), "", so, 8) == -1, "doa_sondar: a missing file is -1");
+  CONFERE(doa_sondar(caminho("sem_faixas.mkv"), "", so, 8) <= 0, "doa_sondar: a header with no stream lists nothing");
+  // The hold-OK probe on a dead link gives up at its deadline (DOA_SONDA_PRAZO_MS, 2 s here), and a
+  // newer probe cancels the one still waiting (review 02/12/2026: it held C's debrid connection).
+  { double t0 = agoraMs(), tB; pthread_t t;
+    n = doa_sondar(caminho("pendurado.mkv"), "", so, 8);
+    CONFERE(n == -1 && agoraMs() - t0 < DOA_SONDA_PRAZO_MS + 1500, "doa_sondar: a dead link gives up at the deadline (%.0f ms)", agoraMs() - t0);
+    sondaVelhaFim = 0;
+    pthread_create(&t, NULL, sondaVelha, (void *)caminho("pendurado.mkv"));
+    usleep(300 * 1000);
+    tB = agoraMs();
+    n = doa_sondar(caminho("doador.mkv"), "", so, 8);
+    pthread_join(t, NULL);
+    CONFERE(n == 2 && sondaVelhaFim - tB < 1000, "doa_sondar: a newer probe cancels the waiting one (%.0f ms; %d tracks)", sondaVelhaFim - tB, n); }
   CONFERE(doa_preabrir(caminho("doador.mkv"), "", 5000, m, sizeof m) == 1, "doa_preabrir: the donor answered");
 
   // ---- the session ----
@@ -248,6 +272,15 @@ int main(int argc, char **argv) {
   CONFERE(doa_estado(m, sizeof m) == -1 && m[0], "doa_estado -1: %s", m);
   CONFERE(doa_rendicoes(r, 16) == 2 && nAbrir == 0 && escA == 3 && escD == -1 && doa_audio() == 1,
           "only the file's tracks, no hooks.abrir, the asked file track selected (id %d)", escA);
+  doa_fechar();
+
+  // ---- a donor whose header has no usable stream (review 02/12/2026: it crashed prepFonte) ----
+  memset(&o, 0, sizeof o);
+  o.orig = caminho("arquivo.mkv"); o.cab = ""; o.doador = caminho("sem_faixas.mkv"); o.doador_cab = ""; o.doador_padrao = 1; o.audio = 1;
+  nAbrir = 0;
+  doa_abrir(&o, NULL, 0);
+  CONFERE(esperarPronto() && doa_estado(m, sizeof m) == -1 && nAbrir == 0 && doa_audio() == 1,
+          "a donor with no stream in its header: the file's tracks go on (%s)", m);
   doa_fechar();
 
   // ---- the player could not add the donor ----

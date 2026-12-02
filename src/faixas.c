@@ -2882,6 +2882,18 @@ static void extDetalhes(int indice, const char *idioma, char *sub, size_t tam, i
   if (!en) return;
   if (st && stream_outro_corte(st, stream_item(stream_atual()))) extJuntar(sub, tam, i18n("Another cut"));
   audioext_codec_texto(en->codec, en->canais, codec, sizeof codec);
+#ifdef NV_ANDROID
+  // Android: Media3 plays the donor through Settings > Audio output. Auto and
+  // Original pass the format when the TV/AVR takes it (Auto converts only for
+  // a route that does not): no arrow; the fixed choices name what comes out.
+  { static const char *const SAI[] = { "", "", "LPCM", "LPCM", "AC-3", "E-AC-3", "AC-3 2.0", "2.0" };
+    int o = ajustes_android_saida_audio();
+    if (audioext_converte(en->codec) && o > 1 && o < (int)(sizeof SAI / sizeof SAI[0])) {
+      size_t u = strlen(codec);
+      snprintf(codec + u, sizeof codec - u, "%s\xe2\x86\x92 %s", u ? " " : "", SAI[o]);
+    }
+  }
+#else
 #ifdef NV_TPK
   // DTS, TrueHD and the others reach the TV as AC-3 5.1 or AAC stereo.
   if (audioext_converte(en->codec)) {
@@ -2894,6 +2906,7 @@ static void extDetalhes(int indice, const char *idioma, char *sub, size_t tam, i
     size_t u = strlen(codec);
     snprintf(codec + u, sizeof codec - u, "%s%s", u ? " " : "", ajustes_dts_ac3() ? "\xe2\x86\x92 AC-3" : "\xe2\x86\x92 AAC");
   }
+#endif
   extJuntar(sub, tam, codec);
   if (indice < extEntN) extJuntar(sub, tam, extVersao[indice]);
   audioext_tamanho_texto(en->bytes, t, sizeof t);

@@ -402,7 +402,7 @@ typedef struct {
 
 typedef struct Sessao {
   atomic_int refs;
-  volatile int cancel;
+  atomic_int cancel;                   // stop/back: set by doa_fechar while every session thread polls it
   pthread_mutex_t m;                   // state below
   pthread_cond_t c;
   int pronto, falhou, flacConv, audio;   // audio: index in fx[]
@@ -789,6 +789,11 @@ static int prepFonte(Sessao *s, int k) {
   // they start at its first line and skip the gaps, and a seek before them
   // left the reader at mid-file (log 14/11, TTGA Kaguya S03E02: segment 0 got
   // no audio and the player waited forever).
+  // A header with no usable stream (a broken Tracks element: FFmpeg drops
+  // what it cannot read) has no stream 0 to seek through: not this title.
+  if (!ic->nb_streams) {
+    snprintf(fo->motivo, sizeof fo->motivo, "%s: no audio or video track in its header", quem); fo->falhou = 1; return 0;
+  }
   { double t1 = agoraMs();
     int r = -1, mais = -1;
     fo->sBusca = v >= 0 ? v : 0;
@@ -2802,46 +2807,12 @@ int doa_diferenca(int *corte, int *velocidade, int *ppm) {
   soltar(s);
   return v;
 }
-int doa_sondar(const char *url, const char *cab, DoaSonda *out, int max) {
-  DtsEngine *e;
-  AVFormatContext *ic;
-  int i, n = 0;
-  if (!url || !*url || !out || max <= 0 || !(e = dts_engine_create())) return -1;
-  if (dts_engine_open_demux(e, url, cab ? cab : "") < 0) { dts_engine_destroy(e); return -1; }
-  ic = dts_engine_avformat(e);
-  if (ic->duration > 0 && ic->duration < (int64_t)DOA_CLIP_S * AV_TIME_BASE) {
-    printf("[doador] tracks: %.0f s file, the debrid placeholder clip\n", ic->duration / 1e6);
-    fflush(stdout);
-    dts_engine_destroy(e);
-    return -3;
-  }
-  for (i = 0; i < (int)ic->nb_streams && n < max; i++) {
-    AVStream *st = ic->streams[i];
-    AVDictionaryEntry *l, *t;
-    Faixa f;
-    if (st->codecpar->codec_type != AVMEDIA_TYPE_AUDIO) continue;
-    memset(&f, 0, sizeof f);
-    f.id = st->codecpar->codec_id; f.canais = st->codecpar->ch_layout.nb_channels;
-    if (modoDe(&f, 0) == M_FORA) continue;   // not offered by the server either
-    l = av_dict_get(st->metadata, "language", NULL, 0);
-    t = av_dict_get(st->metadata, "title", NULL, 0);
-    memset(&out[n], 0, sizeof out[n]);
-    out[n].si = i; out[n].canais = f.canais;
-    snprintf(out[n].codec, sizeof out[n].codec, "%s", avcodec_get_name(f.id));
-    snprintf(out[n].lingua, sizeof out[n].lingua, "%s", l && strcmp(l->value, "und") ? l->value : "");
-    snprintf(out[n].titulo, sizeof out[n].titulo, "%s", t ? t->value : "");
-    n++;
-  }
-  printf("[doador] tracks of another version: %d audio track(s) offered\n", n);
-  fflush(stdout);
-  dts_engine_destroy(e);
-  return n;
-}
 typedef struct {
   pthread_mutex_t m;
   pthread_cond_t c;
   DtsEngine *e;
   int feito, vencido, prazo;
+  int cancelada;                       // a newer hold-OK probe replaced this one
   atomic_int refs;
 } PreVigia;
 static void preSoltar(PreVigia *v) {
@@ -2863,6 +2834,103 @@ static void *preVigiar(void *u) {
   pthread_mutex_unlock(&v->m);
   preSoltar(v);
   return NULL;
+}
+// HOLD-OK PROBE UNDER A DEADLINE (review 02/12/2026): the track list of
+// another version is read under the pre-open's watchdog, and a newer probe
+// cancels the one before it (the menu only shows the newest). Before, a dead
+// link held C's only debrid connection (rede.c debridEntrar) for as long as
+// rede.c's own timeouts, and nothing could stop it.
+#ifndef DOA_SONDA_PRAZO_MS
+#define DOA_SONDA_PRAZO_MS 15000
+#endif
+static pthread_mutex_t sondaTrava = PTHREAD_MUTEX_INITIALIZER;
+static PreVigia *sondaAtual;          // the running probe (holds a reference to it)
+static void sondaParar(PreVigia *v) {
+  pthread_mutex_lock(&v->m);
+  if (!v->feito && v->e) { v->cancelada = 1; dts_engine_cancel(v->e); }
+  pthread_mutex_unlock(&v->m);
+}
+// Starts the watchdog and makes v the running probe (the previous one is cancelled).
+static void sondaVigiar(PreVigia *v) {
+  PreVigia *antes;
+  pthread_t t;
+  atomic_fetch_add(&v->refs, 1);
+  if (pthread_create(&t, NULL, preVigiar, v) == 0) pthread_detach(t); else atomic_fetch_sub(&v->refs, 1);
+  atomic_fetch_add(&v->refs, 1);   // sondaAtual's
+  pthread_mutex_lock(&sondaTrava);
+  antes = sondaAtual; sondaAtual = v;
+  if (antes) sondaParar(antes);
+  pthread_mutex_unlock(&sondaTrava);
+  if (antes) preSoltar(antes);     // its sondaAtual reference
+}
+// The probe is over: the watchdog no longer touches its reader.
+static void sondaFim(PreVigia *v) {
+  DtsEngine *e;
+  pthread_mutex_lock(&v->m);
+  v->feito = 1;
+  pthread_cond_broadcast(&v->c);
+  e = v->e; v->e = NULL;
+  pthread_mutex_unlock(&v->m);
+  dts_engine_destroy(e);
+  pthread_mutex_lock(&sondaTrava);
+  if (sondaAtual == v) { sondaAtual = NULL; preSoltar(v); }
+  pthread_mutex_unlock(&sondaTrava);
+  preSoltar(v);
+}
+// Why the header was not read: the deadline, a newer probe, or the reader's own error.
+static void sondaMotivo(PreVigia *v, char *erro, size_t n) {
+  pthread_mutex_lock(&v->m);
+  if (v->vencido) snprintf(erro, n, "no answer in %d s", v->prazo / 1000);
+  else if (v->cancelada) snprintf(erro, n, "replaced by a newer probe");
+  pthread_mutex_unlock(&v->m);
+}
+static PreVigia *sondaNova(void) {
+  PreVigia *v = calloc(1, sizeof *v);
+  if (!v) return NULL;
+  pthread_mutex_init(&v->m, NULL); pthread_cond_init(&v->c, NULL);
+  v->prazo = DOA_SONDA_PRAZO_MS;
+  atomic_init(&v->refs, 1);
+  return v;
+}
+int doa_sondar(const char *url, const char *cab, DoaSonda *out, int max) {
+  PreVigia *v;
+  AVFormatContext *ic;
+  char erro[128];
+  int i, n = 0, r = -1;
+  if (!url || !*url || !out || max <= 0 || !(v = sondaNova())) return -1;
+  if (!(v->e = dts_engine_create())) { preSoltar(v); return -1; }
+  sondaVigiar(v);
+  if (dts_engine_open_demux(v->e, url, cab ? cab : "") < 0) {
+    snprintf(erro, sizeof erro, "%s", dts_engine_error(v->e));
+    sondaMotivo(v, erro, sizeof erro);
+    printf("[doador] tracks of another version: did not open (%s)\n", erro);
+  } else if ((ic = dts_engine_avformat(v->e))->duration > 0 && ic->duration < (int64_t)DOA_CLIP_S * AV_TIME_BASE) {
+    printf("[doador] tracks: %.0f s file, the debrid placeholder clip\n", ic->duration / 1e6);
+    r = -3;
+  } else {
+    for (i = 0; i < (int)ic->nb_streams && n < max; i++) {
+      AVStream *st = ic->streams[i];
+      AVDictionaryEntry *l, *t;
+      Faixa f;
+      if (st->codecpar->codec_type != AVMEDIA_TYPE_AUDIO) continue;
+      memset(&f, 0, sizeof f);
+      f.id = st->codecpar->codec_id; f.canais = st->codecpar->ch_layout.nb_channels;
+      if (modoDe(&f, 0) == M_FORA) continue;   // not offered by the server either
+      l = av_dict_get(st->metadata, "language", NULL, 0);
+      t = av_dict_get(st->metadata, "title", NULL, 0);
+      memset(&out[n], 0, sizeof out[n]);
+      out[n].si = i; out[n].canais = f.canais;
+      snprintf(out[n].codec, sizeof out[n].codec, "%s", avcodec_get_name(f.id));
+      snprintf(out[n].lingua, sizeof out[n].lingua, "%s", l && strcmp(l->value, "und") ? l->value : "");
+      snprintf(out[n].titulo, sizeof out[n].titulo, "%s", t ? t->value : "");
+      n++;
+    }
+    printf("[doador] tracks of another version: %d audio track(s) offered\n", n);
+    r = n;
+  }
+  fflush(stdout);
+  sondaFim(v);
+  return r;
 }
 int doa_preabrir(const char *url, const char *cab, int prazo_ms, char *motivo, size_t n) {
   PreVigia *v;

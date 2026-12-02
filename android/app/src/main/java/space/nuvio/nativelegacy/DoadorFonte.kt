@@ -14,7 +14,6 @@ import androidx.media3.common.util.ParsableByteArray
 import androidx.media3.decoder.DecoderInputBuffer
 import androidx.media3.exoplayer.FormatHolder
 import androidx.media3.exoplayer.LoadingInfo
-import androidx.media3.exoplayer.MetadataRetriever
 import androidx.media3.exoplayer.SeekParameters
 import androidx.media3.exoplayer.source.FilteringMediaSource
 import androidx.media3.exoplayer.source.MediaPeriod
@@ -40,8 +39,6 @@ import androidx.media3.extractor.text.SubtitleParser
 import space.nuvio.nativelegacy.audiosync.AudioSampleSink
 import space.nuvio.nativelegacy.audiosync.AudioSyncExtractorsFactory
 import java.io.IOException
-import java.util.concurrent.TimeUnit
-import java.util.concurrent.TimeoutException
 
 // AUDIO FROM ANOTHER SOURCE (donor) on Android: the picture of the playing file
 // with the audio of another release of the same title. C decides everything
@@ -124,33 +121,6 @@ internal object DoadorFonte {
             .setLoadErrorHandlingPolicy(DefaultLoadErrorHandlingPolicy(3))
             .createMediaSource(MediaItem.fromUri(s.url))
         return MergingMediaSource(ArquivoFonte(arquivo, s), DoadorMapeada(FilteringMediaSource(doador, C.TRACK_TYPE_AUDIO), s))
-    }
-
-    /** Blocking probe (a C worker thread): one line per audio track "id|mime|lang|channels|label". */
-    fun sondar(url: String, cab: String): String {
-        val (ua, props) = DoadorHttp.cabecalhos(cab)
-        val fabrica = ProgressiveMediaSource.Factory(DoadorHttp.Fabrica(ua, props, "player-sonda", null), extratoresDoador(false))
-            .setLoadErrorHandlingPolicy(DefaultLoadErrorHandlingPolicy(1))
-        @Suppress("DEPRECATION")
-        val futuro = MetadataRetriever.retrieveMetadata(fabrica, MediaItem.fromUri(url))
-        val grupos = try { futuro.get(10, TimeUnit.SECONDS) } catch (e: TimeoutException) {
-            futuro.cancel(true)
-            Log.w(TAG, "[doador] android: probe timed out")
-            return ""
-        }
-        fun limpo(t: String?) = (t ?: "").replace('|', '/').replace('\n', ' ').replace('\r', ' ')
-        val sb = StringBuilder()
-        for (g in 0 until grupos.length) {
-            val tg = grupos.get(g)
-            if (tg.type != C.TRACK_TYPE_AUDIO) continue
-            for (i in 0 until tg.length) {
-                val f = tg.getFormat(i)
-                sb.append(idContainer(f.id)).append('|').append(limpo(f.sampleMimeType)).append('|')
-                    .append(limpo(f.language)).append('|').append(f.channelCount.coerceAtLeast(0)).append('|')
-                    .append(limpo(f.label)).append('\n')
-            }
-        }
-        return sb.toString()
     }
 }
 

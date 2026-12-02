@@ -40,6 +40,24 @@ class MatroskaForkTest {
         MatroskaZlib().inflate(packed, 0, packed.size / 2)
     }
 
+    @Test fun zlibBombIsRefused() {
+        // 128 MB of zeros in one ~130 KB block: refused at MatroskaZlib.MAX_SAMPLE_BYTES (64 MB), not an OutOfMemoryError.
+        val d = Deflater(9); val zero = ByteArray(1 shl 20); val out = ByteArrayOutputStream(); val buf = ByteArray(1 shl 16)
+        repeat(128) { d.setInput(zero); while (!d.needsInput()) { val n = d.deflate(buf); out.write(buf, 0, n) } }
+        d.finish(); while (!d.finished()) { val n = d.deflate(buf); out.write(buf, 0, n) }
+        d.end()
+        val bomb = out.toByteArray()
+        val z = MatroskaZlib()
+        try { z.inflate(bomb, 0, bomb.size); fail("a zlib bomb inflated") }
+        catch (e: androidx.media3.common.ParserException) { }
+        // The same instance still inflates a normal sample afterwards.
+        val frame = ByteArray(3000) { (it % 5).toByte() }
+        val packed = deflate(frame)
+        val s = z.inflate(packed, 0, packed.size)
+        assertArrayEquals(frame, s.data.copyOf(s.limit()))
+        z.release()
+    }
+
     // Cluster: ID, size (8-byte vint), [CRC-32], Timecode E7 with a 2-byte value.
     private fun cluster(timecode: Int, crc: Boolean = false): ByteArray {
         val b = ArrayList<Byte>()

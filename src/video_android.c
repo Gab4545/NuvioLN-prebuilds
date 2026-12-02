@@ -1980,7 +1980,15 @@ static int doadorSessao(double pos, const char *motivo) {
 // burned HLS + the donor's one audio connection.
 // tbDoaGerFalhou: the pick that gave up on the burned picture (not retried).
 static unsigned tbDoaGerFalhou = ~0u;
+// NOT YET ON ANDROID (review 02/12/2026): the player merges the donor only into
+// a progressive file (NvPlayer.doadorAbrirMain refuses any other source, and
+// TorBox's burned stream is HLS), so every burn-in + donor try ended "REFUSED"
+// with TorBox's audio. Off until the merged source takes an HLS picture: the
+// burned stream plays TorBox's audio and the donor's pages hide while it plays
+// (as on LG); the pick stays and comes back on the original.
+#define TB_DOADOR_HLS 0
 static int tbDoaQuer(void) {
+  if (!TB_DOADOR_HLS) return 0;
   return urlAtual[0] && playerSessao && audioext_pedido(urlAtual) && reconPermitida && doadorFonteServe() &&
          audioext_pedido_geracao() != tbDoaGerFalhou;
 }
@@ -2570,7 +2578,7 @@ int tbq_host_audio_arquivo(void) {
   int a = dv.ativo ? dv.audioAntes : audioAtual;
   return a >= 0 && a < nAudio ? a : 0;
 }
-int tbq_host_doador_na_queima(void) { return doa_disponivel() && mDoadorAbrir != NULL; }
+int tbq_host_doador_na_queima(void) { return TB_DOADOR_HLS && doa_disponivel() && mDoadorAbrir != NULL; }
 #endif
 
 void video_bombear(void) {

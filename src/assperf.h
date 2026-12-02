@@ -44,14 +44,12 @@ enum {
   AP_LIBASS,       // 1 = libass draws ASS/SSA; 0 = dialogue only, as plain text
   AP_ASSTAM,       // dialogue size, %: 50..200 (100)
   AP_ASSOPAC,      // dialogue opacity, %: 20..100 (100)
-  /* A/B switches for the 01/12/2026 work (tools/tpk/libass-hybrid/
-   * GPU-VECTORS-PLAN.md), so one build compares both ways on the TV: */
-  AP_INDICE_RAPIDO,  // 1 = the event index takes new/dropped events in place (no full rebuild per batch); fixed On (owner 02/12/2026, log 6; no row)
-  AP_REUSO,          // 1 = images unchanged since the last frame (and rigid hits) are shared, not copied; fixed On (owner 02/12/2026; no row)
-  AP_CONTORNO,       // outline LOD (ass_nv_set_outline_lod): fixed at 1 = 1/8 px (owner 02/12/2026, logs 5-6; no row; saved 0/2/3 read as 1)
-  AP_ARESTAS,        // libass edge mode (ass_nv_set_edges): fixed at 1 (owner 02/12/2026, no row; saved 0/2 read as 1)
-  AP_QUADROS,        // Auto: a busy scene still renders every frame while the average render fits (else newest only); fixed On (owner 02/12/2026, logs 8-9; no row; a saved 0 reads as 1)
-  AP_ATLAS,          // subtitle images in a texture atlas, one draw per page, no CPU flatten: fixed On (owner 02/12/2026, log 9; no row; a saved 0 reads as 1)
+  /* Fixed since 02/12/2026 (logs 4-9; no rows, their saved keys are
+   * ignored): fast event index, shared images, outline LOD 1/8 px, edge
+   * mode 1, every frame Auto, texture atlas (tools/tpk/libass-hybrid/
+   * GPU-VECTORS-PLAN.md). A/B switches for log 13 (Fate OP), Off = as before: */
+  AP_SNAP_PARCIAL,   // 1 = the snapshot keeps the last frame's copy of a line still on screen (no re-check, no new libass state)
+  AP_COPIA_RAPIDA,   // 1 = a new image is copied and hashed in one pass, with a 32-bit hash (cheap on ARMv7)
   AP_N
 };
 /* The renderer's test rows are gone (owner 23/11/2026, "we have good values"):

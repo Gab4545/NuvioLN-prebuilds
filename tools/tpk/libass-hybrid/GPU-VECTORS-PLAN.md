@@ -1,10 +1,35 @@
 # Plan: vectors on the GPU, blur only where needed (handoff, 02/12/2026)
 
-Status (02/12/2026, after logs 10-11): GPU subtitles removed (log 8); atlas
-fixed On and Every frame fixed Auto (log 9); picture sync 171/208; render
-modes make no difference on Fate (logs 10-11). Branch `ccr-47095d5d-b2r5v9`.
+Status (02/12/2026, after log 12): GPU subtitles removed (log 8); atlas
+fixed On and Every frame fixed Auto (log 9); picture sync 171/203 (log 12);
+render modes make no difference on Fate (logs 10-11); two A/B rows for
+Fate in the Style column (log 13). Branch `ccr-47095d5d-b2r5v9`.
 
 ## 0. Handoff (02/12/2026)
+
+### Log 12 (build of e8f190bde): where Fate's frame goes -> two switches
+Fate OP once settled (~1,230 lines on screen), ms a frame: libassA 25-27,
+copy 5-6, scan 5.4 (scan-signs ~2, scan-snap ~3.3); render 37-39 vs 41.7 a
+frame at 24 fps; 205/224 and 216/226 new pictures one frame apart. The first
+10 s after the jump in: worst 381 ms (fonts, ~10 k lines read). Kaguya and
+Apothecary fine (render 2-10 ms). Owner: picture sync 171/203 good -> busy
+default 208 -> 203.
+Cleanup: the six fixed switches (`indice_rapido`, `reuso`,
+`contorno_simples`, `arestas`, `todo_quadro`, `atlas`) are gone from
+assperf; their reads are `ASS_NOVO` (1 on the .tpk, 0 elsewhere, as they
+were). The flatten / per-image fallback stays (GL without the batched draw).
+New rows (Style column, Off by default, live; `[ass] 10s switches`):
+- **Keep lines** (`snap_parcial`): a line the last snapshot took as it was
+  keeps its copy, animate flag and libass render_priv (no signature lookup,
+  no Text scan). PC (step0/lod/0212c, `ab_c.sh`): Fate 150-170 s keeps 96 %
+  of lines (292 k kept, 12 k new, 275 rigid-able), scan-snap 0.5 -> 0.2 ms,
+  libassA 2.1 -> 1.8 ms. Pictures identical (`px_c.sh`: Fate, Kaguya 22:03,
+  Apothecary; 0/255 difference).
+- **Fast copy** (`copia_rapida`): new images copied and keyed in one pass
+  with a two-lane 32-bit murmur3 key (the old key does a 64-bit multiply per
+  4 bytes, slow on ARMv7). No change on x86, as expected; the TV decides.
+Next log: Fate OP 2:00-3:05 with the rows Off / Keep lines / both, ~30 s
+each; read `[ass] cost` (scan-snap, libassA, copy) and `10s switches`.
 
 ### Logs 10-11 (build 2 Dec 00:18, atlas + Every frame fixed): render modes
 - Fate OP, same stretches (109.9-155 s, 156-199 s): High / Medium / Low auto
@@ -38,7 +63,7 @@ removed; a saved 0 reads as 1). Fate `scan` 6-8 ms: PC callgrind (Fate OP
 animate check gained 0 on the PC and was not kept. The cost line now shows
 `scan:signs` and `scan:snap` so the TV says which part it is.
 Next log: Fate OP 2:00-3:05 in High / Medium / Low auto (no code), Kaguya
-22:00-22:30, Apothecary OP; check picture sync defaults 171/208 by eye.
+22:00-22:30, Apothecary OP; check picture sync defaults 171/203 by eye.
 Cleanup after that log: the CPU flatten and atlas-off branches (now only the
 fallback when GL batching is missing), `gfx_lote` weak stubs if unused.
 

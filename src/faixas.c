@@ -1201,6 +1201,9 @@ enum { EST_FONTE = 1, EST_COR = 2, EST_RESTAURAR = 9, EST_COR_BORDA = 10,
         * defaults (always the last cell). With libass off it is the ordinary
         * column plus the libass row, Restore defaults last. */
        EST_LIBASS, EST_ASS_TAM, EST_ASS_OPAC, EST_CONTRASTE, EST_GAMA, EST_ESCALA, EST_SINC,
+       /* A/B switches for log 13 (assperf.h AP_SNAP_PARCIAL, AP_COPIA_RAPIDA),
+        * Off by default, live: the next subtitle frame. */
+       EST_SNAP, EST_COPIA,
        /* Fixed since 02/12/2026 (owner, logs 4-9), no rows: Edge mode 1,
         * Simplify outlines 1/8, Fast event index, Reuse images, Texture atlas
         * On and Every frame Auto (assperf.h). */
@@ -1222,6 +1225,7 @@ static const char *const EST_ROT[EST_TOTAL] = {
   "Negrito", "Restaurar padrão", "Cor da borda"
 #if ASS_NOVO
   , "libass", "Tamanho", "Opacidade", "Contraste", "Gama", "Resolução das legendas", "Sincronia com a imagem"
+  , "Manter linhas", "Cópia rápida"
 #endif
   , "Editar",
   "Tamanho", "Fonte da legenda", "Cor", "Opacidade", "Fundo", "Posição", "Posição da segunda legenda",
@@ -1281,7 +1285,7 @@ static void estMapa(void) {
 #ifdef NV_TPK
                                EST_SINC,
 #endif
-                               EST_LIBASS, EST_RESTAURAR };
+                               EST_SNAP, EST_COPIA, EST_LIBASS, EST_RESTAURAR };
       int nL = (int)(sizeof L / sizeof L[0]);
       for (i = 0; i < nL; i++) estLinhas[estNLinhas++] = L[i];
       return;
@@ -1369,6 +1373,8 @@ static void valorEstilo(int linha, char *dst, size_t tam) {
       break; }
 #if ASS_NOVO
     case EST_LIBASS: snprintf(dst, tam, "%s", i18n(assperf_get(AP_LIBASS) ? "Ligado" : "Desligado")); break;
+    case EST_SNAP: snprintf(dst, tam, "%s", i18n(assperf_get(AP_SNAP_PARCIAL) ? "Ligado" : "Desligado")); break;
+    case EST_COPIA: snprintf(dst, tam, "%s", i18n(assperf_get(AP_COPIA_RAPIDA) ? "Ligado" : "Desligado")); break;
     case EST_ASS_TAM: snprintf(dst, tam, "%d%%", assperf_get(AP_ASSTAM)); break;
     case EST_ASS_OPAC: snprintf(dst, tam, "%d%%", assperf_get(AP_ASSOPAC)); break;
     case EST_CONTRASTE: snprintf(dst, tam, "%d", 30 + assperf_get(AP_CONTRASTE)); break;
@@ -1435,6 +1441,14 @@ static void ciclarEstilo(int linha) {
       assperf_definir(AP_LIBASS, !assperf_get(AP_LIBASS));
       escolherLegenda(legendaAtiva());
       foco[FX_COL_ESTILO] = estPos(EST_LIBASS);
+      return;
+    case EST_SNAP:    // live: the next subtitle frame
+      assperf_definir(AP_SNAP_PARCIAL, !assperf_get(AP_SNAP_PARCIAL));
+      foco[FX_COL_ESTILO] = estPos(linha);
+      return;
+    case EST_COPIA:   // live: the next subtitle frame
+      assperf_definir(AP_COPIA_RAPIDA, !assperf_get(AP_COPIA_RAPIDA));
+      foco[FX_COL_ESTILO] = estPos(linha);
       return;
 #endif
     default: return;

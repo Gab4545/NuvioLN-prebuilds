@@ -15,7 +15,7 @@
 #define LI_MAX 300
 #define LI_TIPOS 16
 /* Busy scenes (assperf_pesado) have their own value, key + "p". */
-#define LI_PESADA_PADRAO 208   /* busy scenes (big blurs); owner 02/12/2026 (S95C, log 8) */
+#define LI_PESADA_PADRAO 203   /* busy scenes (big blurs); owner 02/12/2026 (S95C, log 12) */
 
 static struct { char chave[12]; int ms; } tipos[LI_TIPOS];
 static int nTipos, lido;

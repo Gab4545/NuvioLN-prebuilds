@@ -412,7 +412,7 @@ static void teste_uma_passada(void) {
 }
 
 int main(void) {
-  assperf_teste_definir(AP_ESCALA, AP_RES_BAIXO);
+  assperf_teste_definir(AP_ESCALA, AP_RES_ALTO);
   teste_indice();
   teste_assinatura();
   teste_flatten();

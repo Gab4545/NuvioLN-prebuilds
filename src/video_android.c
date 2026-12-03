@@ -62,6 +62,10 @@
 #include "tbqueima.h"   // TorBox burn-in (owner 26/11/2026)
 #include "tbrelogio.h"
 #include "mkvass.h"
+#include "seekvelho.h"
+#include "quadrorel.h"
+#include "assperf.h"
+#include "telalead.h"
 #include <SDL2/SDL.h>
 #include <jni.h>
 #include <stdio.h>
@@ -673,9 +677,24 @@ static pthread_mutex_t travaAmostra = PTHREAD_MUTEX_INITIALIZER;
 static struct { double pos, carimbo; unsigned seq; int valido; } amostra;
 static unsigned amostraSeq;
 static struct { int n; } leituras;   // nativePos/nativeRelogio desde o ultimo [ass] 10s
+// Frame clock (quadrorel.h), under travaAmostra: when the last frame time was
+// taken, and counts for the "[ass] subtitle clock" line every 10 s.
+static struct { double ult; unsigned quadros, posicoes, longe, longeSeguidos; int avisou; unsigned sessao; } quadroRel;
 static double monoAgora(void) {
   struct timespec ts; clock_gettime(CLOCK_MONOTONIC, &ts);
   return (double)ts.tv_sec + ts.tv_nsec / 1e9;
+}
+// After a seek: readings still from the old place are dropped (seekvelho.h).
+// Under travaRetomada, like posMs.
+static NvSeekVelho seekVelho;
+static int seekVelhoDescartar(double pos) {
+  int fim, d = nv_seekvelho_descartar(&seekVelho, pos, SDL_GetTicks(), &fim);
+  if (fim && seekVelho.descartadas) {
+    printf("[seek] landing hold: %u reading(s) from the old place (%.2f s) dropped after the seek to %.2f s, first new reading %.2f s\n",
+           seekVelho.descartadas, seekVelho.de, seekVelho.para, pos);
+    fflush(stdout);
+  }
+  return d;
 }
 static void amostraZerar(void) {
   pthread_mutex_lock(&travaAmostra); amostra.valido = 0; pthread_mutex_unlock(&travaAmostra);
@@ -683,9 +702,13 @@ static void amostraZerar(void) {
 static void amostraGuardar(int ms) {
   double agora = monoAgora();
   pthread_mutex_lock(&travaAmostra);
-  amostra.pos = ms / 1000.0; amostra.carimbo = agora; amostra.valido = 1;
-  amostra.seq = ++amostraSeq ? amostraSeq : ++amostraSeq;
   leituras.n++;
+  /* Frame times flowing: they are the clock; this reading only moves the bar. */
+  if (!nv_quadro_fluindo(quadroRel.ult, agora)) {
+    amostra.pos = ms / 1000.0; amostra.carimbo = agora; amostra.valido = 1;
+    amostra.seq = ++amostraSeq ? amostraSeq : ++amostraSeq;
+    quadroRel.posicoes++;
+  }
   pthread_mutex_unlock(&travaAmostra);
 }
 
@@ -800,6 +823,10 @@ JNIEXPORT void JNICALL Java_space_nuvio_nativelegacy_NvPlayer_nativePos(JNIEnv *
   if (ativo && (unsigned)geracao == sessao) {
     /* Media3 TIME_UNSET is not a playback position. */
     int conhecida = ms > (jlong)(INT64_MIN + 1);
+    if (conhecida && !live && ms >= 0 && seekVelhoDescartar(ms / 1000.0)) {
+      pthread_mutex_unlock(&travaRetomada);
+      return;   // a tick queued before the seek ran: the old place
+    }
     posMs = posNativoMs = !conhecida || ms < 0 ? 0 : ms > INT_MAX ? INT_MAX : (int)ms;
     if (conhecida && !live) amostraGuardar(posNativoMs);
     liveProgressoValido = live && conhecida;
@@ -819,9 +846,57 @@ JNIEXPORT void JNICALL Java_space_nuvio_nativelegacy_NvPlayer_nativeRelogio(JNIE
     jlong ms, jint geracao) {
   (void)env; (void)cls;
   pthread_mutex_lock(&travaRetomada);
-  if (ativo && !liveProgressoValido && (unsigned)geracao == sessao && ms >= 0 && ms <= INT_MAX) {
+  if (ativo && !liveProgressoValido && (unsigned)geracao == sessao && ms >= 0 && ms <= INT_MAX &&
+      !seekVelhoDescartar(ms / 1000.0)) {
     posMs = posNativoMs = (int)ms;
     amostraGuardar(posNativoMs);
+  }
+  pthread_mutex_unlock(&travaRetomada);
+}
+
+// Frame clock (quadrorel.h): Media3's VideoFrameMetadataListener, playback
+// thread, one call per video frame while libass draws. The frame's time in the
+// video and the moment it goes on screen (System.nanoTime = CLOCK_MONOTONIC,
+// usually a frame or two in the future) are one stamped sample for the
+// subtitle clock (relogio_amostra_carimbo takes future stamps as they are).
+// Only the clock: the bar and the rest keep the position readings.
+JNIEXPORT void JNICALL Java_space_nuvio_nativelegacy_NvPlayer_nativeQuadro(JNIEnv *env, jclass cls,
+    jlong ptsUs, jlong releaseNs, jint geracao) {
+  double pts = ptsUs / 1e6;
+  int ok;
+  (void)env; (void)cls;
+  if (!assperf_get(AP_QUADRO)) return;   // Style > Frame sync off: position readings only
+  pthread_mutex_lock(&travaRetomada);
+  ok = ativo && !liveProgressoValido && (unsigned)geracao == sessao && releaseNs > 0;
+  if (ok) {
+    int perto = nv_quadro_aceita(pts, posMs / 1000.0);
+    pthread_mutex_lock(&travaAmostra);
+    if (quadroRel.sessao != sessao) {
+      quadroRel.sessao = sessao; quadroRel.avisou = 0; quadroRel.longeSeguidos = 0; quadroRel.ult = 0;
+    }
+    if (!perto) {
+      quadroRel.longe++;
+      /* ~2 s of frames in a row far from the position (not just the first
+       * frames of a resume, before the first position reading): say it once. */
+      if (++quadroRel.longeSeguidos == 48 && !quadroRel.avisou) {
+        quadroRel.avisou = 1;
+        printf("[ass] frame clock: frame times (%.2f s) are far from the position (%.2f s); subtitles follow the position readings\n",
+               pts, posMs / 1000.0);
+        fflush(stdout);
+      }
+    } else quadroRel.longeSeguidos = 0;
+    pthread_mutex_unlock(&travaAmostra);
+    ok = perto;
+  }
+  if (ok && seekVelhoDescartar(pts)) ok = 0;   // a frame still from before the seek
+  if (ok) {
+    double agora = monoAgora();
+    pthread_mutex_lock(&travaAmostra);
+    amostra.pos = pts; amostra.carimbo = releaseNs / 1e9; amostra.valido = 1;
+    amostra.seq = ++amostraSeq ? amostraSeq : ++amostraSeq;
+    quadroRel.ult = agora;
+    quadroRel.quadros++;
+    pthread_mutex_unlock(&travaAmostra);
   }
   pthread_mutex_unlock(&travaRetomada);
 }
@@ -904,6 +979,7 @@ static unsigned novaRetomada(int estado) {
   if (++sessao == 0) sessao++;
   geracao = sessao; retomadaInicialEstado = estado; liveRecuperandoAte = 0; liveSegmentoMs = 0;
   posMs = posNativoMs = 0;
+  seekVelho.ativo = 0;
   livePosMs = liveBufferFimMs = 0; liveProgressoValido = liveBufferValido = 0;
   sampleBytes = samplePeakBytes = -1;
   pthread_mutex_unlock(&travaRetomada);
@@ -1416,6 +1492,24 @@ static void relogioRapido(void) {
   static unsigned sessaoEnviada;
   int quer = ativo && prontoLoad && assrender_ativo();
   if (sessaoEnviada != sessao) { sessaoEnviada = sessao; enviado = -1; }   // a corrida do Kotlin e por sessao
+  /* Every 10 s while libass draws: what fed the subtitle clock (quadrorel.h). */
+  { static Uint32 ult;
+    Uint32 t = SDL_GetTicks();
+    if (!quer) ult = t;
+    else if (t - ult >= 10000) {
+      unsigned q, p, l;
+      ult = t;
+      pthread_mutex_lock(&travaAmostra);
+      q = quadroRel.quadros; p = quadroRel.posicoes; l = quadroRel.longe;
+      quadroRel.quadros = quadroRel.posicoes = quadroRel.longe = 0;
+      pthread_mutex_unlock(&travaAmostra);
+      { int na, est = telalead_estado(&na);
+        printf("[ass] subtitle clock 10s: %u frame time(s), %u position reading(s), %u frame time(s) far from the position; frame sync %s%s; screen look-ahead %.0f ms (%s, %d measured)\n",
+               q, p, l, assperf_get(AP_QUADRO) ? "on" : "off",
+               assperf_get(AP_QUADRO) && !q ? " (no frame times: tunneling or this TV; position readings)" : "",
+               telalead_s() * 1000.0, est > 0 ? "measured" : est < 0 ? "TV can't report" : "not started", na); }
+      fflush(stdout);
+    } }
   if (quer == enviado || !mEscolher) return;
   {
     JNIEnv *env = ambiente();
@@ -1562,6 +1656,10 @@ int video_pausa_confirmada(void) {
 
 void video_volume(int pct) { kInt(mVolume, pct); }
 void video_buscar(double s) {
+  pthread_mutex_lock(&travaRetomada);
+  // Ticks already queued before the seek still read the old place (seekvelho.h).
+  if (!liveProgressoValido) nv_seekvelho_armar(&seekVelho, posNativoMs / 1000.0, s, SDL_GetTicks());
+  pthread_mutex_unlock(&travaRetomada);
   posMs = (int)(s * 1000.0);   // a barra nao pode voltar enquanto o seek corre
   amostraZerar();              // a leitura antes do seek nao e de onde o player vai
   acaoMs = SDL_GetTicks();

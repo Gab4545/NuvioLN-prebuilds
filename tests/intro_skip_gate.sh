@@ -35,3 +35,12 @@ grep -q 'creditosAuto.buscaPendente = 0;' src/player.c || {
 awk '/if \(!ehCanal\(\) && comVideo\) observeSkipRefusal\(\);/ { obs = NR } /!creditosAuto\.buscaPendente && canSkip\(\)/ { gate = NR } END { exit !(obs > 0 && gate > 0 && obs < gate) }' src/player.c || {
   echo "intro_skip_gate: FAILED - observeSkipRefusal() must run before !creditosAuto.buscaPendente && canSkip()"; exit 1; }
 echo "intro_skip_gate call site: ok"
+
+# LG (03/12/2026): the same retry runs on webOS, fed by video.c's give-up counter.
+grep -q 'defined(NV_TPK) || defined(NV_WEBOS)' src/player.c && grep -q '#define PLR_PULO_REPETE 1' src/player.c || {
+  echo "intro_skip_gate: FAILED - the retry is not switched on for webOS"; exit 1; }
+[ "$(grep -c '^#ifdef PLR_PULO_REPETE' src/player.c)" = 5 ] || {
+  echo "intro_skip_gate: FAILED - not every retry block uses PLR_PULO_REPETE"; exit 1; }
+grep -q 'buscaDesistiu++;' src/video.c && grep -q 'unsigned video_busca_falhas(void) { return buscaDesistiu; }' src/video.c || {
+  echo "intro_skip_gate: FAILED - webOS video.c does not count given-up seeks"; exit 1; }
+echo "intro_skip_gate webOS: ok"

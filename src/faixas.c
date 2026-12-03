@@ -1201,6 +1201,9 @@ enum { EST_FONTE = 1, EST_COR = 2, EST_RESTAURAR = 9, EST_COR_BORDA = 10,
         * defaults (always the last cell). With libass off it is the ordinary
         * column plus the libass row, Restore defaults last. */
        EST_LIBASS, EST_ASS_TAM, EST_ASS_OPAC, EST_CONTRASTE, EST_GAMA, EST_ESCALA, EST_SINC,
+       /* Android (03/12/2026): Frame sync, the subtitle clock follows the
+        * video frames (quadrorel.h); Off = position readings, as before. */
+       EST_QUADRO,
        /* Fixed since 02/12/2026 (owner, logs 4-9), no rows: Edge mode 1,
         * Simplify outlines 1/8, Fast event index, Reuse images, Texture atlas
         * On and Every frame Auto; since logs 13-16 Keep lines, Fast copy
@@ -1222,7 +1225,8 @@ static const char *const EST_ROT[EST_TOTAL] = {
   "Tamanho", "Fonte OpenSubtitles", "Cor", "Opacidade", "Fundo", "Posição", "Borda", "Atraso",
   "Negrito", "Restaurar padrão", "Cor da borda"
 #if ASS_NOVO
-  , "libass", "Tamanho", "Opacidade", "Contraste", "Gama", "Resolução das legendas", "Sincronia com a imagem"
+  , "libass", "Tamanho", "Opacidade", "Contraste", "Gama", "Resolução das legendas", "Sincronia com a imagem",
+  "Sincronia por quadro"
 #endif
   , "Editar",
   "Tamanho", "Fonte da legenda", "Cor", "Opacidade", "Fundo", "Posição", "Posição da segunda legenda",
@@ -1281,6 +1285,9 @@ static void estMapa(void) {
       static const int L[] = { EST_ASS_TAM, EST_ASS_OPAC, 7, EST_CONTRASTE, EST_GAMA, EST_ESCALA,
 #ifdef NV_TPK
                                EST_SINC,
+#endif
+#ifdef NV_ANDROID
+                               EST_QUADRO,   /* frame times exist only on Android (Media3) */
 #endif
                                EST_LIBASS, EST_RESTAURAR };
       int nL = (int)(sizeof L / sizeof L[0]);
@@ -1377,8 +1384,9 @@ static void valorEstilo(int linha, char *dst, size_t tam) {
       if (g) snprintf(dst, tam, "%+d", g); else snprintf(dst, tam, "%s", i18n("Desligado"));
       break; }
     case EST_ESCALA: { int v = assperf_get(AP_ESCALA);
-      snprintf(dst, tam, "%s", i18n(v == AP_RES_MEDIO ? "Auto médio" : v == AP_RES_ALTO ? "Auto alto" : "Auto baixo"));
+      snprintf(dst, tam, "%s", i18n(v == AP_RES_TOTAL ? "Total" : "Otimizada"));
       break; }
+    case EST_QUADRO: snprintf(dst, tam, "%s", i18n(assperf_get(AP_QUADRO) ? "Ligado" : "Desligado")); break;
     case EST_SINC: { int lv, ps, ag;
       legimagem_valores(&lv, &ps, &ag);
       if (ctl == EST_SINC) snprintf(dst, tam, sincPesada ? "%d / [%d] ms" : "[%d] / %d ms", lv, ps);
@@ -1426,11 +1434,15 @@ static void ciclarEstilo(int linha) {
       player_leg_estilo_restaurar();
       return;
 #if ASS_NOVO
-    case EST_ESCALA: {   // Low -> Medium -> High auto (owner 23/11/2026: Custom auto gone)
+    case EST_ESCALA: {   // Optimized <-> Full (owner 03/12/2026: Low and Medium gone)
       int v = assperf_get(AP_ESCALA);
-      assperf_definir(AP_ESCALA, v == AP_RES_BAIXO ? AP_RES_MEDIO : v == AP_RES_MEDIO ? AP_RES_ALTO : AP_RES_BAIXO);
+      assperf_definir(AP_ESCALA, v == AP_RES_TOTAL ? AP_RES_ALTO : AP_RES_TOTAL);
       foco[FX_COL_ESTILO] = estPos(EST_ESCALA);
       return; }
+    case EST_QUADRO:   /* takes effect on the next frame; no reload */
+      assperf_definir(AP_QUADRO, !assperf_get(AP_QUADRO));
+      foco[FX_COL_ESTILO] = estPos(EST_QUADRO);
+      return;
     case EST_LIBASS:
       /* The same track again, so libass takes it (or lets it go). */
       assperf_definir(AP_LIBASS, !assperf_get(AP_LIBASS));

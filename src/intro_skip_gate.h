@@ -8,7 +8,7 @@
 #define INTRO_SKIP_HOLD_MS    2000u
 #define INTRO_SKIP_MAX_ATTEMPTS  2
 
-// The refusal hold and the one retry: every Tizen (today a refused auto-skip is marked done and never retried on any TV). The seek-in-flight rule: Tizen 4/5 only (`NV_TPK40`), where it was measured. `static inline`, so it folds to a few compares.
+// The refusal hold and the one retry: every Tizen, and LG since 03/12/2026 (a seek video.c gave up on after its own NV_SEEK_MAX retries) (before, a refused auto-skip is marked done and never retried on any TV). The seek-in-flight rule: Tizen 4/5 only (`NV_TPK40`), where it was measured. `static inline`, so it folds to a few compares.
 // seekInFlight: unconfirmed seek; refusalAgeMs: -1 = never.
 static inline int nv_intro_skip_ready(int seekInFlight, long refusalAgeMs) {
   if (refusalAgeMs >= 0 && (unsigned long)refusalAgeMs < INTRO_SKIP_HOLD_MS) return 0;

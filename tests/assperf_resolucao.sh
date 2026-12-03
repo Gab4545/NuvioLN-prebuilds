@@ -1,5 +1,5 @@
 #!/bin/bash
-# Render resolution modes (src/assperf.c, owner 19/11/2026).
+# Render resolution modes: Optimized and Full (src/assperf.c, owner 03/12/2026).
 set -eu
 cd "$(dirname "$0")/.."
 DIR=$(mktemp -d "${TMPDIR:-/tmp}/nuvio-assperf-res.XXXXXX")

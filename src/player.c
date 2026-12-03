@@ -28,6 +28,12 @@
 #include "horafmt.h"
 #include "player.h"
 #include "intro_skip_gate.h"
+// The intro auto-skip's refusal hold and one retry (#21): the targets that say
+// when a seek was refused (video_busca_falhas). LG since 03/12/2026; Android
+// has no refusal signal (Media3 never refuses a seek, it errors the player).
+#if defined(NV_TPK) || defined(NV_WEBOS)
+#define PLR_PULO_REPETE 1
+#endif
 #include "legfontes.h"
 #include "memlog.h"
 #ifdef NV_HTTP_BUFFER_DIAG
@@ -117,6 +123,7 @@ extern int trakt_scrobble_alvo(int, const TraktScrobbleAlvo *, double, double,
 #include "assrender.h"
 #include "mkvass.h"
 #include "relogio.h"
+#include "telalead.h"
 #include "legimagem.h"
 #include "intro.h"
 #include "capmkv.h"
@@ -522,6 +529,27 @@ static int fontePrincipal(void) {
          trailerSessao == trailer_geracao() && !strcmp(fonteSessao, video_url_atual());
 }
 static void medirAssistido(void);
+#if defined(NV_TPK) || defined(NV_ANDROID) || (defined(NV_WEBOS) && ASS_NOVO)
+/* AFTER A JUMP (owner 02/12/2026: a sign showed ~1 s early at 22:13 after
+ * seeks): the TV's readings for 5 s, two a second, against a clock that ran at
+ * 1x from the landing. A TV that reports where it is going before its picture
+ * gets there shows as a growing "ahead". One call per new reading (position
+ * `ap` at `ac` s, +-`ai`); every target with stamped readings (LG since
+ * 03/12/2026). Log only. */
+static void logDepoisDoSalto(double ap, double ac, double ai, int tocandoJa) {
+  static double pAnt = -1, cAnt, p0, c0, logT;
+  static int seguindo;
+  if (pAnt >= 0 && tocandoJa && fabs((ap - pAnt) - (ac - cAnt)) > 1.0) {
+    seguindo = 1; p0 = ap; c0 = ac; logT = -1;
+    printf("[relogio] jump %.3f -> %.3f s: following the TV readings for 5 s\n", pAnt, ap);
+  } else if (seguindo && tocandoJa && ac - c0 <= 5.0 && ac - logT >= 0.5) {
+    logT = ac;
+    printf("[relogio] after jump +%.1f s: TV %.3f, at 1x %.3f (%+d ms), reading +-%d ms\n",
+           ac - c0, ap, p0 + (ac - c0), (int)lround((ap - p0 - (ac - c0)) * 1000.0), (int)lround(ai * 1000.0));
+  } else if (seguindo && ac - c0 > 5.0) seguindo = 0;
+  if (tocandoJa) { pAnt = ap; cAnt = ac; } else pAnt = -1;
+}
+#endif
 static double posLegenda(void) {
   double v;
 #ifdef NV_TPK
@@ -551,7 +579,16 @@ static double posLegenda(void) {
   }
 #endif
   if (!relLeg.temAmostra || scrubbing) return posSeg;
+#if defined(NV_ANDROID) && ASS_NOVO
+  /* Screen look-ahead (telalead.h): what we draw now is on screen a frame or
+   * two later; ask the clock for that moment. Frame sync on, playing only. */
+  { double agora = monoSeg();
+    telalead_leitura(agora);
+    if (relLeg.carimbo && relLeg.tocando && assperf_get(AP_QUADRO)) agora += telalead_s();
+    v = relogio_ler(&relLeg, agora); }
+#else
   v = relogio_ler(&relLeg, monoSeg());
+#endif
 #ifdef NV_TPK
   /* CORRECAO DA LEGENDA (legimagem.h, dono 25/10): a imagem da TV anda um
    * pouco atras da nossa camada enquanto TOCA; pausada, nao. So tocando, com
@@ -598,10 +635,10 @@ static double posGravar(void) {
 // session: a long earlier session made the age huge at the first frame, so the
 // wait never applied and the protection disappeared silently from the second
 // episode on.
-// Every Tizen (#21 fix-up): the refusal hold and one retry of a refused skip. The
+// Every Tizen (#21 fix-up) and LG (03/12/2026): the refusal hold and one retry of a refused skip. The
 // seek-in-flight rule is 4/5 only, inside nv_intro_skip_ready. Other platforms do
-// not report refused seeks: the skip there behaves as it always did.
-#ifdef NV_TPK
+// not report refused seeks (Android): the skip there behaves as it always did.
+#ifdef PLR_PULO_REPETE
 static unsigned skipRefusalsSeen;   // video_busca_falhas() value already counted
 static Uint32 skipRefusalAt;        // when that refusal was seen
 static int skipRefusalSeen;         // a refusal happened in this playback
@@ -632,7 +669,7 @@ static void observeSkipRefusal(void) {
 }
 #endif
 static int canSkip(void) {
-#ifdef NV_TPK
+#ifdef PLR_PULO_REPETE
   long refusalAgeMs = -1;
   observeSkipRefusal();
   if (skipRefusalSeen) refusalAgeMs = (long)(SDL_GetTicks() - skipRefusalAt);
@@ -2149,7 +2186,7 @@ void player_abrir(int indiceCatalogo, const char *url) {
   // Fileira de capitulos do titulo anterior nao fica aberta no novo (o indice
   // e a rolagem eram de outra lista).
   capFoco = 0; capSel = 0; capRol = 0.0f;
-#ifdef NV_TPK
+#ifdef PLR_PULO_REPETE
   // The refused-seek wait belongs to this playback: the refusal counter only
   // grows for the whole process, so without clearing here the stamp would come
   // from the previous session.
@@ -5952,22 +5989,7 @@ void player_atualizar(float dt, Uint32 agora) {
       if (video_pos_amostra(&ap, &ac, &ai, &sq) && sq != sqAnt) {
         sqAnt = sq;
         relogio_amostra_carimbo(&relLeg, ap, ac, ai, tocando && !scrubbing);
-        /* AFTER A JUMP (owner 02/12/2026: a sign showed ~1 s early at 22:13
-         * after seeks): the TV's readings for 5 s, two a second, against a
-         * clock that ran at 1x from the landing. A TV that reports where it
-         * is going before its picture gets there shows as a growing "ahead". */
-        { static double pAnt = -1, cAnt, p0, c0, logT;
-          static int seguindo;
-          int tocandoJa = tocando && !scrubbing;
-          if (pAnt >= 0 && tocandoJa && fabs((ap - pAnt) - (ac - cAnt)) > 1.0) {
-            seguindo = 1; p0 = ap; c0 = ac; logT = -1;
-            printf("[relogio] jump %.3f -> %.3f s: following the TV readings for 5 s\n", pAnt, ap);
-          } else if (seguindo && tocandoJa && ac - c0 <= 5.0 && ac - logT >= 0.5) {
-            logT = ac;
-            printf("[relogio] after jump +%.1f s: TV %.3f, at 1x %.3f (%+d ms), reading +-%d ms\n",
-                   ac - c0, ap, p0 + (ac - c0), (int)lround((ap - p0 - (ac - c0)) * 1000.0), (int)lround(ai * 1000.0));
-          } else if (seguindo && ac - c0 > 5.0) seguindo = 0;
-          if (tocandoJa) { pAnt = ap; cAnt = ac; } else pAnt = -1; }
+        logDepoisDoSalto(ap, ac, ai, tocando && !scrubbing);
       } }
 #elif defined(NV_WEBOS) && ASS_NOVO
     /* webOS (new engine, 25/11/2026): uMS pushes currentTime, so every reading
@@ -5980,6 +6002,7 @@ void player_atualizar(float dt, Uint32 agora) {
       if (video_pos_amostra(&ap, &ac, &ai, &sq) && sq != sqAnt) {
         sqAnt = sq;
         relogio_amostra(&relLeg, ap, ac, tocando && !scrubbing);
+        logDepoisDoSalto(ap, ac, 0.0, tocando && !scrubbing);   // LG too (03/12/2026)
       } }
 #endif
     relogio_amostra(&relLeg, video_pos(), monoSeg(), tocando && !scrubbing);
@@ -6158,7 +6181,7 @@ void player_atualizar(float dt, Uint32 agora) {
         audioext_salto_previsto(puloDestino(tr[i].fim));
       }
   }
-#ifdef NV_TPK
+#ifdef PLR_PULO_REPETE
   // Observe refused seeks before `!creditosAuto.buscaPendente` short-circuits `canSkip()`,
   // otherwise a refused auto-skip waits 8 s (CREDITOSAUTO_LIMITE_MS) plus the 2 s hold.
   if (!ehCanal() && comVideo) observeSkipRefusal();
@@ -6180,7 +6203,7 @@ void player_atualizar(float dt, Uint32 agora) {
       pularTrecho(tipoT == INTRO_CREDITOS ? fimT : puloDestino(fimT));
       creditosauto_buscar(&creditosAuto, posSeg);
       video_buscar(posSeg);
-#ifdef NV_TPK
+#ifdef PLR_PULO_REPETE
       if (skipLastType != tipoT || skipLastEnd != fimT) {
         skipLastType = tipoT; skipLastEnd = fimT; skipAttempts = 0;
       }

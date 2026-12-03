@@ -229,8 +229,8 @@ static void armarRelatorDeQueda(void) {
 //    adiante pelo pico) e o modo de desempenho do mpvNova
 //    (LIBASS_EXPERIMENTAL_EDGES=1: no teste do NuvioTV num Android TV armv7,
 //    85 -> 48 ms por quadro na mediana; muda alguns pixels), e o modo de
-//    resolucao padrao Low auto (o do Tizen 4/5). arm64 fica com a saida exata
-//    e High auto. Um valor posto a mao (teste) ou salvo na folha vence.
+//    resolucao padrao Otimizada (desde 03/12/2026 o padrao de toda TV).
+//    arm64 fica com a saida exata. Um valor salvo na folha vence.
 #ifdef NV_ASS_LIBASS
 #include "assrender.h"
 #include "assperf.h"
@@ -241,9 +241,9 @@ static void assAmbiente(void) {
 #if defined(__arm__)
   setenv("LIBASS_EXPERIMENTAL_EDGES", "1", 0);
   assperf_tv_lenta_definir(1);
-  assperf_tizen_definir(4);   // default render mode Low auto, as Tizen 4/5 (a saved choice wins)
+  assperf_tizen_definir(4);   // default render mode: Optimized, like every TV (a saved choice wins)
 #else
-  assperf_tizen_definir(7);   // High auto: arm64 keeps full quality
+  assperf_tizen_definir(7);   // default render mode: Optimized
 #endif
   printf("[ass] android: abi=%s, tv lenta=%d, modo de desempenho=%s, fios de evento=%s\n",
 #if defined(__aarch64__)

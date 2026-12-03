@@ -4442,6 +4442,10 @@ static int proximoPendente(const Fio *f, double ini, double fim, int *noJanela) 
         continue;
       }
       if (t >= perto) { *noJanela = 1; return i; }
+      // Started in [ini, perto) but still on screen (by CueDuration): what is
+      // on screen NOW, so first, like naTelaAntes (log 23, Kaguya).
+      if (f->pontos[i].rel >= 0 && f->pontos[i].dur &&
+          t + segundosDe(f, f->pontos[i].dur) > pos) { *noJanela = 1; return i; }
       if (antigo < 0) antigo = i;  // [ini, perto): depois do que esta na tela
       continue;
     }

@@ -131,6 +131,27 @@ int main(void) {
   conferir(k == 12 && noJ, "after a seek back the same lines are fetched");
   for (i = 0; i < 40; i++) p[i].dur = 0;
 
+  // --- A line from 3-8 s before the landing still on screen (log 23, Kaguya) ---
+  // Playhead 1305 s. 1299 s lasts 8 s (until 1307): on screen, so it comes
+  // before 1302 s, not after everything up to 90 s ahead.
+  for (i = 0; i < 40; i++) p[i].colhido = 0;
+  f.janela = 1; f.comDur = 3;
+  p[9].dur = 8000U;
+  k = proximoPendente(&f, 1305.0 - MKVASS_ATRAS_SEG, 1305.0 + 90.0, &noJ);
+  conferir(k == 9 && noJ, "window mode: a line from 1299 s still on screen comes before 1302 s");
+  f.janela = 0;
+  k = proximoPendente(&f, 1305.0 - MKVASS_ATRAS_SEG, 1305.0 + 90.0, &noJ);
+  conferir(k == 9 && noJ, "whole-track mode: the same line comes first too");
+  // Without a duration nothing is known: the usual order (1302 s first).
+  p[9].dur = 0; f.janela = 1;
+  k = proximoPendente(&f, 1305.0 - MKVASS_ATRAS_SEG, 1305.0 + 90.0, &noJ);
+  conferir(k >= 0 && segundosDe(&f, p[k].tempo) == 1302.0, "without a duration: 1302 s first, as before");
+  // It ended before the playhead (1299 s + 4 s = 1303): not first.
+  p[9].dur = 4000U;
+  k = proximoPendente(&f, 1305.0 - MKVASS_ATRAS_SEG, 1305.0 + 90.0, &noJ);
+  conferir(k >= 0 && segundosDe(&f, p[k].tempo) == 1302.0, "a line that ended before the playhead: not first");
+  for (i = 0; i < 40; i++) p[i].dur = 0;
+
   // The trim (despejar) keeps the line still on screen, and its point stays
   // fetched; the other lines before the cut leave with their points.
   { char a[24], b[24], linha[160], *achou; int fora = 0, ficou = 0;

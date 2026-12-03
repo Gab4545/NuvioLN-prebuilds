@@ -165,6 +165,23 @@ char *assrender_marcar_escrita(const char *txt, int (*eh)(unsigned), const char 
   return out;
 }
 
+/* Undoes assrender_marcar_escrita: removes every `ini` and `fim` (malloc, or
+ * NULL when there is neither). Used to decide a line again after the fonts
+ * change (the user's own font, attached fonts arriving late). */
+char *assrender_desmarcar_escrita(const char *txt, const char *ini, const char *fim) {
+  size_t n = strlen(txt), ni = strlen(ini), nf = strlen(fim), i = 0, o = 0;
+  char *out;
+  if (!strstr(txt, ini) && !strstr(txt, fim)) return NULL;
+  if (!(out = (char *)malloc(n + 1))) return NULL;
+  while (i < n) {
+    if (!strncmp(txt + i, ini, ni)) { i += ni; continue; }
+    if (!strncmp(txt + i, fim, nf)) { i += nf; continue; }
+    out[o++] = txt[i++];
+  }
+  out[o] = 0;
+  return out;
+}
+
 /* Arabic letters drawn with a font libass does not have (community report,
  * 03/12/2026: boxes in ASS/SSA): libass has no glyph fallback over in-memory
  * fonts, so a family that is not loaded becomes the default (Inter, no
@@ -646,13 +663,17 @@ typedef struct { char nome[96]; size_t tam; unsigned long long amostra; } AssFon
 #define ASS_FONTES_TETO_BYTES (96u * 1024u * 1024u)
 static AssFonteVista assFontesVistas[ASS_FONTES_MAX];
 static int assNFontesVistas;
-/* Every name libass can find an attached font (or the user's own font) by,
- * for the Arabic rule (assrender_arabe_sem_fonte): the same name matching
- * as fontselect (fontefamilias.h). Emptied with the fonts (ass_clear_fonts). */
+/* For the Arabic rule (assrender_arabe_sem_fonte): every name libass can find
+ * an attached font (or the user's own font) by, the same name matching as
+ * fontselect (fontefamilias.h), but ONLY fonts that really have Arabic
+ * letters (alef in their cmap). A loaded font without Arabic draws boxes
+ * just like a missing one, so it counts as missing: Noto Naskh fills in.
+ * Emptied with the fonts (ass_clear_fonts). assFamLocal empty while the
+ * user's font is active = that font has no Arabic. */
 static FonteFamilias assFamAnexadas, assFamLocal;
 static void ass_fam_nome(const char *nome, void *u) { fontefam_por((FonteFamilias *)u, nome, strlen(nome)); }
 static void ass_fam_juntar(FonteFamilias *s, const void *dados, size_t n) {
-  fontefam_nomes((const unsigned char *)dados, n, ass_fam_nome, s);
+  fontefam_nomes_com((const unsigned char *)dados, n, 0x0627, ass_fam_nome, s);
 }
 static int ass_fam_tem(const char *familia, void *u) {
   (void)u;
@@ -1232,9 +1253,10 @@ static char *ass_marcar_hebraico(const char *txt) {
   return assrender_marcar_escrita(txt, assrender_eh_hebraico, "{\\fnNoto Sans Hebrew}", "{\\fn}");
 }
 /* Naskh's tall metrics: the same 1.5x as plainass.c, undone after the run. */
+#define ASS_ARABE_INI "{\\fnNoto Naskh Arabic\\fscx150\\fscy150}"
+#define ASS_ARABE_FIM "{\\fn\\fscx100\\fscy100}"
 static char *ass_marcar_arabe(const char *txt) {
-  return assrender_marcar_escrita(txt, assrender_eh_arabe, "{\\fnNoto Naskh Arabic\\fscx150\\fscy150}",
-                                  "{\\fn\\fscx100\\fscy100}");
+  return assrender_marcar_escrita(txt, assrender_eh_arabe, ASS_ARABE_INI, ASS_ARABE_FIM);
 }
 /* Authored ASS (not the plain RTL document, which picks its fonts itself).
  * Arabic: per line, only when its Arabic letters ask for a font that is not
@@ -1242,18 +1264,29 @@ static char *ass_marcar_arabe(const char *txt) {
  * line names is how fansubs bring their Arabic face, and its styling wins;
  * anything else would fall to Inter, which has no Arabic. Before, a file
  * with ANY attached font was never marked, so a style naming a font the file
- * does not carry (or an add-on .ass over an MKV with fonts) showed boxes. */
+ * does not carry (or an add-on .ass over an MKV with fonts) showed boxes.
+ * "Loaded" means loaded WITH Arabic letters (ass_fam_juntar). The user's own
+ * font replaces every style's font (player.c, PLAIN_ASS_FONT), so while it
+ * is active it is the style font here: kept when it has Arabic, Noto Naskh
+ * when not. Each call first removes this rule's own marks, so a line can be
+ * decided again when the fonts change (ass_trilha_arabe_refazer_locked). */
 static void ass_trilha_arabe(ASS_Track *t, int de) {
   int i;
   for (i = de; i < t->n_events; i++) {
     ASS_Event *e = &t->events[i];
-    const char *estilo = e->Style >= 0 && e->Style < t->n_styles ? t->styles[e->Style].FontName : NULL;
+    const char *estilo = NULL;
     char *novo;
-    if (!e->Text || !assrender_arabe_sem_fonte(e->Text, estilo, ass_fam_tem, NULL)) continue;
+    if (!e->Text) continue;
+    if ((novo = assrender_desmarcar_escrita(e->Text, ASS_ARABE_INI, ASS_ARABE_FIM))) { free(e->Text); e->Text = novo; }
+    if (assFonteRegistrada) estilo = assFamLocal.n ? assFamLocal.nomes[0] : "";
+    else if (e->Style >= 0 && e->Style < authoredStyleCount && authoredStyles) estilo = authoredStyles[e->Style].FontName;
+    else if (e->Style >= 0 && e->Style < t->n_styles) estilo = t->styles[e->Style].FontName;
+    if (!assrender_arabe_sem_fonte(e->Text, estilo, ass_fam_tem, NULL)) continue;
     if (!(novo = ass_marcar_arabe(e->Text))) continue;
     free(e->Text); e->Text = novo;
   }
 }
+static int ass_trilha_arabe_refazer_locked(void);
 static void ass_trilha_escritas(ASS_Track *t, int de, int simples) {
   if (assVistoThai) ass_trilha_marcar(t, de, assrender_marcar_tailandes);
   if (simples) return;
@@ -5429,7 +5462,7 @@ int assrender_fonte_local_transacao(const char *caminho, int (*confirmar)(void *
   if (confirmar && !confirmar(u)) { free(b); pthread_mutex_unlock(&assTrava); return 0; }
   if (mudou) {
     snprintf(assFonteLocal, sizeof assFonteLocal, "%s", caminho);
-    if (assLib) ass_fontes_reconstruir_locked(b, n);
+    if (assLib) { ass_fontes_reconstruir_locked(b, n); ass_trilha_arabe_refazer_locked(); }
     else assFonteRegistrada = 0;
     ass_fonte_espelho_locked();
   }
@@ -5591,6 +5624,18 @@ void assrender_aliviar(void) {
  * fonts are already in libass (assrender_adicionar_fonte); here only the font
  * choice is redone (31 ms in the log) and the frames re-rendered. The picture
  * on screen stays until the next render replaces it. */
+/* The fonts changed with an authored track loaded (the user's own font, or
+ * attached fonts arriving late): decide each Arabic line again (Noto Naskh
+ * on or off) and drop the images drawn with the old choice. assTrava held. */
+static int ass_trilha_arabe_refazer_locked(void) {
+  if (!assTrack || !assVistoNaskh || __atomic_load_n(&assTextoSimples, __ATOMIC_ACQUIRE)) return 0;
+  ass_trilha_arabe(assTrack, 0);
+  ass_rigid_free_ctx_locked();
+  ass_rigid_clear();
+  assTrackStyleVer++;
+  return 1;
+}
+
 int assrender_fontes_tarde(void) {
   int fb = 0, refez = 0;
   long ms = 0;
@@ -5601,6 +5646,8 @@ int assrender_fontes_tarde(void) {
       struct timespec a, b;
       clock_gettime(CLOCK_MONOTONIC, &a);
       ass_aplicar_fontes_locked();
+      // Arabic lines given Noto Naskh while their font was missing get it back.
+      ass_trilha_arabe_refazer_locked();
       // Images kept for reuse were drawn with the fallback fonts.
       ass_rigid_free_ctx_locked();
       ass_rigid_clear();

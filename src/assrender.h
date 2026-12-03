@@ -96,6 +96,8 @@ int  assrender_eh_hebraico(unsigned c);
 int  assrender_eh_arabe(unsigned c);
 /* 1 = an Arabic letter of the line is under a font family `tem` says is not
  * loaded (the style's font, then each \fn; \fn alone and \r = the style's). */
+/* Undoes assrender_marcar_escrita (malloc, NULL = nothing to remove). */
+char *assrender_desmarcar_escrita(const char *txt, const char *ini, const char *fim);
 int  assrender_arabe_sem_fonte(const char *txt, const char *estilo,
                                int (*tem)(const char *familia, void *u), void *u);
 int  assrender_bytes_sao_fonte(const void *dados, size_t n);

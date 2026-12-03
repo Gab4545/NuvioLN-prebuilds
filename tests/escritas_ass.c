@@ -38,6 +38,14 @@ int main(void) {
   assert(assrender_arabe_sem_fonte("{\\fnAdobe Arabic}x{\\r}" MARHABA, "Arial", tem, NULL));  // \r = the style's
   assert(!assrender_arabe_sem_fonte("{\\fade(1,2)\\fs20}" MARHABA, "Adobe Arabic", tem, NULL)); // \fade/\fs are not \fn
   assert(!assrender_arabe_sem_fonte("{\\fn" MARHABA, "Adobe Arabic", tem, NULL));            // unclosed block: ignored
+  /* Undo: a line decided again after the fonts change comes back as written. */
+  { const char *orig = "{\\i1}" MARHABA " x " MARHABA;
+    char *mk = assrender_marcar_escrita(orig, assrender_eh_arabe, "{\\fnA}", "{\\fn}"), *un;
+    assert(mk && strcmp(mk, orig));
+    un = assrender_desmarcar_escrita(mk, "{\\fnA}", "{\\fn}");
+    assert(un && !strcmp(un, orig));
+    free(mk); free(un);
+    assert(!assrender_desmarcar_escrita(orig, "{\\fnA}", "{\\fn}")); }
   puts("escritas_ass: Hebrew/Arabic runs marked ok");
   return 0;
 }

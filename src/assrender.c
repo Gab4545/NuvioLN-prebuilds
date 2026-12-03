@@ -1268,7 +1268,9 @@ static char *ass_marcar_arabe(const char *txt) {
  * "Loaded" means loaded WITH Arabic letters (ass_fam_juntar). The user's own
  * font replaces every style's font (player.c, PLAIN_ASS_FONT), so while it
  * is active it is the style font here: kept when it has Arabic, Noto Naskh
- * when not. Each call first removes this rule's own marks, so a line can be
+ * when not. A font picked in Subtitles > Style replaces them the same way
+ * (the bundled families have no Arabic, so Noto Naskh: report 03/12/2026,
+ * "tried all of them, still the same"). Each call first removes this rule's own marks, so a line can be
  * decided again when the fonts change (ass_trilha_arabe_refazer_locked). */
 static void ass_trilha_arabe(ASS_Track *t, int de) {
   int i;
@@ -1279,6 +1281,7 @@ static void ass_trilha_arabe(ASS_Track *t, int de) {
     if (!e->Text) continue;
     if ((novo = assrender_desmarcar_escrita(e->Text, ASS_ARABE_INI, ASS_ARABE_FIM))) { free(e->Text); e->Text = novo; }
     if (assFonteRegistrada) estilo = assFamLocal.n ? assFamLocal.nomes[0] : "";
+    else if (plainAplValido && (plainApl.overrides & PLAIN_ASS_FONT)) estilo = plainApl.font;
     else if (e->Style >= 0 && e->Style < authoredStyleCount && authoredStyles) estilo = authoredStyles[e->Style].FontName;
     else if (e->Style >= 0 && e->Style < t->n_styles) estilo = t->styles[e->Style].FontName;
     if (!assrender_arabe_sem_fonte(e->Text, estilo, ass_fam_tem, NULL)) continue;
@@ -1364,7 +1367,12 @@ static void ass_plain_style_locked(const PlainAssStyle *p) {
     /* Flush cached event layout after an explicit style change or reset. */
     ass_set_selective_style_override_enabled(assRenderer, ASS_OVERRIDE_BIT_MARGINS);
     ass_set_selective_style_override_enabled(assRenderer, 0);
-    plainApl = *p; plainAplValido = 1; assTrackStyleVer++;
+    { const char *fa = plainAplValido && (plainApl.overrides & PLAIN_ASS_FONT) ? plainApl.font : NULL;
+      const char *fb = p->overrides & PLAIN_ASS_FONT ? p->font : NULL;
+      int fonteMudou = (!fa != !fb) || (fa && strcmp(fa, fb));
+      plainApl = *p; plainAplValido = 1; assTrackStyleVer++;
+      /* The style font changed: decide each Arabic line again. */
+      if (fonteMudou) ass_trilha_arabe_refazer_locked(); }
     return;
   }
   s = &assTrack->styles[assTrack->default_style];

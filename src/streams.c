@@ -3391,7 +3391,10 @@ static const char *tipoCorpo(const char *c) {
   if (strstr(c, "#EXTM3U")) return "m3u";
   if (strstr(c, "<MPD") || strstr(c, "<mpd")) return "mpd";
   if (strstr(c, "<html") || strstr(c, "<HTML") || strstr(c, "<!DOCTYPE") ||
-      strstr(c, "<!doctype")) return "html";
+      strstr(c, "<!doctype"))
+    // A CDN error page (CNC Verse channel, 03/12/2026: ~6.4 KB of HTML, then
+    // HTTP 502 at the player) says whose server failed. Still only the kind.
+    return strstr(c, "cloudflare") || strstr(c, "Cloudflare") ? "html cloudflare" : "html";
   if (c[0] == '{' || c[0] == '[') return "json";
   return "outro";
 }
@@ -3435,10 +3438,12 @@ static void *fioCanal(void *u) {
     } else if (a->tsContinuo || strstr(corpo, "#EXTINF") || strstr(corpo, "#EXT-X-STREAM-INF")) c->classes[meu] = 1;
     else if (tamanho > CANAL_MORTA_MAX_B) {
       c->classes[meu] = 4;
-      printf("[fonte] %d incerta: %ld B sem segmento (%s); quem decide e o player\n", meu, tamanho, tipoCorpo(corpo));
+      printf("[fonte] %d incerta: %ld B sem segmento (%s, HTTP %d, cabecalhos %d); quem decide e o player\n",
+             meu, tamanho, tipoCorpo(corpo), medida.status, nc);
     } else {
       c->classes[meu] = 2;
-      printf("[fonte] %d morta: playlist com %ld B e nenhum segmento (%s)\n", meu, tamanho, tipoCorpo(corpo));
+      printf("[fonte] %d morta: playlist com %ld B e nenhum segmento (%s, HTTP %d, cabecalhos %d)\n",
+             meu, tamanho, tipoCorpo(corpo), medida.status, nc);
     }
     free(corpo);
   }

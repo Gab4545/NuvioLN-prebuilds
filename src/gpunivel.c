@@ -68,6 +68,31 @@ static double testeFps, medidaMs, medidaRuim;
 static int medidaN, medidaTransiente, testeGanhos;
 
 int gpun_efeito_ativo(int passo) { return !!(efeitos & (1u << (passo - 1))); }
+static void aplicarEscada(void);
+
+// MALI-400/450/470 ON THE .TPK START AT THE TOP OF THE LADDER (UA32T4310, Tizen
+// 5.5, logs 03/12/2026). The Automatic ladder never moved there: Settings and
+// Search ran at 8.6 fps for minutes, and every frame slower than 100 ms is
+// thrown out as a stall (gpun_medir), so no report ever qualified. The owner's
+// video showed what full effects cost at that rate: each screen change and
+// title opening sat on a dark, blurred mid-animation frame for ~130 ms, the
+// "flicker". Automatic therefore starts at step 4 (glass Performance, frost
+// off, reduced animations, glass off) and never recovers below it on these
+// GPUs. Only settings left on Automatic follow; a forced value still wins.
+static int pisoFraco;
+static int aplicarPisoFraco(void) {
+  pisoFraco = 0;
+#ifdef NV_TPK
+  if (!adaptativo || !ptv_gpu_utgard(renderer)) return 0;
+  pisoFraco = 1;
+  efeitos = 0xFu; semGanho = 0; testePasso = 0; degrau = 4;
+  printf("[gpu-nivel] Mali-4xx: Automatic starts at step 4 (glass Performance, frost off, "
+         "reduced animations, glass off), no recovery below it\n");
+  return 1;
+#else
+  return 0;
+#endif
+}
 static void aplicarEscada(void) {
   aplicar(gpun_efeito_ativo(4) ? 2 : gpun_efeito_ativo(3) ? 1 : 0,
           "automatic effects ladder");
@@ -318,7 +343,11 @@ void gpun_iniciar(int w, int h) {
       *(void **)&descarte = tpkEgl.GetProcAddress("glInvalidateFramebuffer");
       if (descarte) descarteNome = "glInvalidateFramebuffer (ES3)";
     }
-    if (!descarte && temExt(ext, "GL_EXT_discard_framebuffer")) {
+    // NO DISCARD ON MALI-4xx (Tizen 5.5 flicker report, 03/12/2026): the
+    // same discard made a Mali-G31 flicker on Android (#318, see below). The
+    // saving was never measured on Utgard; drawing is unchanged without it.
+    if (ptv_gpu_utgard(renderer)) descarteNome = "nenhum (Mali-4xx)";
+    else if (!descarte && temExt(ext, "GL_EXT_discard_framebuffer")) {
       *(void **)&descarte = tpkEgl.GetProcAddress("glDiscardFramebufferEXT");
       if (descarte) descarteNome = "glDiscardFramebufferEXT";
     }
@@ -376,7 +405,9 @@ void gpun_iniciar(int w, int h) {
   adaptativo = 1;
   origem = "adaptativo";
   ler();
-  // Mesmo GPU fraca precisa da referencia no 0 antes de reduzir efeitos.
+  // Mesmo GPU fraca precisa da referencia no 0 antes de reduzir efeitos —
+  // menos a Mali-4xx do .tpk, que nunca mede (aplicarPisoFraco).
+  if (aplicarPisoFraco()) { aplicarEscada(); return; }
 #else
   { const char *e = getenv("NUVIO_GPU_NIVEL");
 #if defined(__APPLE__) || defined(NV_LINUX_DESKTOP)
@@ -418,6 +449,7 @@ void gpun_preferencia(int p) {
 #if defined(NV_TPK) || defined(NV_ANDROID) || defined(NV_WEBOS) || defined(NV_GPUN_TESTE)
   ler();
 #endif
+  if (aplicarPisoFraco()) { aplicarEscada(); return; }
   aplicar(nivel, "ajuste: automatico");
 #else
   (void)p;
@@ -438,7 +470,8 @@ void gpun_alvo_1080(void) {
     reiniciarMedida();
     adaptativo = 1; origem = "adaptativo"; nivel = 0;
     ler();
-    aplicar(nivel, "interface em 1080p: mede de novo");
+    if (aplicarPisoFraco()) aplicarEscada();
+    else aplicar(nivel, "interface em 1080p: mede de novo");
   }
 #else
   (void)prefFixa;
@@ -713,7 +746,7 @@ void gpun_relatar(double fps, double pior, double periodo, int cena, int cheia) 
       recuperacaoEspera = 100;
       relatoTentativa = -1;
     }
-  } else if (relatosRapidos >= 10 && degrau > 0 && !recuperacaoEspera) {
+  } else if (relatosRapidos >= 10 && degrau > 0 && !recuperacaoEspera && !pisoFraco) {
     relatoTentativa = degrau;
     proximo--;
     while (proximo > 0 && (!gpun_efeito_ativo(proximo) || !(automaticos & (1 << (proximo - 1))) ||

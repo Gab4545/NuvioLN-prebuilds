@@ -293,7 +293,10 @@ static double vooLivreMono;   // monoSeg() when the TV stopped seeking (vooLivre
 // Subtitles held at vooAlvo after a seek until the clock has a reading from
 // the new place (posLegenda). Outlives vooAtivo, which ends at the landing.
 static int    legVoo;
-#define LEGVOO_MAX_S 2.0      // at most this long after the TV stopped seeking
+// At most this long after the TV stopped seeking (owner 03/12/2026, log 22:
+// Kaguya on TorBox took longer than 2 s to play after the seek, and the old
+// place's subtitles came back on the black screen).
+#define LEGVOO_MAX_S 8.0
 #define VOO_PRAZO_MS   20000u   // the host gives up at 15 s and reconnects
 #define VOO_PERTO_S    3.0      // landed: position within this of the target
 #define VOO_LIVRE_MS   1500u    // or this long after the TV stopped seeking
@@ -529,8 +532,21 @@ static double posLegenda(void) {
    * the scrub preview showed, never the old place. */
   if (legVoo && !scrubbing) {
     if (vooAtivo && (!vooLivreEm || vooRetryEm)) return vooAlvo;      // TV still seeking
-    if (vooLivreEm && relLeg.temAmostra && relLeg.ultAgora < vooLivreMono &&
-        monoSeg() - vooLivreMono < LEGVOO_MAX_S) return vooAlvo;        // no new reading yet
+    if (vooLivreEm && relLeg.temAmostra && relLeg.ultAgora < vooLivreMono) {
+      double espera = monoSeg() - vooLivreMono;
+      if (espera < LEGVOO_MAX_S) return vooAlvo;                        // no new reading yet
+      /* Still no reading from the new place: the clock only knows the OLD
+       * place, so it starts again from the landing (video_pos() is the
+       * target once the TV finished), never from there. */
+      relogio_zerar(&relLeg);
+      printf("[relogio] landing hold: no reading from the new place in %.1f s, clock restarted at %.2f s\n",
+             espera, video_pos());
+      fflush(stdout);
+    } else if (vooLivreEm) {
+      printf("[relogio] landing hold: first reading from the new place %.0f ms after the TV finished the seek\n",
+             (monoSeg() - vooLivreMono) * 1000.0);
+      fflush(stdout);
+    }
     legVoo = 0;   // a reading from the new place, or the seek failed / was dropped
   }
 #endif
@@ -4844,20 +4860,14 @@ static double encaixarBusca(double t, double inicio, double piso) {
   return seekencaixe_ponto_em(t, seekr_encaixe(t, de, ate), de, ate, 0.0, duracaoSeg);
 }
 
-// HOLD THE LANDING PICTURE (owner 28/11, logs 5-6): from a grid landing's
-// seek until the video plays past its target, the landing tile fills the
-// video hole instead of the old frame (capaPouso). seguraTile -1 = none.
+// The TV still seeking. (The landing-thumbnail hold that used it, capaPouso,
+// was removed: owner 03/12/2026, "it's ugly".)
 static int buscaEmVoo(void) {
 #ifdef NV_TPK
   return video_busca_em_voo();
 #else
   return 0;   // LG / Android: no in-flight signal; buffering and the position decide
 #endif
-}
-static double seguraTile = -1.0, seguraAlvo = -1.0;
-static Uint32 seguraEm;
-static void segurarPouso(double pouso, double alvo) {
-  seguraTile = pouso; seguraAlvo = alvo; seguraEm = SDL_GetTicks();
 }
 static double pisoScrub(void) { return scrubToque ? 0.5 : SEEKENCAIXE_MIN_S; }
 // 1 = remote presses that came back to the start (back then forward): no seek (owner 28/11, log 4).
@@ -4931,8 +4941,7 @@ static void terminarSalto(void) {
   } else if (comVideo) {
     posSeg = anim_clamp(posSeg, 0.0f, duracaoSeg);
     if (posSeg >= scrubInicio) creditosauto_buscar(&creditosAuto, posSeg);
-    // A grid landing is sought SEEKENCAIXE_LEAD_S before its tile and the tile
-    // is held on screen until the video plays (owner 28/11, log 6).
+    // A grid landing is sought SEEKENCAIXE_LEAD_S before its tile.
     // Lead per player (owner 28/11, log 10): Samsung's converter 0.5 s; Samsung's
     // own player and LG's none (they start a seek at a keyframe and the tile is
     // one: tile - lead started at the keyframe before); Android (Media3 seeks
@@ -4947,7 +4956,6 @@ static void terminarSalto(void) {
       lead = 0.0;
 #endif
       posSeg = (float)fmax(0.0, pouso - lead);
-      if (scrubTocava) segurarPouso(pouso, posSeg);   // paused: the TV shows the new frame itself
     }
     buscarUsuario(posSeg);
     if (scrubTocava) { video_pausar(0); tocando = 1; }
@@ -6073,7 +6081,6 @@ void player_atualizar(float dt, Uint32 agora) {
     // scheduleProgressSyncAfterSeek). Vale pausado ou tocando.
     if (scrubAnterior && !scrubbing) parcialSeek = PLR_PARCIAL_SEEK_S;
     scrubAnterior = scrubbing;
-    if (scrubbing) seguraTile = -1.0;   // a new scrub ends the old landing's hold
     if (parcialSeek > 0.0f && (parcialSeek -= dt) <= 0.0f) {
       static float esperou;
       // Never while the new picture is coming (owner 28/11, log 5: a 1522 ms
@@ -7883,53 +7890,6 @@ static void desenharCinema(Uint32 agora, const CatItem *c, int furou) {
 #endif
 }
 
-// HOLD THE LANDING PICTURE (seguraTile): until the video plays 0.3 s past
-// its target, the landing thumbnail fills the video hole. At most 8 s.
-static void capaPouso(GfxRect furo, Uint32 agora) {
-  static float a; static Uint32 ult; static int usou;
-  float dt = ult && agora - ult < 100u ? (float)(agora - ult) / 1000.0f : 1.0f / 60.0f;
-  int on = seguraTile >= 0.0;
-  ult = agora;
-  if (on) {
-    double p = video_pos();
-    int pronto = 0;
-    Sint32 ms = (Sint32)(agora - seguraEm);
-#ifdef NV_TPK
-    // .tpk (owner 28/11, log 8): as soon as the TV confirmed the seek and
-    // stopped buffering, it has the new frame; no wait for 0.3 s of playback.
-    { static Uint32 visto;   // the hold whose TV seek was seen pending
-      if (video_tpk_busca_tv() || video_bufferando_ms()) visto = seguraEm;
-      else if (visto == seguraEm && ms >= 100) pronto = 1; }
-#endif
-    // Signed: `agora` is this frame's tick, older than a hold set during it (log 6:
-    // unsigned, every hold ended on its first frame). Past the target but not
-    // far past it: where the TV still reports the old point after a back seek
-    // (no in-flight signal off the .tpk), the hold waits for the new one.
-    if (pronto || (!buscaEmVoo() && !video_bufferando_ms() && p > seguraAlvo + 0.3 && p < seguraAlvo + 3.0) ||
-        ms > 8000) {
-      seguraTile = -1.0; on = 0;
-    }
-  }
-  a += (on ? 1.0f : -dt / 0.10f);   // in at once, out in 100 ms (owner 28/11, log 8)
-  if (a > 1.0f) a = 1.0f;
-  if (a <= 0.0f) {
-    a = 0.0f;
-    if (usou && !scrubbing) { seekr_ocioso(); usou = 0; }   // never under a new scrub's reel
-    return;
-  }
-  { static double tile = -1.0;
-    GLuint tex;
-    double cue = -1.0;
-    if (on) tile = seguraTile;
-    if (tile < 0.0 || seekr_estado() != SEEKR_PRONTO) return;
-    tex = seekr_quadro(tile, &cue);
-    if (!tex || fabs(cue + SEEKENCAIXE_FOLGA_S - tile) > 0.06) return;   // only the landing's own picture
-    usou = 1;
-    gfx_tex_aspect_atual = 16.0f / 9.0f;
-    gfx_rect(furo, tex, GFX_CARD, 0, 0, 0, 0.0f, 0, 0, 0, a);
-    gfx_tex_aspect_atual = 0.0f; }
-}
-
 #ifdef NV_TPK
 int video_tpk_capa(void);   // video_tpk.c
 // CAPA DA REABERTURA (DTS/TrueHD convertido). No TS continuo cada seek, a
@@ -8125,7 +8085,6 @@ void player_desenhar(Uint32 agora) {
 #ifdef NV_TPK
         if (!recuado) capaReabertura(furo, c, agora);
 #endif
-        if (!recuado) capaPouso(furo, agora);   // every platform (owner 28/11)
       }
     }
   } else {

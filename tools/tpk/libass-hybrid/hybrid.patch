@@ -1870,6 +1870,23 @@ index 7912119..05487ad 100644
 +int ass_nv_set_threads(int n) { (void) n; return 1; }
 +int ass_nv_get_threads(void) { return 1; }
 +#endif
+diff --git a/libass/ass_shaper.c b/libass/ass_shaper.c
+index 654fd25..cbc09df 100644
+--- a/libass/ass_shaper.c
++++ b/libass/ass_shaper.c
+@@ -132,7 +132,11 @@ static bool check_codepoint_allocations(ASS_Shaper *shaper, size_t new_size)
+     if (new_size > shaper->n_codepoints) {
+         if (!ASS_REALLOC_ARRAY(shaper->ctypes, new_size) ||
+ #ifdef USE_FRIBIDI_EX_API
+-            (shaper->bidi_brackets && !ASS_REALLOC_ARRAY(shaper->btypes, new_size)) ||
++            /* Nuvio: always, not only while bidi_brackets is on. A track
++             * with brackets on after one with them off (authored ASS, then
++             * an Arabic SRT) found the arrays already big enough and btypes
++             * still NULL: fribidi_get_bracket_types wrote to it (crash). */
++            !ASS_REALLOC_ARRAY(shaper->btypes, new_size) ||
+ #endif
+             !ASS_REALLOC_ARRAY(shaper->emblevels, new_size) ||
+             !ASS_REALLOC_ARRAY(shaper->cmap, new_size))
 diff --git a/libass/ass_types.h b/libass/ass_types.h
 index 4d9e0ec..ee254be 100644
 --- a/libass/ass_types.h

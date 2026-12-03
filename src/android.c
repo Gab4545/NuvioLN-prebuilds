@@ -3,6 +3,7 @@
 #include "rede.h"
 #include "android.h"
 #include "queda.h"
+#include "layout.h"
 #include <SDL2/SDL.h>
 #include <android/log.h>
 #include <jni.h>
@@ -259,6 +260,17 @@ static void assAmbiente(void) {
 #endif
 }
 
+// SEGURAR OK NO FIRE TV (layout.h, NV_HOLD_MS). O controle do Fire TV Stick
+// solta o OK sozinho por volta de 490 ms; o limiar comum de 500 nunca venceria.
+// NUVIO_TV_INFO comeca com Build.MANUFACTURER ("Amazon AFTSSS|28|...").
+static void limiarSegurar(void) {
+  const char *e = getenv("NUVIO_TV_INFO");
+  int fire = e && strncmp(e, "Amazon ", 7) == 0;
+  if (fire) nv_hold_ms_valor = 400;
+  printf("[segurar] hold threshold %d ms (%s)\n", nv_hold_ms_valor, fire ? "Fire TV" : "default");
+  fflush(stdout);
+}
+
 void android_iniciar(void) {
   // Mesma pilha para os fios criados pelo SDL (SDL_CreateThread).
   SDL_SetHint(SDL_HINT_THREAD_STACK_SIZE, "8388608");
@@ -267,6 +279,7 @@ void android_iniciar(void) {
   SDL_SetHint("SDL_ANDROID_TRAP_BACK_BUTTON", "1");
   espelharNoLogcat();
   logaTv();
+  limiarSegurar();
   armarRelatorDeQueda();
   assAmbiente();
 }

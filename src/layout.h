@@ -135,7 +135,19 @@ int layout_modo_mobile(void);
 // enquanto o mesmo gesto na pagina de titulo esperava 500. Um decimo de
 // segundo e menos que um toque normal, e era essa a "rapidez" do relato. O
 // valor foi apagado: uma medida, um lugar.
-#define NV_HOLD_MS       700
+//
+// 500 ms desde 12/2026: o dono achou 700 lento em todo lugar. No Fire TV
+// (Amazon) vale 400: o controle do Fire TV Stick 3a geracao solta o OK sozinho
+// por volta de 490 ms mesmo com o dedo em cima (log de 03/12/2026, holds de
+// 486-567 ms e nenhuma repeticao), entao 500 nunca chegaria la. O valor e
+// definido uma vez no arranque (android.c, android_iniciar). E `int`, como o
+// literal 700 era: as comparacoes com Uint32 seguem iguais.
+//
+// Definicao FRACA aqui, e nao num .c: os testes compilam um ou dois arquivos e
+// muitos usam NV_HOLD_MS sem ligar segurar.c. Todas as copias fracas viram um
+// simbolo so no link.
+__attribute__((weak)) int nv_hold_ms_valor = 500;
+#define NV_HOLD_MS       nv_hold_ms_valor
 // fatia da fileira vizinha que fica visivel acima/abaixo da fileira em foco
 #define NV_ESPIA_VIZINHA 0.10f
 

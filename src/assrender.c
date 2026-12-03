@@ -1252,9 +1252,12 @@ static void ass_trilha_marcar(ASS_Track *t, int de, char *(*marcar)(const char *
 static char *ass_marcar_hebraico(const char *txt) {
   return assrender_marcar_escrita(txt, assrender_eh_hebraico, "{\\fnNoto Sans Hebrew}", "{\\fn}");
 }
-/* Naskh's tall metrics: the same 1.5x as plainass.c, undone after the run. */
-#define ASS_ARABE_INI "{\\fnNoto Naskh Arabic\\fscx150\\fscy150}"
-#define ASS_ARABE_FIM "{\\fn\\fscx100\\fscy100}"
+/* Naskh's tall metrics: the same 1.5x as plainass.c, undone after the run.
+ * "nv" before the first tag is ignored by libass (text in a block outside a
+ * tag) and makes the marks ours: removing them before deciding a line again
+ * (ass_trilha_arabe) must not also remove a file's own {\fn\fscx100\fscy100}. */
+#define ASS_ARABE_INI "{nv\\fnNoto Naskh Arabic\\fscx150\\fscy150}"
+#define ASS_ARABE_FIM "{nv\\fn\\fscx100\\fscy100}"
 static char *ass_marcar_arabe(const char *txt) {
   return assrender_marcar_escrita(txt, assrender_eh_arabe, ASS_ARABE_INI, ASS_ARABE_FIM);
 }

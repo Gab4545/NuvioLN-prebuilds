@@ -19,7 +19,7 @@ int main(void) {
   pontos[0].colhido = pontos[1].colhido = 0;
   assert(grupoFim(&f, 0) == 1); // Range agrupado nao ultrapassa 12 s.
   pontos[0].colhido = pontos[1].colhido = 1;
-  assert(proximoVarre(&f, 0) == -1);
+  assert(proximoVarre(&f, 0, 0) == -1);
   f.prebusca = 0; // A adocao conserva o pacing.
   assert(alcanceFrente(&f) == 12);
   assert(proximoPendente(&f, 5, 25, &noJanela) == 2 && noJanela);

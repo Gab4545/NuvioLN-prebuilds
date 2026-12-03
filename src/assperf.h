@@ -60,7 +60,9 @@ enum {
  * and its text / blur rows went with them; a saved Custom (6) or any old key
  * loads as the TV's default and is dropped on the next save. KeijoMika's
  * always-on savings (event index, signature cache, hashing) stay. */
-/* The TV's Tizen major version (video_tpk.c), for the default render mode. */
+/* The TV's Tizen major version (video_tpk.c, android.c, video.c). The default
+ * no longer depends on it (Optimized everywhere); the call only settles a
+ * value read before startup on that default. */
 void assperf_tizen_definir(int maior);
 
 /* AP_ESCALA values (owner 03/12/2026): two modes.

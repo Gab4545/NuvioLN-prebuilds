@@ -69,14 +69,13 @@ static int valorLido(int id, int v) {
 
 /* Default render mode: Optimized on every TV (owner 03/12/2026; until then
  * it went by the Tizen version). Only when nothing is saved. */
-static int tizenMaior;      /* __atomic: video_tpk.c, once */
 static int escalaSalva;     /* the file had "escala" (under trava) */
 static int escala_padrao(void) {
   /* Optimized on every TV (owner 03/12/2026: High worked well on Tizen 4). */
   return AP_RES_ALTO;
 }
 void assperf_tizen_definir(int maior) {
-  __atomic_store_n(&tizenMaior, maior, __ATOMIC_RELAXED);
+  (void)maior;   /* the default is the same on every TV now */
   /* Read before the version was known and nothing saved: take the TV's default now. */
   pthread_mutex_lock(&trava);
   if (iniciado && !escalaSalva && val[AP_ESCALA] != escala_padrao()) {

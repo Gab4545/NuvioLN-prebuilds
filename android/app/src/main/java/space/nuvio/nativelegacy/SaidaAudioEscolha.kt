@@ -125,12 +125,16 @@ object SaidaAudioEscolha {
         val enc = encodingDe(mime)
         val passa = !ffmpeg && !velocidadePcm && enc != null && rota.passa(enc)
         val conv = converte(mime)
+        // PCM from a Dolby/DTS track: FFmpeg decodes it, never the box's own decoder
+        // (NuvioTV's "prefer app decoders"). Amlogic's OMX AC3 decoder gives static or
+        // crashes in MediaCodec_loop (SEI-120G); AAC/FLAC/Opus keep the platform decoder.
+        val decodeFfmpeg = enc != null
         fun pcm(canais: Int, float: Boolean = false): DecisaoAudio {
             val saida = minOf(canais, pcmCh)
             val estreita = saida < ch
             return DecisaoAudio(CAMINHO_PCM, if (float) PCM_FLOAT else PCM16, saida, 0,
                 coreOnly = ehDts(mime) && estreita, downmixDecoder = ehTrueHd(mime) && estreita,
-                forcaFfmpeg = conv && (float || estreita))
+                forcaFfmpeg = decodeFfmpeg)
         }
         fun encode(tipo: Int, canais: Int, bps: Int) = DecisaoAudio(CAMINHO_ENCODE, tipo, canais, bps,
             coreOnly = ehDts(mime), downmixDecoder = ehTrueHd(mime) && canais < ch, forcaFfmpeg = true)

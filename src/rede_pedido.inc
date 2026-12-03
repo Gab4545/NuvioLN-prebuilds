@@ -20,6 +20,10 @@ static unsigned pedidoMs(uint64_t v) { return v > UINT_MAX ? UINT_MAX : (unsigne
 static int pedidoParar(PedidoCtx *c) {
   RedeErro e = rede_job_estado(c->p->job);
   if (e == REDE_OK && c->p->parar && c->p->parar(c->p->parar_usuario)) e = REDE_CANCELADO;
+#ifdef NV_WEBOS
+  // Fio de sync da conta na saida do app (rede_cancelamento_fio): corta ja.
+  if (e == REDE_OK && pararFio()) e = REDE_CANCELADO;
+#endif
   if (e == REDE_OK && pedidoAgoraMs() >= c->prazo) e = REDE_PRAZO;
   if (e != REDE_OK && c->r->erro == REDE_OK) c->r->erro = e;
   return c->r->erro != REDE_OK;

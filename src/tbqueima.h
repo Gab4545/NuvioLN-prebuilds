@@ -67,6 +67,18 @@ int  tbq_escolher_audio(int i);
  * `alvo` with tbq_url_player() (NULL = the original). `audio`: the menu track
  * to pick on the original once it lists its tracks (-1 = its usual choice). */
 void tbq_host_reabrir(double alvo, int audio);
+#if defined(NV_ANDROID) && defined(NV_MINI_FFMPEG)
+/* Android with audio from another source (the donor merged into the player,
+ * video_android.c): the menus may list the donor's renditions, so the
+ * controller reads the FILE's tracks from the backend: its audio list (the
+ * snapshot taken at the switch), the track TorBox is asked for (the one
+ * playing, or the one before the donor), and whether the donor's pages stay
+ * while burned (the burned HLS merges with the donor, as on the .tpk). */
+#define NV_TBQ_DOADOR 1
+int  tbq_host_audio_lista(VideoFaixa *out, int max);
+int  tbq_host_audio_arquivo(void);
+int  tbq_host_doador_na_queima(void);
+#endif
 #else
 // Other targets (the .tpk has its own in video_tpk.c): never burned.
 static inline void tbq_tocar(void) {}

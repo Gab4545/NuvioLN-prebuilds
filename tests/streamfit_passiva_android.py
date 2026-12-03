@@ -57,7 +57,6 @@ with tempfile.TemporaryDirectory(prefix="nuvio-streamfit-passive-", dir=os.envir
     deps.append(aar_jar("androidx.core", "core", "1.13.1", tmp))
     deps.append(jar("androidx.annotation", "annotation-jvm", "1.6.0"))
     deps.append(aar_jar("androidx.annotation", "annotation-experimental", "1.4.0", tmp))
-    deps.append(aar_jar("org.jellyfin.media3", "media3-ffmpeg-decoder", "1.8.0+1", tmp))
     deps.append(jar("com.google.guava", "guava", "33.3.1-android"))
     sources = [kt / "NvPlayer.kt", kt / "ParaleloDataSource.kt", kt / "PassivoMedidor.kt", kt / "NuvioActivity.kt",
                kt / "SaidaAudioSink.kt", kt / "ReservaAudio.kt", kt / "RecriaHdr.kt",
@@ -71,9 +70,12 @@ with tempfile.TemporaryDirectory(prefix="nuvio-streamfit-passive-", dir=os.envir
                                    "SubtitleAudioAligner.kt", "SubtitleCandidatePool.kt", "SubtitleSpeechTrack.kt",
                                    "SyncLog.kt")] + \
         [kt.parents[2] / "androidx" / "media3" / "decoder" / "ffmpeg" / "AudioSyncFfmpegDecoder.kt"]
-    java_roots = []
+    # FFmpeg audio classes vendored from NuvioTV (Java, next to AudioSyncFfmpegDecoder.kt).
+    ffmpeg_java = kt.parents[2] / "androidx" / "media3" / "decoder" / "ffmpeg"
+    sources += sorted(ffmpeg_java.glob("*.java"))
+    java_roots = ["-Xjava-source-roots=" + str(kt.parents[2])]
     if sdl.is_dir():
-        java_roots = ["-Xjava-source-roots=" + str(sdl)]
+        java_roots += ["-Xjava-source-roots=" + str(sdl)]
         sources.append(sdl)
     else:
         sources.remove(kt / "NuvioActivity.kt")

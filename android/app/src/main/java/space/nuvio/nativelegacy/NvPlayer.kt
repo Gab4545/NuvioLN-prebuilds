@@ -46,9 +46,11 @@ import androidx.media3.exoplayer.LoadControl
 import androidx.media3.exoplayer.Renderer
 import androidx.media3.exoplayer.RendererCapabilities
 import androidx.media3.exoplayer.analytics.AnalyticsListener
+import androidx.media3.exoplayer.audio.AudioRendererEventListener
 import androidx.media3.exoplayer.audio.AudioSink
 import androidx.media3.exoplayer.audio.DefaultAudioSink
 import androidx.media3.exoplayer.mediacodec.MediaCodecDecoderException
+import androidx.media3.exoplayer.mediacodec.MediaCodecSelector
 import androidx.media3.exoplayer.source.DefaultMediaSourceFactory
 import androidx.media3.extractor.DefaultExtractorsFactory
 import space.nuvio.nativelegacy.audiosync.SyncLog
@@ -95,6 +97,7 @@ object NvPlayer {
     private const val EV_SUPERFICIE_ESTAVEL = 10
     private const val EV_LIVE_RECOVERY = 11
     private const val EV_LIVE_SEGMENT = 12
+    private const val EV_INTERNO = 0x100   // OR-ed into tipo: the donor's internal rebuild/seek in place
 
     private const val TELA_W = 1920   // coordenadas de layout do app
     private const val TELA_H = 1080
@@ -183,6 +186,8 @@ object NvPlayer {
     // probing, -1 none. pedirJa starts the network probe now instead of at 5 s.
     @JvmStatic external fun nativeFpsContentor(pedirJa: Boolean): Float
     @JvmStatic external fun nativeStereoDownmix(): Boolean
+    // Ajustes > Saida de audio (0 Automatico .. 7 Estereo; SaidaAudioEscolha).
+    @JvmStatic external fun nativeSaidaAudio(): Int
     @JvmStatic external fun nativeEvento(tipo: Int, a: Int, b: Int)
     // flags (#287): 1 = forcada (SELECTION_FLAG_FORCED), 2 = SDH
     // (ROLE_FLAG_DESCRIBES_MUSIC_AND_SOUND); nome = Format.label.
@@ -203,6 +208,11 @@ object NvPlayer {
     @JvmStatic external fun nativeHdr(hdr: String, dv: Int, atmos: Int)
     @JvmStatic external fun nativeErroTexto(texto: String)
     @JvmStatic external fun nativeAudioLog(texto: String)
+    /** The FFmpeg renderer's [audio-out] lines into the app log (#345). */
+    @JvmStatic fun logAudioSaida(linha: String) {
+        try { nativeAudioLog(linha) } catch (_: UnsatisfiedLinkError) { }
+    }
+    private fun saidaAudioAtual(): Int = try { nativeSaidaAudio() } catch (_: UnsatisfiedLinkError) { 0 }
     @JvmStatic external fun nativeRetomada(geracao: Int, aceita: Int)
     @JvmStatic external fun nativeFitPassiva(rede: Long, geracao: Int, origem: String, kbps: IntArray, fimMs: Long)
     @JvmStatic external fun nativeAudioEstado(fmt: Int)
@@ -681,6 +691,8 @@ object NvPlayer {
 
     private class RecursosPlayer(val carga: CargaPlayer, val alvoMs: Int, val idiomaAudio: String = "") {
         val stereoDownmix = nativeStereoDownmix()
+        val saidaEscolha = saidaAudioAtual()
+        var saida: SaidaAudio? = null
         lateinit var p: ExoPlayer
         lateinit var origem: OrigemPlayer
         lateinit var rede: (Long) -> DataSource.Factory
@@ -1011,7 +1023,7 @@ object NvPlayer {
             val r = s?.recursos
             if (preparoPedido == pedidosPreparo.get() && s != null && r != null && s.token == token &&
                 s.url == url && s.cab == cabecalhos && s.inicioMs == inicio && s.fracao == f &&
-                s.idiomaAudio == idiomaAudio && r.stereoDownmix == nativeStereoDownmix() &&
+                s.idiomaAudio == idiomaAudio && r.stereoDownmix == nativeStereoDownmix() && r.saidaEscolha == saidaAudioAtual() &&
                 s.buffer == bufferPreset && s.cacheMb == cacheMbPedido && (!r.construido() || r.p.playerError == null) &&
                 (f == 0 || s.inicioAceito || s.fracaoPendente > 0)) {
                 preparo = null
@@ -1348,6 +1360,209 @@ object NvPlayer {
     @JvmStatic fun audioSyncParar() {
         principal.post { recursosAtuais?.reserva?.parar() }
     }
+
+    // --- audio from another source (donor): src/dts/doador_android.c decides ---
+    // Called from C's main loop thread (video_android.c hooks); the work runs on
+    // the main looper against the current player. Media3 side: DoadorFonte.kt.
+    @JvmStatic external fun nativeDoadorPacote(fonte: Int, trackId: Int, ptsUs: Long, data: ByteArray, n: Int)
+    @JvmStatic external fun nativeDoadorEvento(tipo: Int, a: Int, b: Long, texto: String)
+    @JvmStatic external fun nativeDoadorQuer(): Boolean
+
+    private const val DOADOR_SAUDE_MS = 2000L
+    // A donor connection nobody read for this long is released (Tizen's dts_engine_release).
+    private const val DOADOR_OCIOSA_MS = 20_000L
+    private var doador: DoadorSessao? = null
+    // The latest map from C; one that arrives before doadorAbrir is the one it opens with.
+    @Volatile private var mapaDoador: DoaMapa = DoaMapa.PADRAO
+    // Track C asked for before the new track list arrived (container ids, -1 none).
+    private var escolhaDoador = -1
+    private var escolhaArquivo = -1
+    // Internal source rebuild or seek in place: its events go to C tagged (tipo or EV_INTERNO),
+    // never as a user seek or a network rebuffer (video_android.c skips strip, landing, progress save).
+    private var bufferInternoAte = 0L
+    private val bufferInterno: Boolean get() = SystemClock.elapsedRealtime() < bufferInternoAte
+    private fun marcarInterno(ms: Long) { bufferInternoAte = SystemClock.elapsedRealtime() + ms }
+    private var entradaDoador = false
+
+    private fun doadorEvento(tipo: Int, a: Int, b: Long, texto: String) {
+        try { nativeDoadorEvento(tipo, a, b, texto) } catch (_: UnsatisfiedLinkError) { }
+    }
+
+    /** Rebuilds the player's source as file + donor audio at [posMs] (same player, session,
+     *  surface, resume and AFR state). true = accepted; failures arrive as event 3. */
+    @JvmStatic fun doadorAbrir(url: String, cab: String, donorTrackId: Int, posMs: Int): Boolean {
+        val u = runCatching { Uri.parse(url) }.getOrNull() ?: return false
+        if (!ParaleloDataSource.serve(u)) return false
+        val pedido = pedidos.get()
+        principal.post { if (pedido == pedidos.get()) doadorAbrirMain(url, cab, donorTrackId, posMs.toLong().coerceAtLeast(0L)) }
+        return true
+    }
+
+    /** Drops the donor from the merge (its connection closes): the file alone again at [posMs]. */
+    @JvmStatic fun doadorFechar(posMs: Int) {
+        val pedido = pedidos.get()
+        principal.post { if (pedido == pedidos.get()) doadorFecharMain(posMs.toLong().coerceAtLeast(0L)) }
+    }
+
+    /** C's DoaAndMapa (seconds). seekInPlace = a quiet seek to the current position, internal. */
+    @JvmStatic fun doadorMapa(k: Double, desloc: Double, ini: DoubleArray, fim: DoubleArray, desl: DoubleArray,
+                              origem: IntArray, arqId: Int, seekInPlace: Boolean) {
+        val m = DoaMapa.criar(k, desloc, ini, fim, desl, origem, arqId)
+        mapaDoador = m
+        val pedido = pedidos.get()
+        principal.post {
+            if (pedido != pedidos.get()) return@post
+            val s = doador ?: return@post
+            s.definirMapa(m)
+            val p = player ?: return@post
+            modoDoador(p, true, m.k)
+            relatarAudio(sessao, "doador mapa $m emLugar=$seekInPlace")
+            if (seekInPlace) {
+                marcarInterno(5_000L)
+                p.seekTo(p.currentPosition)
+            }
+        }
+    }
+
+    /** Selects one audio track by container id: a donor track, or the file's own (the other -1). */
+    @JvmStatic fun doadorEscolher(donorTrackId: Int, fileTrackId: Int) {
+        principal.post {
+            escolhaDoador = donorTrackId
+            escolhaArquivo = if (donorTrackId >= 0) -1 else fileTrackId
+            aplicarEscolhaDoador()
+        }
+    }
+
+    private fun doadorAbrirMain(url: String, cab: String, trilha: Int, posMs: Long) {
+        val p = player
+        val r = recursosAtuais
+        if (p == null || r == null || !r.construido()) { doadorEvento(3, 0, 0L, "no player"); return }
+        if (p.isCurrentMediaItemLive || !ParaleloDataSource.serve(Uri.parse(urlAtual))) {
+            doadorEvento(3, 0, 0L, "file is not progressive"); return
+        }
+        val atualDoador = doador
+        if (atualDoador != null && atualDoador.url == url && !atualDoador.falhou) {
+            // C re-sends abrir + map + choice after a reopen/reconnection: the same donor already merged
+            // in this player is kept (no rebuild); only its track choice is applied again.
+            atualDoador.trilhaDoador = trilha
+            escolhaDoador = trilha
+            escolhaArquivo = -1
+            aplicarEscolhaDoador()
+            relatarAudio(sessao, "doador abrir: same donor already merged, kept")
+            return
+        }
+        doadorEncerrar()
+        val minha = sessao
+        lateinit var s: DoadorSessao
+        s = DoadorSessao(url, cab, trilha, mapaDoador) { tipo, a, b, texto ->
+            principal.post { if (doador === s && atual(minha)) doadorAoEvento(s, tipo, a, b, texto) }
+        }
+        val fonte = try { DoadorFonte.criar(r.fabricaMidia.createMediaSource(itemMidia(urlAtual)), s) }
+        catch (e: Exception) { doadorEvento(3, 0, 0L, "source: ${e.javaClass.simpleName}"); return }
+        doador = s
+        DoadorFonte.ativa = s
+        escolhaDoador = trilha
+        escolhaArquivo = -1
+        marcarInterno(20_000L)
+        // Overrides name the old track groups; the new list goes to C (nativeFaixasFim).
+        p.trackSelectionParameters = p.trackSelectionParameters.buildUpon().clearOverridesOfType(C.TRACK_TYPE_AUDIO).build()
+        p.setMediaSource(fonte, posMs)
+        p.prepare()
+        modoDoador(p, true, s.mapa.k)
+        principal.postDelayed(saudeDoador(s), DOADOR_SAUDE_MS)
+        relatarAudio(minha, "doador abrir faixa=$trilha posMs=$posMs ${s.mapa}")
+    }
+
+    private fun doadorFecharMain(posMs: Long) {
+        if (doador == null) return
+        doadorEncerrar()
+        val p = player ?: return
+        val r = recursosAtuais ?: return
+        marcarInterno(20_000L)
+        p.trackSelectionParameters = p.trackSelectionParameters.buildUpon().clearOverridesOfType(C.TRACK_TYPE_AUDIO).build()
+        p.setMediaSource(r.fabricaMidia.createMediaSource(itemMidia(urlAtual)), posMs)
+        p.prepare()
+        modoDoador(p, false, 1.0)
+        relatarAudio(sessao, "doador fechar posMs=$posMs")
+    }
+
+    // Main thread: the session ends here (close, next title, release).
+    private fun doadorEncerrar() {
+        doador?.encerrada = true
+        doador = null
+        DoadorFonte.ativa = null
+        escolhaDoador = -1
+        escolhaArquivo = -1
+        entradaDoador = false
+    }
+
+    private fun doadorAoEvento(s: DoadorSessao, tipo: Int, a: Int, b: Long, texto: String) {
+        doadorEvento(tipo, a, b, texto)
+        Log.i(TAG, "[doador] android: event $tipo a=$a b=$b $texto")
+        // A donor error never fails playback: the file's own audio plays on, C decides what next.
+        if (tipo == 3) {
+            val p = player ?: return
+            val alvo = grupoAudio(p.currentTracks, false, s.mapa.arqId) ?: grupoAudio(p.currentTracks, false, -1) ?: return
+            if (!alvo.first.isTrackSelected(alvo.second)) {
+                p.trackSelectionParameters = p.trackSelectionParameters.buildUpon()
+                    .setOverrideForType(TrackSelectionOverride(alvo.first.mediaTrackGroup, alvo.second)).build()
+            }
+        }
+    }
+
+    private fun grupoAudio(tracks: Tracks, doadora: Boolean, id: Int): Pair<Tracks.Group, Int>? {
+        for (g in tracks.groups) {
+            if (g.type != C.TRACK_TYPE_AUDIO) continue
+            for (i in 0 until g.length) {
+                val f = g.getTrackFormat(i)
+                if (DoadorFonte.ehDoador(f) != doadora || !g.isTrackSupported(i)) continue
+                if (id < 0 || DoadorFonte.idContainer(f.id) == id) return g to i
+            }
+        }
+        return null
+    }
+
+    private fun aplicarEscolhaDoador() {
+        val p = player ?: return
+        val doadora = escolhaDoador >= 0
+        val id = if (doadora) escolhaDoador else escolhaArquivo
+        if (id < 0) return
+        val (g, i) = grupoAudio(p.currentTracks, doadora, id) ?: return   // waits for the track list
+        escolhaDoador = -1
+        escolhaArquivo = -1
+        relatarAudio(sessao, "doador escolha ${if (doadora) "doador" else "arquivo"}=$id mime=${g.getTrackFormat(i).sampleMimeType}")
+        if (g.isTrackSelected(i)) return
+        p.trackSelectionParameters = p.trackSelectionParameters.buildUpon()
+            .setOverrideForType(TrackSelectionOverride(g.mediaTrackGroup, i)).build()
+    }
+
+    // Part A's FfmpegAudioRenderer.setDonorMode(on, ratio), on the playback thread. By name, so
+    // this compiles against either FFmpeg renderer; a renderer without it is left alone.
+    private fun modoDoador(p: ExoPlayer, ligado: Boolean, k: Double) {
+        try {
+            for (i in 0 until p.rendererCount) {
+                if (p.getRendererType(i) != C.TRACK_TYPE_AUDIO) continue
+                val rend = p.getRenderer(i)
+                val metodo = try {
+                    rend.javaClass.getMethod("setDonorMode", java.lang.Boolean.TYPE, java.lang.Double.TYPE)
+                } catch (_: NoSuchMethodException) { continue }
+                p.createMessage { _, _ ->
+                    try { metodo.invoke(rend, ligado, k) } catch (e: Exception) { Log.w(TAG, "[doador] android: setDonorMode: $e") }
+                }.send()
+            }
+        } catch (e: Exception) { Log.w(TAG, "[doador] android: modoDoador: $e") }
+    }
+
+    private fun saudeDoador(s: DoadorSessao): Runnable = object : Runnable {
+        override fun run() {
+            if (doador !== s) return
+            val (kbs, ms) = s.saude.amostra()
+            doadorEvento(4, kbs, ms, "")
+            val soltas = s.saude.soltarOciosas(DOADOR_OCIOSA_MS)
+            if (soltas > 0) Log.i(TAG, "[doador] android: $soltas idle donor connection(s) released")
+            principal.postDelayed(this, DOADOR_SAUDE_MS)
+        }
+    }
     private fun urlLocal(url: String): Boolean {
         val host = runCatching { Uri.parse(url).host }.getOrNull()?.lowercase() ?: return false
         return host == "localhost" || host == "::1" || host == "[::1]" || host.startsWith("127.")
@@ -1456,19 +1671,32 @@ object NvPlayer {
             // The sync-by-audio listener (Reshaped's PlaybackAudioTap) and the
             // PCM/bitstream report sit at the sink input; F07 gain stays in its processors.
             val reserva = ReservaAudio(act).also { r.reserva = it }
+            // Saida de audio: the platform renderer refuses what FFmpeg must convert
+            // (SaidaAudio); float output only for LPCM 24 (Sonic needs integer PCM:
+            // at another speed SaidaAudioSink hands 16 bits down).
+            val saida = SaidaAudio(act, r.saidaEscolha) { r.velocidadePcm }.also { r.saida = it }
             r.renderizadores = object : androidx.media3.exoplayer.DefaultRenderersFactory(act) {
                 override fun buildAudioSink(context: Context, enableFloatOutput: Boolean,
                                             enableAudioTrackPlaybackParams: Boolean): AudioSink =
-                    // Sonic needs integer PCM; float output bypasses audio processors.
-                    SaidaAudioSink(reserva.controlador.wrapAudioSink(DefaultAudioSink.Builder(context).setEnableFloatOutput(false)
+                    SaidaAudioSink(reserva.controlador.wrapAudioSink(DefaultAudioSink.Builder(context).setEnableFloatOutput(saida.floatAbaixo)
                         .setEnableAudioTrackPlaybackParams(false)
                         .setAudioProcessors(if (r.stereoDownmix) arrayOf(stereoDownmixProcessor(), r.proc) else arrayOf(r.proc)).build()),
-                        r.estadoAudio, { r.velocidadePcm || r.stereoDownmix }, { r.adotado })
+                        r.estadoAudio, { r.velocidadePcm || r.stereoDownmix }, { r.adotado },
+                        { saida.aceitaBitstream(it) }, { saida.floatPermitido() }, saida.floatAbaixo,
+                        { r.proc.ganho }, r.stereoDownmix)
+
+                override fun buildAudioRenderers(context: Context, extensionRendererMode: Int,
+                                                 mediaCodecSelector: MediaCodecSelector, enableDecoderFallback: Boolean,
+                                                 audioSink: AudioSink, eventHandler: Handler,
+                                                 eventListener: AudioRendererEventListener, out: ArrayList<Renderer>) =
+                    saida.renderers(getCodecAdapterFactory(), mediaCodecSelector, enableDecoderFallback,
+                        audioSink, eventHandler, eventListener, out)
             }.setExtensionRendererMode(androidx.media3.exoplayer.DefaultRenderersFactory.EXTENSION_RENDERER_MODE_ON)
                 .setEnableDecoderFallback(true)
             // Reshaped's audio tap: compressed audio is copied as it is demuxed (ahead of playback).
             // ExtratoresSemRange: a server that ignores Range plays MKV without the Cues.
-            r.fabricaMidia = DefaultMediaSourceFactory(act, reserva.controlador.wrap(ExtratoresSemRange(r.semRange)))
+            // DoadorFonte.tapArquivo: the donor's live tap (copy only while C captures).
+            r.fabricaMidia = DefaultMediaSourceFactory(act, DoadorFonte.tapArquivo(reserva.controlador.wrap(ExtratoresSemRange(r.semRange))))
                 // ParaleloDataSource faz as tres tentativas de transporte;
                 // nao empilhar outra rodada invisivel do Loader antes da
                 // maquina de reconexao 3/10/25 s do nucleo.
@@ -1489,7 +1717,8 @@ object NvPlayer {
             reserva.controlador.setSpotSource(url, url, http, DefaultExtractorsFactory(),
                 localEngine = limited || adaptativo || urlLocal(url))
             if (construir) construirPlayer(act, r)
-            Log.i(TAG, "[audio] stereoDownmix=${r.stereoDownmix} forcePcm=${r.stereoDownmix} tunnelingAllowed=${!r.stereoDownmix}")
+            Log.i(TAG, "[audio] saida=${r.saidaEscolha} stereoDownmix=${r.stereoDownmix} forcePcm=${r.stereoDownmix} " +
+                "tunnelingAllowed=${!r.stereoDownmix && r.saida?.tunelPermitido() != false} route=${r.saida?.rota()}")
             Log.i(TAG, "[player] buffer preset=$preset min=${minMs / 1000}s max=${maxMs / 1000}s teto=${bytes shr 20}MB preparo=$preparando")
             return r
         } catch (e: Exception) {
@@ -1506,7 +1735,8 @@ object NvPlayer {
         val seletor = if (r.idiomaAudio.isNotEmpty()) SeletorAudioPreparo(act, r.idiomaAudio)
                       else DefaultTrackSelector(act)
         seletor.parameters = seletor.parameters.buildUpon()
-            .setTunnelingEnabled(nativeTunneling() && !r.stereoDownmix).build()
+            // Converting (Dolby, Stereo) or float output: no tunneling (SaidaAudioEscolha.tunelPermitido).
+            .setTunnelingEnabled(nativeTunneling() && !r.stereoDownmix && r.saida?.tunelPermitido() != false).build()
         builder.setTrackSelector(seletor)
         r.fioPreparo?.let { builder.setPlaybackLooper(it.looper) }
         r.bandaPreparo?.let { builder.setBandwidthMeter(it) }
@@ -1706,6 +1936,9 @@ object NvPlayer {
         val recursos = recursosAtuais
         recursos?.adotado = false
         recursos?.carga?.cancelada = true
+        doadorEncerrar()
+        mapaDoador = DoaMapa.PADRAO
+        bufferInternoAte = 0L
         recursos?.liberado = true
         recursosAtuais = null
         val p = player
@@ -2366,12 +2599,14 @@ object NvPlayer {
             // Real rebuffers, errors and audio underruns still count.
             if (state == Player.STATE_READY) prontoUmaVez = true
             if (state == Player.STATE_BUFFERING && prontoUmaVez &&
-                SystemClock.elapsedRealtime() - seekEm > SEEK_FILL_MS) { thumbnailIncidentCause = "rebuffer"; thumbnailIncidentAtMs = SystemClock.elapsedRealtime() }
+                !bufferInterno && SystemClock.elapsedRealtime() - seekEm > SEEK_FILL_MS) { thumbnailIncidentCause = "rebuffer"; thumbnailIncidentAtMs = SystemClock.elapsedRealtime() }
             when (state) {
-                Player.STATE_BUFFERING -> ev(EV_BUFFER, 0)
+                // Our own source rebuild/seek in place (donor) goes tagged: not the network nor the user.
+                Player.STATE_BUFFERING -> ev(EV_BUFFER or (if (bufferInterno) EV_INTERNO else 0), 0)
                 Player.STATE_READY -> {
                     if (live.ready()) Log.i(TAG, "[live] janela recuperada na mesma sessao=$minha")
-                    ev(EV_BUFFER, 100)
+                    ev(EV_BUFFER or (if (bufferInterno) EV_INTERNO else 0), 100)
+                    bufferInternoAte = 0L
                     Log.i(TAG, "[speed] ready parameters=${p.playbackParameters.speed} pcm=${recursosAtuais?.velocidadePcm}; awaiting native clock measurement")
                     relatarAudio(minha, "pronto volume=${p.volume} playWhenReady=${p.playWhenReady} suppression=${p.playbackSuppressionReason}")
                     if (!pronto) {
@@ -2455,7 +2690,7 @@ object NvPlayer {
             if (!atual(minha)) return
             Log.i(TAG, "[player] onRenderedFirstFrame renderer=video loadMs=${SystemClock.elapsedRealtime() - abriuEm} sessao=$sessao hdr=$ultHdr holder=${System.identityHashCode(superficie?.holder)} soltando=${soltando != null}")
             esconderQuadro()
-            ev(EV_PRIMEIRO_QUADRO)
+            ev(EV_PRIMEIRO_QUADRO or (if (bufferInterno) EV_INTERNO else 0))
             quadroVisto = true
             decidirTaxa(minha, player?.videoFormat?.frameRate ?: Format.NO_VALUE.toFloat())
             if (!taxaDecidida) taxaPendente(minha)
@@ -2476,6 +2711,7 @@ object NvPlayer {
         override fun onTracksChanged(tracks: Tracks) {
             if (!atual(minha)) return
             publicarFaixas(tracks)
+            if (escolhaDoador >= 0 || escolhaArquivo >= 0) aplicarEscolhaDoador()
             tracks.groups.firstOrNull { it.type == C.TRACK_TYPE_VIDEO && it.isSelected }?.let { g ->
                 for (i in 0 until g.length) if (g.isTrackSelected(i)) { decidirTaxa(minha, g.getTrackFormat(i).frameRate); break }
             }
@@ -2603,10 +2839,14 @@ object NvPlayer {
         override fun onAudioInputFormatChanged(eventTime: AnalyticsListener.EventTime, format: Format,
                                                decoderReuseEvaluation: DecoderReuseEvaluation?) {
             relatarAudio(minha, "entrada mime=${format.sampleMimeType} canais=${format.channelCount} hz=${format.sampleRate}")
+            if (atual(minha)) recursosAtuais?.saida?.let { relatarAudio(minha, it.linha(format)) }
+            if (atual(minha)) entradaDoador = DoadorFonte.ehDoador(format)
         }
 
         override fun onAudioTrackInitialized(eventTime: AnalyticsListener.EventTime, audioTrackConfig: AudioSink.AudioTrackConfig) {
             if (atual(minha)) tunelado = audioTrackConfig.tunneling
+            if (atual(minha) && entradaDoador && doador != null)
+                doadorEvento(5, if (androidx.media3.common.util.Util.isEncodingLinearPcm(audioTrackConfig.encoding)) 1 else 0, 0L, "")
             relatarAudio(minha, "AudioTrack encoding=${audioTrackConfig.encoding} hz=${audioTrackConfig.sampleRate} canaisMask=${audioTrackConfig.channelConfig} offload=${audioTrackConfig.offload} tunneling=${audioTrackConfig.tunneling}")
         }
 
@@ -2726,17 +2966,22 @@ object NvPlayer {
                 val (g, i) = par
                 if (sel < 0 && g.isTrackSelected(i)) sel = n
                 val fmt = g.getTrackFormat(i)
-                nativeFaixa(0, n, fmt.language ?: "", 0, "", fmt.sampleMimeType ?: "", fmt.channelCount.coerceAtLeast(0))
+                nativeFaixa(0, n, fmt.language ?: "", flagsDoador(fmt), "", fmt.sampleMimeType ?: "", fmt.channelCount.coerceAtLeast(0))
             }
             for ((n, par) in l.withIndex()) {
                 val f = par.first.getTrackFormat(par.second)
                 val flags = (if (f.selectionFlags and C.SELECTION_FLAG_FORCED != 0) 1 else 0) or
-                    (if (f.roleFlags and C.ROLE_FLAG_DESCRIBES_MUSIC_AND_SOUND != 0) 2 else 0)
+                    (if (f.roleFlags and C.ROLE_FLAG_DESCRIBES_MUSIC_AND_SOUND != 0) 2 else 0) or flagsDoador(f)
                 nativeFaixa(1, n, f.language ?: "", flags, f.label ?: "", "", 0)
             }
             nativeFaixasFim(sel, -1)
         } catch (e: UnsatisfiedLinkError) { Log.w(TAG, "faixas sem lib: $e") }
     }
+
+    // Donor (src/dts/doador_android.h): 0x100 = a track of the donor's group; bits 16..30 = the
+    // container track id (Format.id without MergingMediaSource's "0:"/"1:doa:" prefix), 0 unknown.
+    private fun flagsDoador(f: Format): Int =
+        (if (DoadorFonte.ehDoador(f)) 0x100 else 0) or (DoadorFonte.idContainer(f.id) shl 16)
 
     // HDR do Format do video selecionado; Atmos do audio selecionado (E-AC-3
     // JOC). Dolby Vision so quando o decoder escolhido e DV. Manda so se mudou.

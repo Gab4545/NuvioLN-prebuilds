@@ -74,10 +74,11 @@ static const Item TELA[] = {
       OPC(AJ_DV_AUDIO_FIXO),
 #endif
 #endif
-#if defined(NV_TPK) || (!defined(NV_ANDROID) && !defined(__EMSCRIPTEN__))
+#if defined(NV_DOADOR) || (!defined(NV_ANDROID) && !defined(__EMSCRIPTEN__))
       // Audio from another source (owner, 07/11): one row, its options in its
       // sheet (eaAbrir). webOS: right under the Dolby Vision audio output;
-      // .tpk: right under the DTS output.
+      // .tpk: right under the DTS output. Android: hidden by ajOpcaoDisponivel
+      // when the APK has no donor engine (doa_disponivel).
       OPC(AJ_EXT_AUDIO),
 #endif
       OPC(AJ_CACHE_SEEK), OPC(AJ_MANTER_VIDEO), OPC(AJ_RETOMADA_MORNA), OPC(AJ_MANTER_PRAZO),

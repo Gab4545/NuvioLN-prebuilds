@@ -1,9 +1,13 @@
 #!/usr/bin/env bash
-# FFmpeg for the seek-bar thumbnails made on the device (src/miniatura*.c) on
-# Android: static libavformat/libavcodec/libavutil per ABI, with ONLY what the
-# thumbnail engine uses (the .tpk and LG get the same set inside their DTS
-# FFmpeg, tools/build-dts-ffmpeg.sh):
-#   decoders h264, hevc (keyframes only) - encoder mjpeg (320x180 tiles)
+# FFmpeg for the seek-bar thumbnails made on the device (src/miniatura*.c) and
+# for the audio donor's engine (src/dts/doador_android.c) on Android: static
+# libavformat/libavcodec/libswresample/libavutil per ABI, with ONLY what those
+# two use (the .tpk and LG get the same set inside their DTS FFmpeg,
+# tools/build-dts-ffmpeg.sh):
+#   thumbnails: decoders h264, hevc (keyframes only) - encoder mjpeg (320x180 tiles)
+#   donor: the two files' headers, subtitle Cues and the audio match (decoded to
+#     mono envelopes): audio decoders aac ac3 eac3 dca truehd mlp flac opus
+#     vorbis mp3 alac pcm_s16le/s24le/s32le/f32le, their parsers, swresample
 #   demuxers matroska, mov, mpegts - parsers h264, hevc - zlib (NDK's libz)
 # Media3's FFmpeg AAR (tools/android/ffmpeg-android.sh) is a separate audio
 # decoder for the player and stays as it is.
@@ -69,10 +73,13 @@ for abi in "${ABIS[@]}"; do
       --disable-everything --disable-autodetect --enable-zlib \
       --disable-shared --enable-static --enable-pic \
       --disable-programs --disable-doc --disable-debug --disable-network \
-      --disable-avdevice --disable-avfilter --disable-swscale --disable-swresample --disable-postproc \
-      --enable-avcodec --enable-avformat --enable-avutil \
+      --disable-avdevice --disable-avfilter --disable-swscale --disable-postproc \
+      --enable-avcodec --enable-avformat --enable-avutil --enable-swresample \
       --enable-decoder=h264,hevc --enable-encoder=mjpeg \
+      --enable-decoder=aac,ac3,eac3,dca,truehd,mlp,flac,opus,vorbis,mp3,alac \
+      --enable-decoder=pcm_s16le,pcm_s24le,pcm_s32le,pcm_f32le \
       --enable-demuxer=matroska,mov,mpegts --enable-parser=h264,hevc \
+      --enable-parser=aac,ac3,dca,mlp,flac,opus,vorbis,mpegaudio \
       --extra-cflags="-O2 -fvisibility=hidden"
     make -j"$JOBS"
     make install )

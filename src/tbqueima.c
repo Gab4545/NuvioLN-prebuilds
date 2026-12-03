@@ -87,8 +87,12 @@ static int temAss(void) {
 // The file's audio track TorBox is asked for: its place in the list (the
 // players list the file's audio tracks in container order).
 static int idxAudio(void) {
+#ifdef NV_TBQ_DOADOR
+  return tbq_host_audio_arquivo();   // the donor's menu is not the file's tracks
+#else
   int a = video_audio_atual();
   return a >= 0 && a < video_n_audio() ? a : 0;
+#endif
 }
 static void faixaDe(int i, TbFaixa *t) {
   const VideoFaixa *f = video_legenda(i);
@@ -246,9 +250,13 @@ static void lentoFim(const char *porque) {
 static void abrirQueimado(const char *m) {
   if (!tb.ativo) {
     int i;
+#ifdef NV_TBQ_DOADOR
+    nListaA = tbq_host_audio_lista(listaA, NV_FAIXA_MAX);   // the file's, not the donor's renditions
+#else
     nListaA = video_n_audio(); if (nListaA > NV_FAIXA_MAX) nListaA = NV_FAIXA_MAX;
-    nListaL = video_n_legenda(); if (nListaL > NV_FAIXA_MAX) nListaL = NV_FAIXA_MAX;
     for (i = 0; i < nListaA; i++) listaA[i] = *video_audio(i);
+#endif
+    nListaL = video_n_legenda(); if (nListaL > NV_FAIXA_MAX) nListaL = NV_FAIXA_MAX;
     for (i = 0; i < nListaL; i++) listaL[i] = *video_legenda(i);
   }
   audioLista = tb.audio >= 0 && tb.audio < nListaA ? tb.audio : 0;
@@ -517,8 +525,13 @@ int video_tpk_queimar_tardio_ok(void) {
 }
 // No Passthrough here (owner 26/11/2026): the Original audio row never shows.
 int  video_tpk_tba_linhas(void) { return 0; }
-// LG/Android burn-in plays TorBox's own audio: no other source on it.
+// LG burn-in plays TorBox's own audio: no other source on it. Android merges
+// the donor into the burned HLS (video_android.c): its pages stay.
+#ifdef NV_TBQ_DOADOR
+int  video_tpk_doador_na_queima(void) { return tbq_host_doador_na_queima(); }
+#else
 int  video_tpk_doador_na_queima(void) { return 0; }
+#endif
 void video_tpk_tba_rotulo(int k, char *nome, unsigned long nn, char *sub, unsigned long ns) {
   (void)k; if (nome && nn) nome[0] = 0; if (sub && ns) sub[0] = 0;
 }

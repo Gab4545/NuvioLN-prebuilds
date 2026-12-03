@@ -970,41 +970,6 @@ static EM_BOOL cicloWgt(int tipo, const EmscriptenVisibilityChangeEvent *e, void
 }
 #endif
 
-#ifndef NV_SEM_WEBOS
-// [pacote] DIAGNOSTICO (fix/lg-ipk-owner): a 2.0.9 do Actions saiu com os
-// arquivos em uid 1001 e numa C3 (webOS 11) o app nao abria nada de art/ nem
-// fonts/. Uma linha por item: dono, modo e o errno de abrir, para confirmar na
-// TV se o dono era a causa ou se e outra coisa (jail, montagem).
-#include <dirent.h>
-#include <errno.h>
-#include <fcntl.h>
-static void pacoteDiag(const char *dirArte) {
-  static const char *itens[] = { "", "art", "art/icones", "fonts",
-                                 "art/icones/aj_play.png", "fonts/InterDisplay-Regular.ttf" };
-  char base[512], p[700];
-  size_t n = strlen(dirArte);
-  snprintf(base, sizeof base, "%s", dirArte);
-  if (n >= 3 && !strcmp(base + n - 3, "art")) base[n - 3] = 0;
-  printf("[pacote] uid=%d euid=%d gid=%d egid=%d\n",
-         (int)getuid(), (int)geteuid(), (int)getgid(), (int)getegid());
-  for (size_t i = 0; i < sizeof itens / sizeof itens[0]; i++) {
-    struct stat st; int eStat = 0, eAbrir = 0;
-    snprintf(p, sizeof p, "%s%s", base, itens[i]);
-    if (stat(p, &st) != 0) eStat = errno;
-    if (!eStat && S_ISDIR(st.st_mode)) {
-      DIR *d = opendir(p); if (d) closedir(d); else eAbrir = errno;
-    } else if (!eStat) {
-      int fd = open(p, O_RDONLY); if (fd >= 0) close(fd); else eAbrir = errno;
-    }
-    if (eStat) printf("[pacote] %s: stat falhou (%s)\n", *itens[i] ? itens[i] : ".", strerror(eStat));
-    else printf("[pacote] %s: dono=%d:%d modo=%04o abrir=%s\n", *itens[i] ? itens[i] : ".",
-                (int)st.st_uid, (int)st.st_gid, (unsigned)(st.st_mode & 07777),
-                eAbrir ? strerror(eAbrir) : "ok");
-  }
-  fflush(stdout);
-}
-#endif
-
 int main(int argc, char **argv) {
   // NUMERO COM PONTO, SEMPRE. O host .NET do .tpk poe o processo no locale do
   // idioma da TV, e em alemao/portugues/russo o printf("%.2f") sai "0,50" e o
@@ -1095,9 +1060,6 @@ int main(int argc, char **argv) {
     if (base) { snprintf(dirBuf, sizeof dirBuf, "%sart", base); SDL_free(base); dirArte = dirBuf; }
     else dirArte = "/tmp/art";
   }
-#ifndef NV_SEM_WEBOS
-  pacoteDiag(dirArte);
-#endif
 
   // O compositor do webOS engole o BACK e abre a barra de apps — a menos que a
   // surface declare que o app quer a tecla. Quem faz essa declaracao e o
@@ -2828,37 +2790,20 @@ int main(int argc, char **argv) {
     char line[320];
     if (perftv_flush(&perfTv, line, sizeof line)) { puts(line); fflush(stdout); }
   }
-#ifndef NV_SEM_WEBOS
-  // [saida] DIAGNOSTICO (fix/lg-ipk-owner): relato de 6 s de app e TV travados
-  // ao sair na C3; cada passo com o tempo, gravado antes do seguinte.
-#define NV_SAIDA_PASSO(nome, chamada) do { Uint32 t_ = SDL_GetTicks(); chamada; \
-    printf("[saida] %s %u ms\n", nome, (unsigned)(SDL_GetTicks() - t_)); fflush(stdout); } while (0)
-#else
-#define NV_SAIDA_PASSO(nome, chamada) do { chamada; } while (0)
-#endif
-  Uint32 saidaT0 = SDL_GetTicks();
-#ifndef NV_SEM_WEBOS
-  printf("[saida] laco terminou t=%u\n", (unsigned)saidaT0); fflush(stdout);
-#endif
-  NV_SAIDA_PASSO("gfx_borrao_encerrar", gfx_borrao_encerrar());
-  NV_SAIDA_PASSO("gfx_snap_encerrar", gfx_snap_encerrar());
-  NV_SAIDA_PASSO("app_encerrar", app_encerrar());
+  gfx_borrao_encerrar();
+  gfx_snap_encerrar();
+  app_encerrar();
   // Motor P2P embutido: cancela e espera o destroy por ate P2PM_SAIDA_MS; o
   // cache so e apagado depois do destroy (ou no proximo inicio). No-op sem motor.
-  NV_SAIDA_PASSO("p2pmotor_saida", p2pmotor_saida());
-  NV_SAIDA_PASSO("ajustes_log_vazar_tudo", ajustes_log_vazar_tudo());
-  NV_SAIDA_PASSO("corviva_gravar", corviva_gravar_se_preciso(1));
-  NV_SAIDA_PASSO("tex_encerrar", tex_encerrar());
-  NV_SAIDA_PASSO("txt_encerrar", txt_encerrar());
-  NV_SAIDA_PASSO("gfx_encerrar", gfx_encerrar());
-  NV_SAIDA_PASSO("SDL_GL_DeleteContext", SDL_GL_DeleteContext(ctx));
-  NV_SAIDA_PASSO("SDL_DestroyWindow", SDL_DestroyWindow(win));
-  NV_SAIDA_PASSO("IMG_Quit", IMG_Quit());
-#ifndef NV_SEM_WEBOS
-  printf("[saida] antes do SDL_Quit: %u ms desde o fim do laco\n", (unsigned)(SDL_GetTicks() - saidaT0));
-  fflush(stdout);
-#endif
-  (void)saidaT0;
+  p2pmotor_saida();
+  ajustes_log_vazar_tudo();
+  corviva_gravar_se_preciso(1);
+  tex_encerrar();
+  txt_encerrar();
+  gfx_encerrar();
+  SDL_GL_DeleteContext(ctx);
+  SDL_DestroyWindow(win);
+  IMG_Quit();
   SDL_Quit();
 #ifdef NV_SINAL_TERMINAR
   alarm(0);   // a saida normal terminou: nada de SIGALRM depois dela

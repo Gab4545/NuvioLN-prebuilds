@@ -1342,8 +1342,30 @@ class NuvioActivity : SDLActivity() {
         if (!s.isFocused) s.requestFocus()
     }
 
+    private external fun nativeTeclaOkLog(texto: String)
+
+    // Diagnostico do segurar OK (layout.h, NV_HOLD_MS): o Fire TV Stick solta o
+    // OK por volta de 490 ms. Cada descida/repeticao/subida vai ao log do app com
+    // a duracao do proprio Android e as flags, para ver quem corta. So log.
+    private fun logTeclaOk(ev: KeyEvent) {
+        val acao = when (ev.action) {
+            KeyEvent.ACTION_DOWN -> if (ev.repeatCount > 0) "repeat" else "down"
+            KeyEvent.ACTION_UP -> "up"
+            else -> "action${ev.action}"
+        }
+        val longa = (ev.flags and KeyEvent.FLAG_LONG_PRESS) != 0
+        val cancelada = (ev.flags and KeyEvent.FLAG_CANCELED) != 0
+        val texto = "$acao code=${ev.keyCode} held=${ev.eventTime - ev.downTime}ms " +
+            "repeat=${ev.repeatCount} longpress=${if (longa) 1 else 0} " +
+            "canceled=${if (cancelada) 1 else 0} flags=0x${Integer.toHexString(ev.flags)} " +
+            "device=${ev.deviceId} source=0x${Integer.toHexString(ev.source)}"
+        try { nativeTeclaOkLog(texto) } catch (_: UnsatisfiedLinkError) { }
+    }
+
     // Controle remoto: troca a tecla ANTES do SDL, para cair no SDLK que o app espera.
     override fun dispatchKeyEvent(ev: KeyEvent): Boolean {
+        if (ev.keyCode == KeyEvent.KEYCODE_DPAD_CENTER || ev.keyCode == KeyEvent.KEYCODE_ENTER ||
+            ev.keyCode == KeyEvent.KEYCODE_NUMPAD_ENTER) logTeclaOk(ev)
         if (ev.action == KeyEvent.ACTION_DOWN && !campoAberto && mSurface?.isFocused == false) {
             Log.w("Nuvio", "foco fora da SDLSurface: devolvendo antes da tecla ${ev.keyCode}")
             devolverFoco()

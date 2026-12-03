@@ -3,6 +3,7 @@
 #include "rede.h"
 #include "android.h"
 #include "queda.h"
+#include "layout.h"
 #include <SDL2/SDL.h>
 #include <android/log.h>
 #include <jni.h>
@@ -259,6 +260,30 @@ static void assAmbiente(void) {
 #endif
 }
 
+// SEGURAR OK NO FIRE TV (layout.h, NV_HOLD_MS). O controle do Fire TV Stick
+// solta o OK sozinho por volta de 490 ms; o limiar comum de 500 nunca venceria.
+// NUVIO_TV_INFO comeca com Build.MANUFACTURER ("Amazon AFTSSS|28|...").
+static void limiarSegurar(void) {
+  const char *e = getenv("NUVIO_TV_INFO");
+  int fire = e && strncmp(e, "Amazon ", 7) == 0;
+  if (fire) nv_hold_ms_valor = 400;
+  printf("[segurar] hold threshold %d ms (%s)\n", nv_hold_ms_valor, fire ? "Fire TV" : "default");
+  fflush(stdout);
+}
+
+// Diagnostico do OK (NuvioActivity.dispatchKeyEvent): cada descida, repeticao e
+// subida com a duracao medida pelo proprio Android e as flags, para ver quem
+// corta o segurar (controle ou sistema). So log, em ingles.
+JNIEXPORT void JNICALL
+Java_space_nuvio_nativelegacy_NuvioActivity_nativeTeclaOkLog(JNIEnv *env, jobject act, jstring texto) {
+  const char *t;
+  (void)act;
+  if (!texto || !(t = (*env)->GetStringUTFChars(env, texto, NULL))) return;
+  printf("[ok-key] %s\n", t);
+  fflush(stdout);
+  (*env)->ReleaseStringUTFChars(env, texto, t);
+}
+
 void android_iniciar(void) {
   // Mesma pilha para os fios criados pelo SDL (SDL_CreateThread).
   SDL_SetHint(SDL_HINT_THREAD_STACK_SIZE, "8388608");
@@ -267,6 +292,7 @@ void android_iniciar(void) {
   SDL_SetHint("SDL_ANDROID_TRAP_BACK_BUTTON", "1");
   espelharNoLogcat();
   logaTv();
+  limiarSegurar();
   armarRelatorDeQueda();
   assAmbiente();
 }

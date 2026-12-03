@@ -99,6 +99,26 @@ int main(void) {
     fontefam_varrer(&s, lote, strlen(lote));
     ok(fontefam_quer(&s, jet, nJet), "um lote novo com \\fn passa a pedir a fonte"); }
 
+  printf("[4] so as faces que tem a letra (o arabe nao cai em quadrados)\n");
+  { size_t nNaskh = 0, nSans = 0;
+    unsigned char *naskh = ler("deploy/app/fonts/NotoNaskhArabic-Regular.ttf", &nNaskh);
+    unsigned char *sans = ler("deploy/app/fonts/NotoSansArabic-Regular-Subset.ttf", &nSans);
+    Nomes a = { .n = 0 }, b = { .n = 0 }, c = { .n = 0 }, d = { .n = 0 }, e = { .n = 0 };
+    ok(naskh && sans, "fontes arabes presentes");
+    if (naskh) fontefam_nomes_com(naskh, nNaskh, 0x0627, junta, &a);
+    ok(tem(&a, "Noto Naskh Arabic"), "Noto Naskh Arabic tem alef (cmap formato 4)");
+    if (sans) fontefam_nomes_com(sans, nSans, 0x0627, junta, &e);
+    ok(e.n > 0, "Noto Sans Arabic (recorte) tem alef");
+    fontefam_nomes_com(inter, nInter, 0x0627, junta, &b);
+    ok(b.n == 0, "Inter Display nao tem arabe: fica fora (conta como ausente)");
+    fontefam_nomes_com(inter, nInter, 'A', junta, &c);
+    ok(tem(&c, "Inter Display"), "Inter Display tem 'A'");
+    fontefam_nomes_com(col, nC, 'A', junta, &d);
+    ok(d.n > 0, "colecao .ttc: a face com a letra entra");
+    { unsigned char lixo[64] = "OTTO e depois nada que preste"; Nomes z = { .n = 0 };
+      ok(!fontefam_nomes_com(lixo, sizeof lixo, 0x0627, junta, &z), "sem 'cmap' legivel: nao conta como tendo a letra"); }
+    free(naskh); free(sans); }
+
   fontefam_liberar(&s); free(col);
   free(inter); free(med); free(atk); free(jet); free(droid); free(rob);
   printf("\n%s (%d falha%s)\n", falhas ? "FALHOU" : "fonte_familias: ok", falhas, falhas == 1 ? "" : "s");

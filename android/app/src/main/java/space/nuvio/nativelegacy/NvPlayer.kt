@@ -106,6 +106,7 @@ object NvPlayer {
     // libass subtitle clock (src/video_android.c relogioRapido). currentPosition
     // is used, not VideoFrameMetadataListener: with tunneling on, frame
     // metadata never arrives (NuvioTV needed a position renderer for that).
+    // Without tunneling the frame clock (nativeQuadro) wins; this is the fallback.
     private const val RELOGIO_MS = 40L
     private const val RETRY_DECODER_MS = 5000L
 
@@ -137,7 +138,7 @@ object NvPlayer {
     // do primeiro quadro, o C nao busca depois do "pronto".
     private var fracaoAtual = 0
     private var fracaoPendente = 0
-    private var geracaoNative = 0
+    @Volatile private var geracaoNative = 0   // read on the playback thread too (frame clock)
     @Volatile private var limitedNext = false
     private var limitedSession = false
     @JvmStatic fun limitedConnections(on: Int) { limitedNext = on != 0 }
@@ -198,6 +199,10 @@ object NvPlayer {
                                       sampleBytes: Int, geracao: Int)
     // Subtitle clock while libass draws (escolher(3, 1)): position only, 40 ms.
     @JvmStatic external fun nativeRelogio(ms: Long, geracao: Int)
+    // Frame clock (NuvioTV's way, 03/12/2026): each video frame's time and the
+    // moment it goes on screen (System.nanoTime = CLOCK_MONOTONIC). Called on
+    // the playback thread, only while libass draws; never under tunneling.
+    @JvmStatic external fun nativeQuadro(ptsUs: Long, releaseNs: Long, geracao: Int)
     @JvmStatic external fun nativeDecoder4k(hevc: Int, avc: Int, vp9: Int, av1: Int)
     @JvmStatic external fun nativeTela(hdr: Int, dv: Int)
     @JvmStatic external fun nativeHdr(hdr: String, dv: Int, atmos: Int)
@@ -1849,8 +1854,11 @@ object NvPlayer {
             p.addListener(ouv)
             p.addAnalyticsListener(ana)
             val medTaxa = medidorTaxa
-            p.setVideoFrameMetadataListener { ptsUs, _, _, _ ->
+            p.setVideoFrameMetadataListener { ptsUs, releaseNs, _, _ ->
                 if (medTaxa != null && !medTaxa.cheio) medTaxa.quadro(ptsUs)
+                if (relogioRapido && releaseNs > 0) {
+                    try { nativeQuadro(ptsUs, releaseNs, geracaoNative) } catch (_: UnsatisfiedLinkError) {}
+                }
                 val audit = seekAudit.get()
                 if (audit != null && audit.session == minha) {
                     val elapsed = SystemClock.elapsedRealtime() - audit.sinceMs
@@ -2052,7 +2060,7 @@ object NvPlayer {
 
     // Relogio rapido da legenda ASS: so com o libass desenhando (o C liga e
     // desliga). Uma unica corrida por vez; morre sozinho com a sessao.
-    private var relogioRapido = false
+    @Volatile private var relogioRapido = false   // read on the playback thread too (frame clock)
     private var relogioSessao = -1
     private fun relogioLigar(sim: Boolean) {
         relogioRapido = sim

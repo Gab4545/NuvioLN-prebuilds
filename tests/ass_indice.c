@@ -103,6 +103,61 @@ static void teste_indice(void) {
       assTrack->n_events = w; }
     erros = 0;
   }
+  /* [1b] In-place updates (AP_INDICE_RAPIDO, 01/12/2026): rounds of what
+   * mkvass does to the track (a prune compacts, a batch is appended, a pruned
+   * line comes back at the end), each checked against the full walk, and the
+   * index must have taken them in place, not rebuilt. */
+  { ASS_Event guardados[64]; int nG = 0, round, seq = 900000;
+    long inc0 = idxIncrementais, reb0 = idxReconstrucoes;
+    for (round = 0; round < 40; round++) {
+      int w = 0, r, add = 20 + aleat(200);
+      for (i = 0; i < assTrack->n_events; i++) {
+        if (aleat(25) == 0) {
+          if (nG < 64 && aleat(2)) guardados[nG++] = assTrack->events[i];   // kept, as the prune's park
+          else ass_free_event(assTrack, i);
+          continue;
+        }
+        assTrack->events[w++] = assTrack->events[i];
+      }
+      assTrack->n_events = w;
+      for (k = 0; k < add; k++) {
+        int id = ass_alloc_event(assTrack);
+        char txt[80]; int len = aleat(50), q;
+        long long ini = aleat(700000);
+        ASS_Event *e = &assTrack->events[id];
+        for (q = 0; q < len; q++) txt[q] = (char)('a' + aleat(26));
+        txt[len] = 0;
+        e->Start = ini; e->Duration = aleat(10) == 0 ? 2001 + aleat(90000) : 1 + aleat(2000);
+        e->Style = 0; e->Layer = aleat(3); e->ReadOrder = ++seq; e->Text = strdup(txt);
+      }
+      if (nG && aleat(3) == 0) {   // the prune gives some back
+        int dev = 1 + aleat(nG);
+        for (k = 0; k < dev; k++) { int id = ass_alloc_event(assTrack); assTrack->events[id] = guardados[--nG]; }
+      }
+      __atomic_add_fetch(&assTrackMut, 1, __ATOMIC_RELEASE);
+      if (!ass_idx_garantir()) { erros++; continue; }
+      for (r = 0; r < 200; r++) {
+        long long t = aleat(710000) - 5000, ate = t + (aleat(2) ? 1000 : 0);
+        const int *c = NULL;
+        int nc = ass_idx_candidatos(t, ate, &c), nb, j, nI, nIb = 0;
+        long ch, chb = 0;
+        long long px = ass_idx_prox(t), pxb = LLONG_MAX;
+        bruto(t, ate, bc, &nb);
+        if (nc != nb || memcmp(c, bc, sizeof(int) * (size_t)nb)) erros++;
+        ass_idx_janela(t + 500, t + 2200, &nI, &ch);
+        for (j = 0; j < assTrack->n_events; j++) {
+          const ASS_Event *e = &assTrack->events[j];
+          if (e->Start >= t + 500 && e->Start < t + 2200) { nIb++; chb += (long)strlen(e->Text); }
+          if (e->Start > t && e->Start < pxb) pxb = e->Start;
+        }
+        if (nI != nIb || ch != chb || px != pxb) erros++;
+      }
+    }
+    ok(!erros, "[1b] 40 rounds of prune + batch + pruned lines back: active set, window and next start = full walk");
+    ok(idxIncrementais - inc0 == 40 && idxReconstrucoes == reb0,
+       "[1b] every round updated the index in place (no full rebuild)");
+    while (nG) { nG--; free(guardados[nG].Text); free(guardados[nG].Name); free(guardados[nG].Effect); }
+  }
   free(bc);
 }
 
@@ -357,7 +412,7 @@ static void teste_uma_passada(void) {
 }
 
 int main(void) {
-  assperf_teste_definir(AP_ESCALA, AP_RES_BAIXO);
+  assperf_teste_definir(AP_ESCALA, AP_RES_ALTO);
   teste_indice();
   teste_assinatura();
   teste_flatten();

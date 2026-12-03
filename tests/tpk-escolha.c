@@ -58,7 +58,7 @@ static void hAbrir(const char *u, const char *c) { (void)u; (void)c; }
 static void hSem(void) {}
 static void hInt(int v) { (void)v; }
 static void hJanela(int x, int y, int w, int h) { (void)x; (void)y; (void)w; (void)h; }
-// The position is the proof of a frame (LEG_QUADRO_S in video_tpk.c).
+// The position MOVING is the proof of a frame (src/firstframe.h).
 static int fakePosMs;
 static int  hPos(void) { return fakePosMs; }
 
@@ -90,6 +90,8 @@ static char *soltar(void) {
   return buf;
 }
 static void bombearPor(int ms) { int t; for (t = 0; t < ms; t += 50) { video_bombear(); SDL_Delay(50); } }
+// The first frame of a session: a reading after ready, then the clock moving.
+static void primeiroQuadro(void) { fakePosMs = 0; video_bombear(); fakePosMs = 300; video_bombear(); }
 
 static int falhas;
 static void ok(const char *nome, int cond) {
@@ -122,7 +124,7 @@ int main(void) {
   // EV_TOCANDO alone is not a frame.
   ok("the subtitle does not leave on EV_TOCANDO alone", nLegs == 0);
   // The position advancing is the frame.
-  fakePosMs = 300;   // 0.30 s > LEG_QUADRO_S (0.25)
+  fakePosMs = 300;   // moved 0.30 s from the 0.00 s read last tick
   video_bombear();
   ok("the subtitle waits for the settle", nLegs == 0);
 
@@ -152,7 +154,7 @@ int main(void) {
     video_tocar("http://x/seek.mkv"); nv_tpk_video_evento(1,100000,0);
     nv_tpk_video_faixa(1,0,"ar"); nv_tpk_video_faixa(1,1,"en"); nv_tpk_video_faixas_fim(0,0);
     video_escolher_legenda(1);
-    nv_tpk_video_evento(2,0,0); fakePosMs = 300; video_bombear();
+    nv_tpk_video_evento(2,0,0); primeiroQuadro();
     // A seek is asked for, and the settle window has already expired, so this is
     // the exact tick that used to write into a moving player.
     video_buscar(49.0); escritas = nLegs;
@@ -182,7 +184,7 @@ int main(void) {
     video_tocar("http://x/seek-preso.mkv"); nv_tpk_video_evento(1,100000,0);
     nv_tpk_video_faixa(1,0,"ar"); nv_tpk_video_faixa(1,1,"en"); nv_tpk_video_faixas_fim(0,0);
     video_escolher_legenda(1);
-    nv_tpk_video_evento(2,0,0); fakePosMs = 300; video_bombear();
+    nv_tpk_video_evento(2,0,0); primeiroQuadro();
     video_buscar(49.0); escritas = nLegs;
     // The host answers the failure and never confirms the seek.
     nv_tpk_video_evento(12, 49000, 0);
@@ -214,6 +216,20 @@ int main(void) {
   ok("cue emitted during deferred host dispatch is hidden",!video_legenda_nativa(cue,sizeof cue));
   nv_tpk_video_legenda("new session cue",3000);
   ok("new session cue renders after dispatch",video_legenda_nativa(cue,sizeof cue));
+
+  // A RESUME (#18, log 16 on Tizen 9): the player reads the resume point at
+  // once. That number alone is not a frame; the clock has to move.
+  fakePosMs = 156420;
+  video_tocar("http://x/resume.mkv");nv_tpk_video_evento(1,100000,0);
+  nv_tpk_video_faixa(1,0,"ru");nv_tpk_video_faixa(1,1,"en");nv_tpk_video_faixas_fim(0,0);
+  video_escolher_legenda(1);
+  legAntes = nLegs;
+  nv_tpk_video_evento(2,0,0);video_bombear();video_bombear();
+  SDL_Delay(2600);video_bombear();
+  ok("resume: a position read at once is not a frame",nLegs==legAntes);
+  fakePosMs = 156700;video_bombear();
+  SDL_Delay(2600);video_bombear();
+  ok("resume: the subtitle leaves once the clock moved",nLegs==legAntes+1&&ultLeg==1);
 
   video_tocar("http://x/stopped.mkv");nv_tpk_video_evento(1,100000,0);
   nv_tpk_video_faixa(1,0,"ru");nv_tpk_video_faixas_fim(0,0);
@@ -262,7 +278,7 @@ int main(void) {
   video_tocar("http://x/diag.mkv"); nv_tpk_video_evento(1, 100000, 0);
   nv_tpk_video_faixa(1, 0, "en"); nv_tpk_video_faixas_fim(0, -1);
   nv_tpk_video_evento(2, 0, 0); nv_tpk_video_evento(7, 100, 0);
-  fakePosMs = 300; video_bombear();
+  primeiroQuadro();
   SDL_Delay(2600); video_bombear();
   { int legAntes = nLegs; char *log;
     video_escolher_legenda(0);
@@ -293,7 +309,7 @@ int main(void) {
   { char *log;
     video_tocar("http://x/diag-vazio.mkv"); nv_tpk_video_evento(1, 100000, 0);
     nv_tpk_video_faixa(1, 0, "en"); nv_tpk_video_faixas_fim(0, -1);
-    nv_tpk_video_evento(2, 0, 0); fakePosMs = 300; video_bombear();
+    nv_tpk_video_evento(2, 0, 0); primeiroQuadro();
     SDL_Delay(2600); video_bombear();
     capturar();
     nv_tpk_video_legenda("", 0);          // the empty cue the TV emits

@@ -33,6 +33,22 @@
 // Blocos que COMECARAM ate isto atras do playhead ainda entram: uma fala longa
 // ou um letreiro de 8 s que comecou antes do seek precisa aparecer.
 #define MKVASS_ATRAS_SEG 8.0
+// A line still on screen that started EARLIER than MKVASS_ATRAS_SEG (owner
+// 02/12/2026, log 20, Fate: seeking into a long line drew only the words
+// appearing at the landing point, the rest of the sentence never came). The
+// index's CueDuration says which ones: they are fetched first and kept on
+// screen. Only up to this far back; nothing changes when the index has no
+// line lengths.
+#define MKVASS_NA_TELA_SEG 30.0
+// At most this many distinct start times kept for lines still on screen when
+// the body is trimmed (despejar). Past it, the oldest wait for the playhead.
+#define MKVASS_NA_TELA_MAX 256
+// A line whose CueDuration ended this long before the playhead is not on
+// screen there: after a seek it is fetched last (owner 02/12/2026, log 21:
+// Fate's opening has ~480 lines a second, and the 3 s before the landing
+// point used up the Ranges while the lines holding the sentence came 3-8 s
+// late). The margin covers a landing slightly before the target.
+#define MKVASS_ACABOU_FOLGA_SEG 0.5
 #define MKVASS_LATERAL_SEG 12.0
 // Teto de Ranges por segundo de relogio. O fio de rede compete com o pipeline
 // pela MESMA conexao/servidor (ver a nota de 320 KB em mkv.c); 8 pedidos
@@ -138,7 +154,10 @@
 #ifndef MKVASS_RECUO_MAX_MS
 #define MKVASS_RECUO_MAX_MS 8000L
 #endif
-static long pausasCdn;   // quantas pausas de CDN o modulo ja fez (testes)
+static long pausasCdn;   // how many CDN pauses the module has made (tests)
+#ifdef MKVASS_CONTAR_PONTOS
+static _Atomic long pontosLidos; // how many points the playhead search examined (tests only)
+#endif
 // #385: os fios do mkvass sao leitura LATERAL ao video (rede_lateral). Fraca:
 // os testes que trocam rede.c por um transporte local nao precisam defini-la.
 /* Network use of the subtitle reader (owner 24/11/2026, burn-in sound after
@@ -175,6 +194,15 @@ static int conexaoRecusada(int e) { return e == 6 || e == 7 || e == 35; }
 // overlay assim que chega, sem esperar a passada (que custa 1-2 s pelo teto
 // de Ranges). Com a entrega sem pisca (legenda_atualizar_corpo) isto e barato.
 #define MKVASS_URGENTE_SEG 20.0
+// Playhead distance required to reopen instant-first mode ("mouth"). An intro
+// skip jumps ~51 s; 5 s separates a seek from normal playback advancement.
+#define MKVASS_BOCA_SEG 5.0
+// Reopen in both directions when the playhead moves away from where the mouth
+// sealed. A backward seek also lands on an unread cluster and would otherwise
+// wait for the full window scan. Plain playback also crosses 5 s every 5 s;
+// then the playhead's cluster is usually read already and the mouth seals
+// again at once (one cheap search, no read).
+#define BOCA_REABRE(pos, bocaPos) (fabs((pos) - (bocaPos)) > MKVASS_BOCA_SEG)
 // Fora do urgente, uma entrega a cada isto no maximo: cada entrega reparseia
 // o corpo inteiro (legenda.c e libass).
 #define MKVASS_ENTREGA_MS  2000L
@@ -362,6 +390,7 @@ static int proximo(Iter *it, unsigned long *id, const unsigned char **dados, lon
 #define ID_CUETRACK    0xF7UL
 #define ID_CUECLUSTER  0xF1UL
 #define ID_CUERELPOS   0xF0UL
+#define ID_CUEDURATION 0xB2UL
 #define ID_CLUSTER     0x1F43B675UL
 #define ID_TIMESTAMP   0xE7UL
 #define ID_BLOCKGROUP  0xA0UL
@@ -381,7 +410,9 @@ typedef struct {
   long          rel;       // CueRelativePosition: a partir dos DADOS do Cluster
   unsigned long tempo;     // CueTime, em unidades de TimestampScale
   unsigned char colhido;   // 0 nao; 1 sim; 2 desistiu (bloco nao bate)
-  Off           cursor;    // varredura: onde retomar (posicao absoluta; 0 = do inicio)
+  unsigned int  dur;       // CueDuration (TimestampScale units, 0 = not in the index);
+                           // sits in the padding after `colhido`: no bigger Ponto
+  Off           cursor;   // varredura: onde retomar (posicao absoluta; 0 = do inicio)
   double        cursorTs;  // tempo do Cluster no cursor (-1 = desconhecido). Enquanto
                            // ele passa da janela, o fio dorme SEM tocar a rede.
 } Ponto;
@@ -534,6 +565,11 @@ typedef struct {
   // dentro da janela; seek longe salta por bitrate (varreDur vem do Info) e
   // ressincroniza no proximo Cluster; `cob` guarda o que ja foi lido.
   int      varreInteira, varreSaltou;
+  // Whether the playhead's cluster has been read at least once in this attempt
+  // so instant-first mode delivers current speech before scanning the window.
+  // Each attempt allocates a fresh zeroed Fio via calloc in iniciarFioDe.
+  int      bocaSelada;
+  double   bocaPos;        // playhead position when the mouth sealed (see BOCA_REABRE)
   double   varreDur;       // Duration do Segment, em segundos (0 = nao veio)
   double   varreTs;        // tempo do ultimo Cluster visto pela varredura (-1 = nenhum)
   Cob      cob[MKVASS_COB];
@@ -588,6 +624,8 @@ typedef struct {
   // Cluster INTEIRO (colherCluster) — so dentro da janela de midia e com
   // folga de buffer, como a varredura, porque cada um custa um Cluster.
   int      semRel, relRuins;
+  int      comDur;         // index points with a CueDuration (lines still on screen after a seek)
+  int      naTelaLinhas;   // "still on screen" lines logged
   int      trechoSemCluster;   // colherCluster: o indice apontava para outra coisa
   double   folgaJan;           // S.folga copiada pelo laco (ver proximoPendente)
   int      sujo;           // corpo mudou desde a ultima entrega ao overlay
@@ -626,6 +664,7 @@ typedef struct {
   FonteFamilias anexadas;   // every name the attached fonts answer to (built once)
   int anexadasLidas, semFonteN;   // semFonteN: requested families with no attached font, last logged
   unsigned char *fonteDada;
+  int fontesTarde;   // .tpk: fonts arrived with the track on screen; the next batch adds them (no reload)
   // PRE-BUSCA: `prebusca` = ainda nao adotado (nao entrega); `escolher` decide
   // o ordinal pelo idioma; `fracIni` e onde o player vai comecar; `ordinal` e a
   // faixa escolhida (-1 = nenhuma).
@@ -2263,6 +2302,15 @@ static int avancarFontes(Fio *f, int esperar) {
   // A proxima entrega e "primeira" de novo: limpa, passa as fontes, recarrega.
   // Tambem numa retomada (herdar): o fio anterior pode ter caido antes das
   // fontes. Orfao (entregas < 0) continua orfao.
+#if ASS_NOVO
+  /* .tpk (owner 02/12/2026, log 18): the track is already on screen. The
+   * reload cleared the picture and froze the app for 0.45 s; the next batch
+   * adds the fonts on demand and redoes only the font choice
+   * (assrender_fontes_tarde). Android/LG keep the reload: their engine takes
+   * every font at the first load. */
+  if (f->entregas > 0 && !f->texto && !f->imagem && legenda_ligada_em(f->legG)) f->fontesTarde = 1;
+  else
+#endif
   if (f->entregas >= 0) f->entregas = 0;
   // Retomada so recarrega se as fontes ainda nao estao no libass desta geracao.
   { int temFontes;
@@ -2446,11 +2494,12 @@ static int cuePontoLer(Fio *f, const unsigned char *d, long t,
     if (cid == ID_CUETIME) tempo = lerUint(cd, ct);
     else if (cid == ID_CUETRACKPOS) {
       Iter k = { cd, ct, 0 }; unsigned long kid; const unsigned char *kd; long kt;
-      long trk = -1, rel = -1; Off cl = -1;
+      long trk = -1, rel = -1; Off cl = -1; unsigned long du = 0;
       while (proximo(&k, &kid, &kd, &kt)) {
         if (kid == ID_CUETRACK)   trk = (long)lerUint(kd, kt);
         if (kid == ID_CUECLUSTER) cl  = lerPos(kd, kt);
         if (kid == ID_CUERELPOS)  rel = (long)lerUint(kd, kt);
+        if (kid == ID_CUEDURATION) du = lerUint(kd, kt);
       }
       if (cl < 0 || cl > LLONG_MAX - f->segIni) continue;
       if (trk != f->faixa) {
@@ -2475,6 +2524,8 @@ static int cuePontoLer(Fio *f, const unsigned char *d, long t,
       f->pontos[f->nPontos].rel = rel;
       f->pontos[f->nPontos].tempo = tempo;
       f->pontos[f->nPontos].colhido = 0;
+      f->pontos[f->nPontos].dur = du > UINT_MAX ? UINT_MAX : (unsigned int)du;
+      if (du) f->comDur++;
       f->nPontos++;
     }
   }
@@ -2616,6 +2667,9 @@ static int lerCues(Fio *f) {
     if (semRel)
       printf("[mkvass] faixa %d: %d de %d CuePoints sem CueRelativePosition — "
              "o Cluster deles e lido inteiro, na janela do playhead\n", f->faixa, semRel, f->nPontos);
+    printf("[mkvass] faixa %d: line lengths in the index for %d of %d points%s\n", f->faixa, f->comDur, f->nPontos,
+           f->comDur ? "" : " (a seek into a line that started over 8 s earlier cannot fetch it)");
+    fflush(stdout);
     return 0;
   }
   // O indice nao tem CuePoint da faixa. Antes isto era no-go e a faixa
@@ -3226,10 +3280,32 @@ sair:
 // playhead entra sempre; depois os que comecam ate `janela` s a frente; atras,
 // so ate MKVASS_VARRE_ATRAS_SEG. Fora disso: -1, e o fio dorme. E isto que
 // impede a varredura de baixar o arquivo inteiro.
-static int proximoVarre(const Fio *f, double pos) {
-  int i, ult = -1;
-  for (i = 0; i < f->nPontos; i++) {
-    if (segundosDe(f, f->pontos[i].tempo) <= pos) ult = i; else break;
+//
+// `boca` (0 = off): read the playhead's cluster first so current speech arrives
+// immediately instead of waiting for earlier chunks in the window.
+// Find the last point at or before `pos` via binary search. armarVarredura
+// sorts points by cluster byte offset, which is monotonic with time in Matroska
+// files, so this finds the playhead in O(log n) instead of walking the list.
+static int pontoDoPlayhead(const Fio *f, double pos) {
+  int lo = 0, hi = f->nPontos - 1, achou = -1;
+  while (lo <= hi) {
+    int m = lo + (hi - lo) / 2;
+    double t = segundosDe(f, f->pontos[m].tempo);
+#ifdef MKVASS_CONTAR_PONTOS
+    atomic_fetch_add_explicit(&pontosLidos, 1, memory_order_relaxed);
+#endif
+    if (t <= pos) { achou = m; lo = m + 1; } else hi = m - 1;
+  }
+  return achou;
+}
+
+static int proximoVarre(const Fio *f, double pos, int boca) {
+  int i, ult = pontoDoPlayhead(f, pos);
+  // Instant-first mode jumps straight to the playhead's cluster without walking.
+  if (boca) {
+    if (ult < 0) return -1;
+    if (f->pontos[ult].colhido) return -1;
+    return ult;
   }
   for (i = 0; i < f->nPontos; i++) {
     double t = segundosDe(f, f->pontos[i].tempo);
@@ -3343,7 +3419,25 @@ static int varrerLaco(Fio *f) {
         fflush(stdout);
       }
       if (f->varreInteira) posicionarVarredura(f, pos);
-      i = proximoVarre(f, pos);
+      // Instant-first mode: while the playhead's cluster is unread, target it
+      // first so current speech arrives on the first read. Reopen when the
+      // playhead moves > 5 s either way (a seek, or plain playback: see
+      // BOCA_REABRE) so a new position does not wait for the window scan.
+      if (f->bocaSelada && BOCA_REABRE(pos, f->bocaPos)) f->bocaSelada = 0;
+      // Every target (#20 fix-up): this scan path (tracks missing from Cues, or
+      // Cues unreadable) is shared C with nothing Tizen-4/5 specific in it.
+      // First measured on a Tizen 5.0 set (KeijoMika).
+      int boca = !f->bocaSelada;
+      i = proximoVarre(f, pos, boca);
+      // If the playhead's cluster is already read or missing, seal the mouth,
+      // move the mark to the current playhead and fall back to normal scan in
+      // this pass. Clearing boca keeps normal chunks on the delivery throttle.
+      if (boca && i < 0) {
+        f->bocaSelada = 1;
+        f->bocaPos = pos;
+        boca = 0;
+        i = proximoVarre(f, pos, 0);
+      }
       // Pre-busca: a janela a frente de onde o video vai comecar ja foi lida.
       if (f->prebusca && (i < 0 || (f->pontos[i].cursorTs >= 0.0 &&
                                     f->pontos[i].cursorTs > pos + alcanceFrente(f)))) {
@@ -3361,6 +3455,12 @@ static int varrerLaco(Fio *f) {
         int r;
         f->posRef = pos;
         r = varrerTrecho(f, i, pos + (f->lateral ? MKVASS_LATERAL_SEG : f->prebusca ? MKVASS_PREBUSCA_SEG : MKVASS_VARRE_JANELA_SEG));
+        // Playhead cluster read: seal the mouth and deliver immediately instead
+        // of waiting for the periodic windowed body throttle.
+        if (boca && r != 0 && r != -2) {
+          f->bocaSelada = 1; f->bocaPos = pos;
+          if (f->sujo) entregar(f);
+        }
         if (r == -2) {
           if (definirEstadoSeAtual(f, MKVASS_NOGO_REDE)) {
             printf("[mkvass] Range curto na varredura: desistindo\n"); fflush(stdout);
@@ -3586,11 +3686,24 @@ static int entregarCorpoSeAtual(Fio *f, const char *corpo) {
       // corpo e de uma faixa que saiu.
       if (legenda_geracao() == f->legG) {
         unsigned g, velha = f->legG;
+        /* The whole document is parsed below (4 MB, 0.35-0.45 s on the S95C,
+         * logs 17-18). The main loop reads this lock every frame
+         * (mkvass_nogo): held here, the app froze for the whole parse. Same
+         * as the batch path (#412); entregaTrava still orders the deliveries
+         * and *_corpo_se checks the subtitle generation. */
+        pthread_mutex_unlock(&estadoDoFio(f)->trava);
+        travado = 0;
         assrender_limpar_fontes();
         if (f->fonteDada) memset(f->fonteDada, 0, (size_t)f->nFontes);   // a lista do libass recomeca aqui
         entregarFontes(f, corpo, 1);
+        f->fontesTarde = 0;   // every font goes with this load
         g = legenda_definir_corpo_se(corpo, f->legG);
-        if (g) { f->legG = g; ok = 1; estadoDoFio(f)->fontesLegG = f->nFontes ? g : 0; }
+        if (g) {
+          f->legG = g; ok = 1;
+          pthread_mutex_lock(&estadoDoFio(f)->trava);
+          estadoDoFio(f)->fontesLegG = f->nFontes ? g : 0;
+          pthread_mutex_unlock(&estadoDoFio(f)->trava);
+        }
         /* The same track loaded again (the attached fonts arrived: logs 13
          * and 15, owner 19/11/2026): the Signs & Songs matching follows it to
          * the new generation. It stayed on the first one, so no line was ever
@@ -3604,7 +3717,18 @@ static int entregarCorpoSeAtual(Fio *f, const char *corpo) {
       // pelo assrender. `f` pertence apenas a este coletor.
       pthread_mutex_unlock(&estadoDoFio(f)->trava);
       travado = 0;
-      if (legenda_geracao() == f->legG) entregarFontes(f, corpo, 0);
+      if (legenda_geracao() == f->legG) {
+        entregarFontes(f, corpo, 0);
+        if (f->fontesTarde) {   // see the note where fontesTarde is set
+          f->fontesTarde = 0;
+          assrender_fontes_tarde();
+          pthread_mutex_lock(&estadoDoFio(f)->trava);
+          estadoDoFio(f)->fontesLegG = f->nFontes ? f->legG : 0;
+          pthread_mutex_unlock(&estadoDoFio(f)->trava);
+          printf("[mkvass] attached fonts arrived with the subtitles on screen: added on demand, no reload\n");
+          fflush(stdout);
+        }
+      }
       ok = legenda_atualizar_corpo_se(corpo, f->legG);
     }
     if (ok) f->entregas++;
@@ -3827,20 +3951,51 @@ static int contarDesistidos(const Fio *f) {
 // (o formato que anexarEvento escreve). < 0 quando a linha nao e um evento.
 // Na mao e nao com sscanf: ha libc em que sscanf mede a string INTEIRA a cada
 // chamada, e aqui a string e o corpo de varios MB.
-static double inicioDaLinha(const char *l, const char *fim) {
-  const char *p; long v[4] = { 0, 0, 0, 0 }; int k = 0, dig = 0;
-  if (fim - l < 20 || memcmp(l, "Dialogue: ", 10)) return -1.0;
-  p = memchr(l + 10, ',', (size_t)(fim - l - 10));
-  if (!p) return -1.0;
-  for (p++; p < fim; p++) {
+// One "H:MM:SS.cc," field from p: *t in seconds, returns the byte after the
+// comma (NULL when it is not a time).
+static const char *tempoDoCampo(const char *p, const char *fim, double *t) {
+  long v[4] = { 0, 0, 0, 0 }; int k = 0, dig = 0;
+  for (; p < fim; p++) {
     if (*p >= '0' && *p <= '9') {
-      if (v[k] > 1000000L) return -1.0;
+      if (v[k] > 1000000L) return NULL;
       v[k] = v[k] * 10 + (*p - '0'); dig++;
     } else if (dig && ((*p == ':' && k < 2) || (*p == '.' && k == 2))) { k++; dig = 0; }
-    else if (dig && *p == ',' && k == 3) return (double)v[0] * 3600.0 + (double)v[1] * 60.0 + (double)v[2] + (double)v[3] / 100.0;
-    else return -1.0;
+    else if (dig && *p == ',' && k == 3) {
+      *t = (double)v[0] * 3600.0 + (double)v[1] * 60.0 + (double)v[2] + (double)v[3] / 100.0;
+      return p + 1;
+    }
+    else return NULL;
   }
-  return -1.0;
+  return NULL;
+}
+
+static double inicioDaLinha(const char *l, const char *fim) {
+  const char *p; double t;
+  if (fim - l < 20 || memcmp(l, "Dialogue: ", 10)) return -1.0;
+  p = memchr(l + 10, ',', (size_t)(fim - l - 10));
+  if (!p || !tempoDoCampo(p + 1, fim, &t)) return -1.0;
+  return t;
+}
+
+// Start and end of a body event line; 0 when it is not one.
+static int temposDaLinha(const char *l, const char *fim, double *ini, double *fimT) {
+  const char *p;
+  if (fim - l < 20 || memcmp(l, "Dialogue: ", 10)) return 0;
+  p = memchr(l + 10, ',', (size_t)(fim - l - 10));
+  if (!p || !(p = tempoDoCampo(p + 1, fim, ini))) return 0;
+  return tempoDoCampo(p, fim, fimT) != NULL;
+}
+
+// Start times (centiseconds, sorted) of lines kept by despejar because they are
+// still on screen though they started before the cut.
+static int naTelaTem(const long *v, int n, long cs) {
+  int lo = 0, hi = n;
+  while (lo < hi) { int m = (lo + hi) / 2; if (v[m] < cs) lo = m + 1; else hi = m; }
+  return lo < n && v[lo] == cs;
+}
+static int cmpLong(const void *a, const void *b) {
+  long x = *(const long *)a, y = *(const long *)b;
+  return x < y ? -1 : x > y;
 }
 
 // Os pontos a manter para a janela [a, b] s: o intervalo [*i0, *i1) do indice
@@ -3884,7 +4039,8 @@ static size_t bytesNaJanela(const char *ev, const char *fim, double ta, double t
 static void despejar(Fio *f, double pos) {
   double atras = MKVASS_MANTER_ATRAS_SEG, frente = MKVASS_MANTER_FRENTE_SEG, ta, tb;
   char *ev, *fim, *l, *w; size_t cab, antes = f->corpoTam;
-  int i, i0, i1, saiu = 0;
+  int i, i0, i1, saiu = 0, nNaTela = 0;
+  long naTela[MKVASS_NA_TELA_MAX];
   if (f->texto || f->varredura || !f->corpo || !f->nPontos) return;
   ev = strstr(f->corpo, CORPO_EVENTOS);
   if (!ev) return;
@@ -3898,16 +4054,45 @@ static void despejar(Fio *f, double pos) {
     atras /= 2.0;  if (atras < MKVASS_ATRAS_SEG) atras = MKVASS_ATRAS_SEG;
     frente /= 2.0; if (frente < MKVASS_URGENTE_SEG) frente = MKVASS_URGENTE_SEG;
   }
+  // Lines that started before the cut but are still on screen stay, with every
+  // line and point of the same start (the cut is by start time, so a line and
+  // its point always leave or stay together; see limitesDaJanela).
+  if (ta > pos - MKVASS_NA_TELA_SEG) {
+    for (l = ev; l < fim; ) {
+      char *nl = memchr(l, '\n', (size_t)(fim - l)), *prox = nl ? nl + 1 : fim;
+      double li, lf;
+      if (temposDaLinha(l, prox, &li, &lf) && li < ta && li >= pos - MKVASS_NA_TELA_SEG && lf > pos) {
+        long cs = (long)llround(li * 100.0); int k;
+        for (k = 0; k < nNaTela && naTela[k] != cs; k++) {}
+        if (k == nNaTela && nNaTela < MKVASS_NA_TELA_MAX) naTela[nNaTela++] = cs;
+      }
+      l = prox;
+    }
+    if (nNaTela > 1) qsort(naTela, (size_t)nNaTela, sizeof *naTela, cmpLong);
+  }
   for (l = w = ev; l < fim; ) {
     char *nl = memchr(l, '\n', (size_t)(fim - l)), *prox = nl ? nl + 1 : fim;
     double t = inicioDaLinha(l, prox);
-    if (t < 0.0 || (t >= ta && t < tb)) { if (w != l) memmove(w, l, (size_t)(prox - l)); w += prox - l; }
+    if (t < 0.0 || (t >= ta && t < tb) ||
+        (nNaTela && t < ta && naTelaTem(naTela, nNaTela, (long)llround(t * 100.0)))) {
+      if (w != l) memmove(w, l, (size_t)(prox - l));
+      w += prox - l;
+    }
     l = prox;
   }
   f->corpoTam = (size_t)(w - f->corpo);
   f->corpo[f->corpoTam] = 0;
   for (i = 0; i < f->nPontos; i++)
-    if ((i < i0 || i >= i1) && f->pontos[i].colhido == 1) { f->pontos[i].colhido = 0; saiu++; }
+    if ((i < i0 || i >= i1) && f->pontos[i].colhido == 1) {
+      if (nNaTela && i < i0 &&
+          naTelaTem(naTela, nNaTela, (long)llround(segundosDe(f, f->pontos[i].tempo) * 100.0))) continue;
+      f->pontos[i].colhido = 0; saiu++;
+    }
+  if (nNaTela && f->naTelaLinhas < 10) {
+    f->naTelaLinhas++;
+    printf("[mkvass] trim at %.1f s: %d line start(s) before the cut kept, still on screen\n", pos, nNaTela);
+    fflush(stdout);
+  }
   f->nColhidos -= saiu; f->despejados += saiu; f->despejos++;
   // TV desenhando por enquanto (segurar): a fala nova continua sendo "mais do
   // que ha agora", nao "mais do que havia antes do despejo".
@@ -4204,22 +4389,63 @@ static double alcanceFrente(const Fio *f) {
 // Na janela, primeiro o que comeca de MKVASS_PERTO_SEG antes do playhead em
 // diante (o que esta na tela agora e o que vem); o resto de [ini, perto) por
 // ultimo.
+// Point i started before the window (MKVASS_ATRAS_SEG) but its line is still on
+// screen at `pos`, by the index's CueDuration (MKVASS_NA_TELA_SEG).
+static int naTelaAntes(const Fio *f, int i, double pos) {
+  double t;
+  if (!f->pontos[i].dur) return 0;
+  t = segundosDe(f, f->pontos[i].tempo);
+  return t < pos - MKVASS_ATRAS_SEG && t >= pos - MKVASS_NA_TELA_SEG &&
+         t + segundosDe(f, f->pontos[i].dur) > pos;
+}
+
+// Point i's line ended (by CueDuration) before the playhead `pos`.
+static int acabouAntes(const Fio *f, int i, double t, double pos) {
+  return f->pontos[i].dur && t + segundosDe(f, f->pontos[i].dur) <= pos - MKVASS_ACABOU_FOLGA_SEG;
+}
+
 static int proximoPendente(const Fio *f, double ini, double fim, int *noJanela) {
-  int i, frente = -1, atras = -1, antigo = -1;
+  int i, frente = -1, atras = -1, antigo = -1, acabou = -1;
   double pos = ini + MKVASS_ATRAS_SEG, perto = pos - MKVASS_PERTO_SEG;
   int pausa = f->folgaJan >= 0.0 && f->folgaJan < MKVASS_VARRE_FOLGA_SEG;
   *noJanela = 0;
-  for (i = 0; i < f->nPontos; i++) {
+  // Skip straight to the oldest line that can still be on screen: the index is
+  // sorted by start time, and the tracks with 90 thousand points are the ones
+  // that call this most.
+  i = 0;
+  if (f->comDur && f->nPontos > 64 && !f->varredura) {
+    int lo = 0, hi = f->nPontos; unsigned long alvo;
+    double a = (pos - MKVASS_NA_TELA_SEG) * 1e9 / (double)f->escala;
+    alvo = a <= 0.0 ? 0UL : (unsigned long)a;
+    while (lo < hi) { int m = lo + (hi - lo) / 2; if (f->pontos[m].tempo < alvo) lo = m + 1; else hi = m; }
+    // Not in window mode, a point before `ini` is still fetched last ("atras"):
+    // only skip when nothing before can be picked.
+    if (f->janela || f->lateral) i = lo;
+  }
+  for (; i < f->nPontos; i++) {
     double t;
     if (f->pontos[i].colhido) continue;
     t = segundosDe(f, f->pontos[i].tempo);
+    // Still on screen though it started before the window: what is on screen
+    // NOW, so first (owner 02/12/2026, Fate).
+    if (t < ini && f->pontos[i].rel >= 0 && naTelaAntes(f, i, pos)) { *noJanela = 1; return i; }
     // Ponto de Cluster inteiro (rel = -1): custa um Cluster de VIDEO em
     // bytes, entao segue as regras da varredura — so na janela de midia e
     // com folga de buffer. O resto da faixa continua em segundo plano.
     if (f->pontos[i].rel < 0 &&
         (pausa || t > pos + MKVASS_VARRE_JANELA_SEG || t < pos - MKVASS_VARRE_ATRAS_SEG)) continue;
     if (t >= ini && t <= fim) {
+      // Already ended at the playhead: in the window the trim drops it anyway;
+      // otherwise it comes after the rest of the track ahead.
+      if (f->pontos[i].rel >= 0 && acabouAntes(f, i, t, pos)) {
+        if (!f->janela && !f->lateral && acabou < 0) acabou = i;
+        continue;
+      }
       if (t >= perto) { *noJanela = 1; return i; }
+      // Started in [ini, perto) but still on screen (by CueDuration): what is
+      // on screen NOW, so first, like naTelaAntes (log 23, Kaguya).
+      if (f->pontos[i].rel >= 0 && f->pontos[i].dur &&
+          t + segundosDe(f, f->pontos[i].dur) > pos) { *noJanela = 1; return i; }
       if (antigo < 0) antigo = i;  // [ini, perto): depois do que esta na tela
       continue;
     }
@@ -4229,7 +4455,7 @@ static int proximoPendente(const Fio *f, double ini, double fim, int *noJanela) 
     else atras = i;               // o ultimo antes de ini: o mais perto
   }
   if (antigo >= 0) { *noJanela = 1; return antigo; }
-  return frente >= 0 ? frente : atras;
+  return frente >= 0 ? frente : acabou >= 0 ? acabou : atras;
 }
 
 // Fim do grupo que comeca em i: vizinhos do mesmo Cluster a menos de

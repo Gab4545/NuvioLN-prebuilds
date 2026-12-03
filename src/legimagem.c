@@ -11,11 +11,11 @@
 #include <string.h>
 
 #define LI_ARQ "legimagem.txt"
-#define LI_PADRAO 170   /* normal scenes; owner 26/10 (S95C) */
+#define LI_PADRAO 171   /* normal scenes; owner 02/12/2026 (S95C, log 8) */
 #define LI_MAX 300
 #define LI_TIPOS 16
 /* Busy scenes (assperf_pesado) have their own value, key + "p". */
-#define LI_PESADA_PADRAO 150
+#define LI_PESADA_PADRAO 203   /* busy scenes (big blurs); owner 02/12/2026 (S95C, log 12) */
 
 static struct { char chave[12]; int ms; } tipos[LI_TIPOS];
 static int nTipos, lido;
@@ -94,6 +94,33 @@ int legimagem_ms(void) {
   ler();
   return assperf_pesado() ? valor_pesado() : valor_leve();
 }
+/* GLIDE (owner 02/12/2026, Kaguya "judders a little"): the busy flag switches
+ * the value by 35 ms (170 -> 205 on the S95C) in one UI frame, so the subtitle
+ * clock jumped back a frame (a repeated picture) or forward one (a skipped
+ * picture) at the start and end of every busy stretch. The value now moves
+ * at most LI_DESLIZA ms per second of playback toward the scene's value (35 ms
+ * in ~0.6 s: the clock runs 6 % slow or fast meanwhile, no step). A changed
+ * setting (legimagem_ajustar/_restaurar) or a gap in the calls snaps. */
+#define LI_DESLIZA 60.0
+static double suave = -1.0, suaveT;
+static int suavePulo;
+static int suaveVirou;   // flips of the busy value since the last read (log)
+static int suaveAlvoAnt = -1;
+double legimagem_ms_suave(double agora) {
+  int alvo = legimagem_ms();
+  if (suaveAlvoAnt >= 0 && alvo != suaveAlvoAnt) suaveVirou++;
+  suaveAlvoAnt = alvo;
+  if (suave < 0.0 || suavePulo || agora - suaveT > 0.5 || agora < suaveT) {
+    suave = alvo; suavePulo = 0;
+  } else {
+    double passo = (agora - suaveT) * LI_DESLIZA;
+    if (suave < alvo) suave = suave + passo < alvo ? suave + passo : alvo;
+    else if (suave > alvo) suave = suave - passo > alvo ? suave - passo : alvo;
+  }
+  suaveT = agora;
+  return suave;
+}
+int legimagem_viradas(void) { int n = suaveVirou; suaveVirou = 0; return n; }
 void legimagem_valores(int *leve, int *pesada, int *agoraPesada) {
   ler();
   *leve = valor_leve(); *pesada = valor_pesado(); *agoraPesada = assperf_pesado();
@@ -115,6 +142,7 @@ void legimagem_ajustar(int deltaMs, int pesada) {
   tipos[i].ms += deltaMs;
   if (tipos[i].ms < 0) tipos[i].ms = 0;
   if (tipos[i].ms > LI_MAX) tipos[i].ms = LI_MAX;
+  suavePulo = 1;   // a changed value shows at once (no glide)
   gravar();
 }
 
@@ -125,6 +153,7 @@ void legimagem_restaurar(void) {
   chavePesada(k[1], sizeof k[1]);
   for (j = 0; j < 2; j++)
     if ((i = achar(k[j])) >= 0) { tipos[i] = tipos[--nTipos]; }
+  suavePulo = 1;
   gravar();
 }
 
@@ -138,5 +167,7 @@ int  legimagem_ms(void) { return 0; }
 void legimagem_valores(int *leve, int *pesada, int *agoraPesada) { *leve = *pesada = 0; *agoraPesada = 0; }
 void legimagem_ajustar(int deltaMs, int pesada) { (void)deltaMs; (void)pesada; }
 void legimagem_restaurar(void) {}
+double legimagem_ms_suave(double agora) { (void)agora; return 0.0; }
+int legimagem_viradas(void) { return 0; }
 double legimagem_fps(void) { return 0.0; }
 #endif

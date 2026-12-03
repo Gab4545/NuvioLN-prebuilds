@@ -846,13 +846,28 @@ static TTF_Font *fonteDe(TxtFamilia familia, TxtEstilo estilo, const char *s) {
     return r; }
 }
 
+// The font joins Arabic the way bidi.c does it: lam-alef, meem and seen in
+// their Presentation Forms (the same three arCtxDe logs).
+static int temFormasArabes(TTF_Font *f) {
+  return TTF_GlyphIsProvided(f, 0xFEFB) && TTF_GlyphIsProvided(f, 0xFEE1) &&
+         TTF_GlyphIsProvided(f, 0xFEB3);
+}
+
 // A escolha em si (ver fonteDe), para uma linha com caractere fora do ASCII.
 static TTF_Font *fonteDeLento(TxtFamilia familia, TxtEstilo estilo, const char *s,
                               TTF_Font *principal) {
   Uint32 cp = 0;
   Escrita e;
   TTF_Font *r;
-  if (!faltantes(principal, s, &cp)) return principal;
+  if (!faltantes(principal, s, &cp)) {
+    // An imported interface font with Arabic letters but no Presentation
+    // Forms (most modern ones: they join with OpenType, which SDL_ttf here
+    // does not run) drew every letter on its own (report 03/12/2026,
+    // MF_Tahadath). Such a font counts as missing for Arabic: the bundled
+    // Arabic face draws the line, joined.
+    if (!bidi_tem_arabe(s) || temFormasArabes(principal)) return principal;
+    cp = 0x0627;
+  }
   if (familia != TXT_FAMILIA_INTER) {
     if (!fontes[TXT_FAMILIA_INTER][estilo] && !familiaTentada[TXT_FAMILIA_INTER])
       carregarFamilia(TXT_FAMILIA_INTER);

@@ -41,6 +41,9 @@ void assrender_fios_ambiente(void);
 /* Fontes extraidas de attachments Matroska. O nome e apenas informativo para
  * libass; os bytes sao copiados antes do retorno. */
 int  assrender_adicionar_fonte(const char *nome, const void *dados, size_t tamanho);
+/* Fonts added after the track is on screen: redo the font choice and render
+ * again, without reloading the document. Returns the fallback picks redone. */
+int  assrender_fontes_tarde(void);
 
 /* Sobrescreve apenas a cor dos glifos quando a pessoa mudou a cor no player.
  * Mantem os bitmaps de contorno/sombra e os tempos de karaoke produzidos pelo
@@ -91,6 +94,12 @@ char *assrender_marcar_tailandes(const char *txt);
 char *assrender_marcar_escrita(const char *txt, int (*eh)(unsigned), const char *ini, const char *fim);
 int  assrender_eh_hebraico(unsigned c);
 int  assrender_eh_arabe(unsigned c);
+/* 1 = an Arabic letter of the line is under a font family `tem` says is not
+ * loaded (the style's font, then each \fn; \fn alone and \r = the style's). */
+/* Undoes assrender_marcar_escrita (malloc, NULL = nothing to remove). */
+char *assrender_desmarcar_escrita(const char *txt, const char *ini, const char *fim);
+int  assrender_arabe_sem_fonte(const char *txt, const char *estilo,
+                               int (*tem)(const char *familia, void *u), void *u);
 int  assrender_bytes_sao_fonte(const void *dados, size_t n);
 /* Le os arquivos de fonte de `dir` (so os que tem assinatura de fonte; o
  * resto conta em *ignorados) e entrega cada um a `cb`. Devolve quantos. */

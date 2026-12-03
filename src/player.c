@@ -27,6 +27,13 @@
 #include "mediaurl.h"
 #include "horafmt.h"
 #include "player.h"
+#include "intro_skip_gate.h"
+// The intro auto-skip's refusal hold and one retry (#21): the targets that say
+// when a seek was refused (video_busca_falhas). LG since 03/12/2026; Android
+// has no refusal signal (Media3 never refuses a seek, it errors the player).
+#if defined(NV_TPK) || defined(NV_WEBOS)
+#define PLR_PULO_REPETE 1
+#endif
 #include "doador_plat.h"   // NV_DOADOR: the donor notices
 #include "legfontes.h"
 #include "memlog.h"
@@ -117,6 +124,7 @@ extern int trakt_scrobble_alvo(int, const TraktScrobbleAlvo *, double, double,
 #include "assrender.h"
 #include "mkvass.h"
 #include "relogio.h"
+#include "telalead.h"
 #include "legimagem.h"
 #include "intro.h"
 #include "capmkv.h"
@@ -203,6 +211,9 @@ extern int trakt_scrobble_alvo(int, const TraktScrobbleAlvo *, double, double,
 // fica perto de 100 ms) e menor que o tempo de reacao de quem soltou de
 // proposito.
 #define PLR_SCRUB_FIM_MS  SALTO_FIM_MS   // sem Seekr; com ele salto_fim_ms()
+// The skip preview must rest this long before the subtitle reader follows it
+// (a press repeats faster than this; a pause to look is longer).
+#define MKVASS_PREVIA_REPOUSO_MS 400u
 // Duracao de reserva, em segundos, para quando o `meta` do catalogo nao traz
 // tempo de filme (as series trazem "3 temporadas", que nao e duracao de nada).
 // 1h54 e so um numero plausivel para o layout ter o que mostrar — assim que o
@@ -286,6 +297,14 @@ static int    vooAtivo, vooTentativas;
 static double vooAlvo;
 static Uint32 vooDesde, vooLivreEm, vooRetryEm;
 static unsigned vooFalhas, vooGer;
+static double vooLivreMono;   // monoSeg() when the TV stopped seeking (vooLivreEm)
+// Subtitles held at vooAlvo after a seek until the clock has a reading from
+// the new place (posLegenda). Outlives vooAtivo, which ends at the landing.
+static int    legVoo;
+// At most this long after the TV stopped seeking (owner 03/12/2026, log 22:
+// Kaguya on TorBox took longer than 2 s to play after the seek, and the old
+// place's subtitles came back on the black screen).
+#define LEGVOO_MAX_S 8.0
 #define VOO_PRAZO_MS   20000u   // the host gives up at 15 s and reconnects
 #define VOO_PERTO_S    3.0      // landed: position within this of the target
 #define VOO_LIVRE_MS   1500u    // or this long after the TV stopped seeking
@@ -511,15 +530,71 @@ static int fontePrincipal(void) {
          trailerSessao == trailer_geracao() && !strcmp(fonteSessao, video_url_atual());
 }
 static void medirAssistido(void);
+#if defined(NV_TPK) || defined(NV_ANDROID) || (defined(NV_WEBOS) && ASS_NOVO)
+/* AFTER A JUMP (owner 02/12/2026: a sign showed ~1 s early at 22:13 after
+ * seeks): the TV's readings for 5 s, two a second, against a clock that ran at
+ * 1x from the landing. A TV that reports where it is going before its picture
+ * gets there shows as a growing "ahead". One call per new reading (position
+ * `ap` at `ac` s, +-`ai`); every target with stamped readings (LG since
+ * 03/12/2026). Log only. */
+static void logDepoisDoSalto(double ap, double ac, double ai, int tocandoJa) {
+  static double pAnt = -1, cAnt, p0, c0, logT;
+  static int seguindo;
+  if (pAnt >= 0 && tocandoJa && fabs((ap - pAnt) - (ac - cAnt)) > 1.0) {
+    seguindo = 1; p0 = ap; c0 = ac; logT = -1;
+    printf("[relogio] jump %.3f -> %.3f s: following the TV readings for 5 s\n", pAnt, ap);
+  } else if (seguindo && tocandoJa && ac - c0 <= 5.0 && ac - logT >= 0.5) {
+    logT = ac;
+    printf("[relogio] after jump +%.1f s: TV %.3f, at 1x %.3f (%+d ms), reading +-%d ms\n",
+           ac - c0, ap, p0 + (ac - c0), (int)lround((ap - p0 - (ac - c0)) * 1000.0), (int)lround(ai * 1000.0));
+  } else if (seguindo && ac - c0 > 5.0) seguindo = 0;
+  if (tocandoJa) { pAnt = ap; cAnt = ac; } else pAnt = -1;
+}
+#endif
 static double posLegenda(void) {
   double v;
+#ifdef NV_TPK
+  /* SEEK IN FLIGHT (owner 02/12/2026, log 21: "the place I land on has the old
+   * libass, then fixes into the new"). The subtitle clock follows video_pos(),
+   * which stays at the OLD place until the TV finishes the seek, and its first
+   * reading from the new place comes after that. Until then: the target, as
+   * the scrub preview showed, never the old place. */
+  if (legVoo && !scrubbing) {
+    if (vooAtivo && (!vooLivreEm || vooRetryEm)) return vooAlvo;      // TV still seeking
+    if (vooLivreEm && relLeg.temAmostra && relLeg.ultAgora < vooLivreMono) {
+      double espera = monoSeg() - vooLivreMono;
+      if (espera < LEGVOO_MAX_S) return vooAlvo;                        // no new reading yet
+      /* Still no reading from the new place: the clock only knows the OLD
+       * place, so it starts again from the landing (video_pos() is the
+       * target once the TV finished), never from there. */
+      relogio_zerar(&relLeg);
+      printf("[relogio] landing hold: no reading from the new place in %.1f s, clock restarted at %.2f s\n",
+             espera, video_pos());
+      fflush(stdout);
+    } else if (vooLivreEm) {
+      printf("[relogio] landing hold: first reading from the new place %.0f ms after the TV finished the seek\n",
+             (monoSeg() - vooLivreMono) * 1000.0);
+      fflush(stdout);
+    }
+    legVoo = 0;   // a reading from the new place, or the seek failed / was dropped
+  }
+#endif
   if (!relLeg.temAmostra || scrubbing) return posSeg;
+#if defined(NV_ANDROID) && ASS_NOVO
+  /* Screen look-ahead (telalead.h): what we draw now is on screen a frame or
+   * two later; ask the clock for that moment. Frame sync on, playing only. */
+  { double agora = monoSeg();
+    telalead_leitura(agora);
+    if (relLeg.carimbo && relLeg.tocando && assperf_get(AP_QUADRO)) agora += telalead_s();
+    v = relogio_ler(&relLeg, agora); }
+#else
   v = relogio_ler(&relLeg, monoSeg());
+#endif
 #ifdef NV_TPK
   /* CORRECAO DA LEGENDA (legimagem.h, dono 25/10): a imagem da TV anda um
    * pouco atras da nossa camada enquanto TOCA; pausada, nao. So tocando, com
    * leituras carimbadas, e nunca logo depois de um seek ainda sem leitura. */
-  if (relLeg.carimbo && relLeg.tocando && !video_pos_incerta()) v -= legimagem_ms() / 1000.0;
+  if (relLeg.carimbo && relLeg.tocando && !video_pos_incerta()) v -= legimagem_ms_suave(monoSeg()) / 1000.0;
 #endif
 #ifdef NV_TB_QUEIMA
   /* TORBOX BURN-IN (tbrelogio.h, owner 15/11): on TorBox's burned stream the
@@ -553,6 +628,58 @@ static double posGravar(void) {
 #endif
   return p;
 }
+// Can it seek yet? The rule lives in src/intro_skip_gate.h so the test calls the same
+// one instead of a copy (tests/intro_skip_gate.sh).
+//
+// The refused-seek state belongs to THIS playback, not to the process, and
+// player_abrir clears both. Without that the stamp came from the previous
+// session: a long earlier session made the age huge at the first frame, so the
+// wait never applied and the protection disappeared silently from the second
+// episode on.
+// Every Tizen (#21 fix-up) and LG (03/12/2026): the refusal hold and one retry of a refused skip. The
+// seek-in-flight rule is 4/5 only, inside nv_intro_skip_ready. Other platforms do
+// not report refused seeks (Android): the skip there behaves as it always did.
+#ifdef PLR_PULO_REPETE
+static unsigned skipRefusalsSeen;   // video_busca_falhas() value already counted
+static Uint32 skipRefusalAt;        // when that refusal was seen
+static int skipRefusalSeen;         // a refusal happened in this playback
+static int skipLastType;            // segment type of the last auto-skip attempt
+static double skipLastEnd;          // segment end of the last auto-skip attempt
+static int skipAttempts;            // attempts made for (skipLastType, skipLastEnd)
+static int skipPending;             // 1 while the last auto-skip seek is still unconfirmed
+static void observeSkipRefusal(void) {
+  unsigned r = video_busca_falhas();
+  int inFlight = video_busca_em_voo();
+  // The counter is process-wide, the hold is not. `video_busca_falhas()` only grows,
+  // so player_abrir snapshots it instead of zeroing, and the hold only arms when a
+  // refusal happened in this playback.
+  if (r != skipRefusalsSeen) {
+    skipRefusalsSeen = r; skipRefusalAt = SDL_GetTicks(); skipRefusalSeen = 1;
+    // The TV refused the auto-skip seek: clear the pending seek flag and segment
+    // mark so the retry after the 2 s hold can run, capped at INTRO_SKIP_MAX_ATTEMPTS.
+    if (skipPending) {
+      skipPending = 0;
+      creditosAuto.buscaPendente = 0;
+      if (skipLastType && nv_intro_skip_can_retry(skipAttempts) &&
+          intro_auto_ja(skipLastType, skipLastEnd))
+        intro_auto_marcar(skipLastType, 0.0);
+    }
+  } else if (skipPending && !inFlight) {
+    skipPending = 0;
+  }
+}
+#endif
+static int canSkip(void) {
+#ifdef PLR_PULO_REPETE
+  long refusalAgeMs = -1;
+  observeSkipRefusal();
+  if (skipRefusalSeen) refusalAgeMs = (long)(SDL_GetTicks() - skipRefusalAt);
+  return nv_intro_skip_ready(video_busca_em_voo(), refusalAgeMs);
+#else
+  return 1;
+#endif
+}
+
 // O fim ZERO do TheIntroDB quer dizer "ate o fim da midia" (intro.c): mirar
 // fim+0.25 ai seria um salto para o COMECO do arquivo — o alvo resolve o nulo.
 static double puloDestino(double fim) { return fim > 0.0 ? fim + .25 : duracaoSeg; }
@@ -2060,13 +2187,22 @@ void player_abrir(int indiceCatalogo, const char *url) {
   // Fileira de capitulos do titulo anterior nao fica aberta no novo (o indice
   // e a rolagem eram de outra lista).
   capFoco = 0; capSel = 0; capRol = 0.0f;
+#ifdef PLR_PULO_REPETE
+  // The refused-seek wait belongs to this playback: the refusal counter only
+  // grows for the whole process, so without clearing here the stamp would come
+  // from the previous session.
+  // Snapshot, do not zero: the counter is process-wide, so zeroing made the first
+  // frame of every later episode look like a brand new refusal.
+  skipRefusalsSeen = video_busca_falhas(); skipRefusalAt = 0; skipRefusalSeen = 0;
+  skipLastType = 0; skipLastEnd = 0.0; skipAttempts = 0; skipPending = 0;
+#endif
   // Titulo novo: um avanco em curso do anterior mandaria a posicao velha ao
   // pipeline novo assim que o silencio vencesse.
   scrubbing = 0; scrubPassos = 0; scrubTocava = 0; scrubDir = 0; scrubToque = 0; scrubInicio = 0.0;
   posVis = 0.0f; posVisV = 0.0f; posVisSolto = 0;
   seekgesto_zerar(&gesto);
 #ifdef NV_TPK
-  vooAtivo = 0; vooRetryEm = 0;
+  vooAtivo = 0; vooRetryEm = 0; legVoo = 0;
 #endif
   encolhe = 1.0f; encolheAlvo = 0.0f; encolheT = 0.0f; encolheEm = 0;
   posplay_fechar();   // titulo novo, painel do anterior nao vale mais
@@ -3451,7 +3587,7 @@ void player_ciclo_evento(Uint32 tipo) {
       if (video_tpk_fundo(fundoAlvoTela)) {
         // A sessao do video e dona do alvo agora: sem seek em voo nem scrub.
         if (scrubbing) { scrubbing = scrubToque = scrubTocava = 0; scrubPassos = 0; scrubInicio = 0.0; }
-        vooAtivo = 0; vooRetryEm = 0;
+        vooAtivo = 0; vooRetryEm = 0; legVoo = 0;
         fundoAlvoTela = -1.0;
         tocando = 0;
       }
@@ -4630,7 +4766,7 @@ static void buscarUsuario(double alvo) {
   creditosauto_destino(&creditosAuto, alvo);
   video_buscar(alvo);
 #ifdef NV_TPK
-  vooAtivo = 1; vooAlvo = alvo; vooDesde = SDL_GetTicks(); vooLivreEm = vooRetryEm = 0;
+  vooAtivo = 1; vooAlvo = alvo; vooDesde = SDL_GetTicks(); vooLivreEm = vooRetryEm = 0; legVoo = 1;
   vooTentativas = 0; vooFalhas = video_busca_falhas(); vooGer = fonteAcaoGeracao;
 #endif
 }
@@ -4683,7 +4819,7 @@ static void vooPasso(Uint32 agora) {
     }
     return;
   }
-  if (!vooLivreEm) vooLivreEm = agora | 1u;
+  if (!vooLivreEm) { vooLivreEm = agora | 1u; vooLivreMono = monoSeg(); }
   p = video_pos();
   if (fabs(p - vooAlvo) < VOO_PERTO_S || vooDecorrido(agora, vooLivreEm) >= VOO_LIVRE_MS) {
     vooAtivo = 0;
@@ -4762,20 +4898,14 @@ static double encaixarBusca(double t, double inicio, double piso) {
   return seekencaixe_ponto_em(t, seekr_encaixe(t, de, ate), de, ate, 0.0, duracaoSeg);
 }
 
-// HOLD THE LANDING PICTURE (owner 28/11, logs 5-6): from a grid landing's
-// seek until the video plays past its target, the landing tile fills the
-// video hole instead of the old frame (capaPouso). seguraTile -1 = none.
+// The TV still seeking. (The landing-thumbnail hold that used it, capaPouso,
+// was removed: owner 03/12/2026, "it's ugly".)
 static int buscaEmVoo(void) {
 #ifdef NV_TPK
   return video_busca_em_voo();
 #else
   return 0;   // LG / Android: no in-flight signal; buffering and the position decide
 #endif
-}
-static double seguraTile = -1.0, seguraAlvo = -1.0;
-static Uint32 seguraEm;
-static void segurarPouso(double pouso, double alvo) {
-  seguraTile = pouso; seguraAlvo = alvo; seguraEm = SDL_GetTicks();
 }
 static double pisoScrub(void) { return scrubToque ? 0.5 : SEEKENCAIXE_MIN_S; }
 // 1 = remote presses that came back to the start (back then forward): no seek (owner 28/11, log 4).
@@ -4849,8 +4979,7 @@ static void terminarSalto(void) {
   } else if (comVideo) {
     posSeg = anim_clamp(posSeg, 0.0f, duracaoSeg);
     if (posSeg >= scrubInicio) creditosauto_buscar(&creditosAuto, posSeg);
-    // A grid landing is sought SEEKENCAIXE_LEAD_S before its tile and the tile
-    // is held on screen until the video plays (owner 28/11, log 6).
+    // A grid landing is sought SEEKENCAIXE_LEAD_S before its tile.
     // Lead per player (owner 28/11, log 10): Samsung's converter 0.5 s; Samsung's
     // own player and LG's none (they start a seek at a keyframe and the tile is
     // one: tile - lead started at the keyframe before); Android (Media3 seeks
@@ -4865,7 +4994,6 @@ static void terminarSalto(void) {
       lead = 0.0;
 #endif
       posSeg = (float)fmax(0.0, pouso - lead);
-      if (scrubTocava) segurarPouso(pouso, posSeg);   // paused: the TV shows the new frame itself
     }
     buscarUsuario(posSeg);
     if (scrubTocava) { video_pausar(0); tocando = 1; }
@@ -5682,7 +5810,20 @@ void player_atualizar(float dt, Uint32 agora) {
     // Move a janela de colheita da legenda ASS embutida (#92). Barato: so
     // acorda o fio quando a posicao andou meio segundo.
     NV_PASSO("player: mkvass/legsync");
-    mkvass_passo(posSeg);
+    /* While the person is still pressing skip, the subtitle reader stays put
+     * until the preview rests (owner 02/12/2026, log 18: 14 presses from
+     * 19:07 to 22:03 made it fetch lines at 19:46, 21:40 and 21:46, places
+     * only flown past, and it was still busy when the video landed at 21:59:
+     * that line came 1.5 s late). Lines far from where it lands are still
+     * dropped, just once, at the landing. */
+    { static float legPos, prevRepouso; static Uint32 prevDesde; static int prevTem;
+      float p = posSeg;
+      if (scrubbing) {
+        if (!prevTem || fabsf(posSeg - prevRepouso) >= 0.5f) { prevRepouso = posSeg; prevDesde = agora; prevTem = 1; }
+        if ((Uint32)(agora - prevDesde) < MKVASS_PREVIA_REPOUSO_MS) p = legPos;
+      } else prevTem = 0;
+      legPos = p;
+      mkvass_passo(p); }
     // Folga do buffer de video para a VARREDURA pausar (webOS informa o fim
     // do buffer; no Tizen video_buffer_fim e 0 = desconhecido, sem pausa).
     { double bf = video_buffer_fim();
@@ -5781,7 +5922,7 @@ void player_atualizar(float dt, Uint32 agora) {
         else if (retomarFonteSeg >= 0.0 || retomarPct > 0) {
           if (retomadaNaPreparacao) { printf("[player] retomada: a abertura nao aplicou o ponto salvo; seek depois do pronto\n"); fflush(stdout); }
           marco("abrir: seek para o ponto salvo");
-          video_buscar(retomarFonteSeg >= 0.0 ? retomarFonteSeg : d*retomarPct/100.0);
+          video_tpk_buscar_retomada(retomarFonteSeg >= 0.0 ? retomarFonteSeg : d*retomarPct/100.0);
         }
       }
 #else
@@ -5849,6 +5990,7 @@ void player_atualizar(float dt, Uint32 agora) {
       if (video_pos_amostra(&ap, &ac, &ai, &sq) && sq != sqAnt) {
         sqAnt = sq;
         relogio_amostra_carimbo(&relLeg, ap, ac, ai, tocando && !scrubbing);
+        logDepoisDoSalto(ap, ac, ai, tocando && !scrubbing);
       } }
 #elif defined(NV_WEBOS) && ASS_NOVO
     /* webOS (new engine, 25/11/2026): uMS pushes currentTime, so every reading
@@ -5861,6 +6003,7 @@ void player_atualizar(float dt, Uint32 agora) {
       if (video_pos_amostra(&ap, &ac, &ai, &sq) && sq != sqAnt) {
         sqAnt = sq;
         relogio_amostra(&relLeg, ap, ac, tocando && !scrubbing);
+        logDepoisDoSalto(ap, ac, 0.0, tocando && !scrubbing);   // LG too (03/12/2026)
       } }
 #endif
     relogio_amostra(&relLeg, video_pos(), monoSeg(), tocando && !scrubbing);
@@ -5962,7 +6105,6 @@ void player_atualizar(float dt, Uint32 agora) {
     // scheduleProgressSyncAfterSeek). Vale pausado ou tocando.
     if (scrubAnterior && !scrubbing) parcialSeek = PLR_PARCIAL_SEEK_S;
     scrubAnterior = scrubbing;
-    if (scrubbing) seguraTile = -1.0;   // a new scrub ends the old landing's hold
     if (parcialSeek > 0.0f && (parcialSeek -= dt) <= 0.0f) {
       static float esperou;
       // Never while the new picture is coming (owner 28/11, log 5: a 1522 ms
@@ -6040,6 +6182,11 @@ void player_atualizar(float dt, Uint32 agora) {
         audioext_salto_previsto(puloDestino(tr[i].fim));
       }
   }
+#ifdef PLR_PULO_REPETE
+  // Observe refused seeks before `!creditosAuto.buscaPendente` short-circuits `canSkip()`,
+  // otherwise a refused auto-skip waits 8 s (CREDITOSAUTO_LIMITE_MS) plus the 2 s hold.
+  if (!ehCanal() && comVideo) observeSkipRefusal();
+#endif
   // PULAR SOZINHO (#329/#331): abertura/resumo/creditos com marcador e ajuste ligado. Uma vez por
   // trecho (voltar de proposito para dentro dele nao pula de novo), so tocando de verdade.
   if (!ehCanal() && comVideo && tocando && video_ativo() && video_pronto() && !partesAtiva() &&
@@ -6047,7 +6194,7 @@ void player_atualizar(float dt, Uint32 agora) {
       !saindo && !erroFonte && !esperandoFonte && !pedFontes && !pedFaixas &&
       !stream_folha_aberta() && !faixas_aberta() && !episodios_aberto() &&
       !episodios_menu_aberto_qualquer() && !pausao_visivel() &&
-      !video_bufferando_ms() && !creditosAuto.buscaPendente) {
+      !video_bufferando_ms() && !creditosAuto.buscaPendente && canSkip()) {
     double fimT = 0.0; int tipoT = 0;
     if (intro_auto_ativo(posSeg, &fimT, &tipoT) &&
         intro_auto_pular(tipoT, fimT, duracaoSeg, ajustes_pular_abertura(), ajustes_pular_resumo(),
@@ -6057,6 +6204,13 @@ void player_atualizar(float dt, Uint32 agora) {
       pularTrecho(tipoT == INTRO_CREDITOS ? fimT : puloDestino(fimT));
       creditosauto_buscar(&creditosAuto, posSeg);
       video_buscar(posSeg);
+#ifdef PLR_PULO_REPETE
+      if (skipLastType != tipoT || skipLastEnd != fimT) {
+        skipLastType = tipoT; skipLastEnd = fimT; skipAttempts = 0;
+      }
+      skipAttempts++;
+      skipPending = 1;
+#endif
       player_toast(tipoT == INTRO_RESUMO ? i18n("Resumo pulado") :
                    tipoT == INTRO_CREDITOS ? i18n("Créditos pulados") : i18n("Abertura pulada"), 2200);
       printf("[intro] pulo automatico: tipo=%d ate %.0fs\n", tipoT, fimT); fflush(stdout);
@@ -7760,53 +7914,6 @@ static void desenharCinema(Uint32 agora, const CatItem *c, int furou) {
 #endif
 }
 
-// HOLD THE LANDING PICTURE (seguraTile): until the video plays 0.3 s past
-// its target, the landing thumbnail fills the video hole. At most 8 s.
-static void capaPouso(GfxRect furo, Uint32 agora) {
-  static float a; static Uint32 ult; static int usou;
-  float dt = ult && agora - ult < 100u ? (float)(agora - ult) / 1000.0f : 1.0f / 60.0f;
-  int on = seguraTile >= 0.0;
-  ult = agora;
-  if (on) {
-    double p = video_pos();
-    int pronto = 0;
-    Sint32 ms = (Sint32)(agora - seguraEm);
-#ifdef NV_TPK
-    // .tpk (owner 28/11, log 8): as soon as the TV confirmed the seek and
-    // stopped buffering, it has the new frame; no wait for 0.3 s of playback.
-    { static Uint32 visto;   // the hold whose TV seek was seen pending
-      if (video_tpk_busca_tv() || video_bufferando_ms()) visto = seguraEm;
-      else if (visto == seguraEm && ms >= 100) pronto = 1; }
-#endif
-    // Signed: `agora` is this frame's tick, older than a hold set during it (log 6:
-    // unsigned, every hold ended on its first frame). Past the target but not
-    // far past it: where the TV still reports the old point after a back seek
-    // (no in-flight signal off the .tpk), the hold waits for the new one.
-    if (pronto || (!buscaEmVoo() && !video_bufferando_ms() && p > seguraAlvo + 0.3 && p < seguraAlvo + 3.0) ||
-        ms > 8000) {
-      seguraTile = -1.0; on = 0;
-    }
-  }
-  a += (on ? 1.0f : -dt / 0.10f);   // in at once, out in 100 ms (owner 28/11, log 8)
-  if (a > 1.0f) a = 1.0f;
-  if (a <= 0.0f) {
-    a = 0.0f;
-    if (usou && !scrubbing) { seekr_ocioso(); usou = 0; }   // never under a new scrub's reel
-    return;
-  }
-  { static double tile = -1.0;
-    GLuint tex;
-    double cue = -1.0;
-    if (on) tile = seguraTile;
-    if (tile < 0.0 || seekr_estado() != SEEKR_PRONTO) return;
-    tex = seekr_quadro(tile, &cue);
-    if (!tex || fabs(cue + SEEKENCAIXE_FOLGA_S - tile) > 0.06) return;   // only the landing's own picture
-    usou = 1;
-    gfx_tex_aspect_atual = 16.0f / 9.0f;
-    gfx_rect(furo, tex, GFX_CARD, 0, 0, 0, 0.0f, 0, 0, 0, a);
-    gfx_tex_aspect_atual = 0.0f; }
-}
-
 #ifdef NV_TPK
 int video_tpk_capa(void);   // video_tpk.c
 // CAPA DA REABERTURA (DTS/TrueHD convertido). No TS continuo cada seek, a
@@ -8002,7 +8109,6 @@ void player_desenhar(Uint32 agora) {
 #ifdef NV_TPK
         if (!recuado) capaReabertura(furo, c, agora);
 #endif
-        if (!recuado) capaPouso(furo, agora);   // every platform (owner 28/11)
       }
     }
   } else {

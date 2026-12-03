@@ -38,12 +38,19 @@
 
 // The person's options (Subtitles > Style on an ASS/SSA track, .tpk):
 enum {
-  AP_ESCALA,       // render resolution (AP_RES_*): Low / Medium / High auto (default by Tizen version)
+  AP_ESCALA,       // render resolution (AP_RES_*): Optimized (default) / Full
   AP_GAMA,         // gamma like the TV's slider, signed: -20..+20 (0 off; the TV stops at 5)
   AP_CONTRASTE,    // contrast as the TV's number minus 30: -30..+20 (0 = TV default 30, gain 1.0)
   AP_LIBASS,       // 1 = libass draws ASS/SSA; 0 = dialogue only, as plain text
   AP_ASSTAM,       // dialogue size, %: 50..200 (100)
   AP_ASSOPAC,      // dialogue opacity, %: 20..100 (100)
+  AP_QUADRO,       // Android: 1 = the subtitle clock follows the video frames (quadrorel.h), 0 = position readings only
+  /* Fixed since 02/12/2026 (logs 4-9; no rows, their saved keys are
+   * ignored): fast event index, shared images, outline LOD 1/8 px, edge
+   * mode 1, every frame Auto, texture atlas (tools/tpk/libass-hybrid/
+   * GPU-VECTORS-PLAN.md); since logs 13-15 also kept lines and the fast
+   * copy + key; since log 16 also image blocks (new images share 256 KB
+   * blocks instead of one malloc each). */
   AP_N
 };
 /* The renderer's test rows are gone (owner 23/11/2026, "we have good values"):
@@ -53,10 +60,19 @@ enum {
  * and its text / blur rows went with them; a saved Custom (6) or any old key
  * loads as the TV's default and is dropped on the next save. KeijoMika's
  * always-on savings (event index, signature cache, hashing) stay. */
-/* The TV's Tizen major version (video_tpk.c), for the default render mode. */
+/* The TV's Tizen major version (video_tpk.c, android.c, video.c). The default
+ * no longer depends on it (Optimized everywhere); the call only settles a
+ * value read before startup on that default. */
 void assperf_tizen_definir(int maior);
 
-/* AP_ESCALA values (owner 22/11/2026): three Autos, all at
+/* AP_ESCALA values (owner 03/12/2026): two modes.
+ *   Optimized (AP_RES_ALTO, the old High auto; default on every TV, Tizen 4
+ *     included): 100 % in quiet scenes; while busy text 100 % and blur near
+ *     50 % (the split below).
+ *   Full (AP_RES_TOTAL): always 100 %, one pass, no split.
+ * Low and Medium auto are gone (owner: "pointless", High worked well on
+ * Tizen 4): a saved Low or Medium reads as Optimized. History below.
+ * Before 03/12/2026 (owner 22/11/2026): three Autos, all at
  * 100 % in quiet scenes; while busy the text and the blur are drawn at their
  * own resolutions (libass split passes, 0004).
  *   Low auto (was "Auto 50 %" = 5):  text 50 %, blur clean near 40 % (one pass at 50 when 50 is clean).
@@ -76,15 +92,13 @@ void assperf_tizen_definir(int maior);
  * clean % up to 100 (owner: 480p renders at 100). */
 #define AP_RES_100_VELHO 0   // only read from old files: High auto
 #define AP_RES_75_VELHO  2   // only read from old files: Medium auto
-#define AP_RES_MEDIO     3
-#define AP_RES_BAIXO     5
+#define AP_RES_MEDIO     3   // only read from old files: now Optimized
+#define AP_RES_BAIXO     5   // only read from old files: now Optimized
 #define AP_RES_CUSTOM_VELHO 6   // only read from old files: the TV's default
-#define AP_RES_ALTO      7
-#define AP_RES_AUTO(v) ((v) == AP_RES_BAIXO || (v) == AP_RES_MEDIO || (v) == AP_RES_ALTO)
-#define AP_BAIXO_TEXTO 0.50
-#define AP_BAIXO_BLUR  0.40
-#define AP_MEDIO_TEXTO 0.75
-#define AP_MEDIO_BLUR  0.50
+#define AP_RES_ALTO      7   // Optimized
+#define AP_RES_TOTAL     8   // Full: 100 %, no split
+/* Reduces while busy (text / blur split). */
+#define AP_RES_AUTO(v) ((v) == AP_RES_ALTO)
 #define AP_ALTO_TEXTO  1.00
 #define AP_ALTO_BLUR   0.50
 #define AP_BLUR_TETO   0.75

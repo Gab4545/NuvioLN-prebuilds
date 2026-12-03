@@ -43,9 +43,17 @@ static double marcas[64];static int nMarcas;
 static int ehAnime(void);
 static unsigned verGer;
 // Memoria unica do automatico, inclusive recuo antes de uma resposta tardia.
+// Keyed to the PLAYBACK (#21 fix-up), not to `geracao`: every marker request
+// bumps geracao, including the re-requests of the same episode when its
+// duration or "anime" becomes known (disparar(..., 0)). Log 16 reloaded the
+// markers ~5 times in one playback, and each reload forgot the skip already
+// made, so the same intro could be skipped twice. `reproducao` changes only
+// when the markers are switched off (the player closed) or another episode is
+// asked for (disparar).
+static unsigned reproducao;
 static unsigned autoGer;static double autoFim[4],autoDe,autoAte;static int autoRecuou;
 static void autoSincronizar(void){
-  if(autoGer!=geracao){memset(autoFim,0,sizeof autoFim);autoRecuou=0;autoGer=geracao;}
+  if(autoGer!=reproducao){memset(autoFim,0,sizeof autoFim);autoRecuou=0;autoGer=reproducao;}
 }
 
 
@@ -704,7 +712,10 @@ static void disparar(const Pedido *base,double dur,int novo){
   p=malloc(sizeof*p);if(!p)return;
   *p=*base;p->dur=dur;
   pthread_mutex_lock(&trava);
-  if(novo){nTrechos=0;nRede=0;nCreditosLimitados=0;nCapTr=0;nCapPalp=0;redeAnime=0;refeitos=0;tentativas=0;}
+  if(novo){nTrechos=0;nRede=0;nCreditosLimitados=0;nCapTr=0;nCapPalp=0;redeAnime=0;refeitos=0;tentativas=0;
+    // Another episode: a new playback for the skip memory. The same episode asked
+    // again (its TMDB id came late, player.c introTmdbTardio) is not.
+    if(!temUltimo||strcmp(ultimo.id,p->id)||ultimo.imdbT!=p->imdbT||ultimo.imdbE!=p->imdbE)reproducao++;}
   falhou=0;
   p->anime=animeDe(p->id,p->tmdb);
   p->g=++geracao;ultimo=*p;temUltimo=1;enviadoDur=dur;
@@ -843,7 +854,7 @@ void intro_definir_capitulos(const IntroTrecho *v,int n){
       ultimo.id,ultimo.t,ultimo.e,nTrechos);fflush(stdout);}
   pthread_mutex_unlock(&trava);
 }
-void intro_desligar(void){pthread_mutex_lock(&trava);geracao++;nTrechos=nRede=nCreditosLimitados=0;nCapTr=0;nCapPalp=0;nMarcas=0;redeAnime=0;botaoVis=0;botaoIdx=-1;temUltimo=0;falhou=0;pthread_mutex_unlock(&trava);}
+void intro_desligar(void){pthread_mutex_lock(&trava);geracao++;reproducao++;nTrechos=nRede=nCreditosLimitados=0;nCapTr=0;nCapPalp=0;nMarcas=0;redeAnime=0;botaoVis=0;botaoIdx=-1;temUltimo=0;falhou=0;pthread_mutex_unlock(&trava);}
 
 // DURACAO DA MIDIA E O TIPO (filme/serie), para recusar janelas absurdas.
 // E O GATILHO DO PEDIDO DE NOVO (2.0.3, como o plugin oficial): a duracao real
@@ -1157,14 +1168,14 @@ int intro_creditos_limitados(IntroTrecho *saida,int max){
 #ifdef NV_SHOT_HOOKS
 // Teste: trechos da REDE (passam pela fusao com capitulos/marcas).
 void intro_shot_rede(const IntroTrecho *v,int n,const IntroTrecho *lim,int nl){
-  pthread_mutex_lock(&trava);geracao++;
+  pthread_mutex_lock(&trava);geracao++;   // the network answer of THIS playback: the skip memory stays
   nRede=n<8?n:8;if(nRede>0)memcpy(rede,v,(size_t)nRede*sizeof *v);
   nCreditosLimitados=nl<8?nl:8;if(nCreditosLimitados>0)memcpy(creditosLimitados,lim,(size_t)nCreditosLimitados*sizeof *lim);
   fundirCapitulos();
   pthread_mutex_unlock(&trava);
 }
 void intro_shot_definir(const IntroTrecho *v,int n){
-  pthread_mutex_lock(&trava);geracao++;
+  pthread_mutex_lock(&trava);geracao++;reproducao++;   // a test-defined set: a playback of its own
   nCreditosLimitados=0;
   nTrechos=n<8?n:8;if(nTrechos>0)memcpy(trechos,v,(size_t)nTrechos*sizeof *v);
   pthread_mutex_unlock(&trava);

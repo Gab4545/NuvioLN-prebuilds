@@ -251,6 +251,7 @@ int  assrender_carregar_texto(const char *corpo, size_t tamanho, unsigned g) { (
 void assrender_limpar(void) {}
 void assrender_limpar_fontes(void) {}
 int  assrender_adicionar_fonte(const char *nome, const void *dados, size_t tamanho) { (void)nome; (void)dados; (void)tamanho; return 1; }
+int  assrender_fontes_tarde(void) { return 0; }
 void assrender_geracao(unsigned g) { (void)g; }
 void assrender_preaquecer(void) {}
 const char *assrender_diagnostico(void) { return "duble"; }

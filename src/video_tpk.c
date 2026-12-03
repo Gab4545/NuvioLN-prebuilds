@@ -47,6 +47,7 @@
 #include "cdnlink.h"
 #include "debrid.h"
 #include "mkvfix.h"
+#include "firstframe.h"
 #include "assperf.h"
 #include <SDL2/SDL.h>
 #include <math.h>
@@ -141,6 +142,12 @@ static atomic_int temErroDetalhe;
 // Counted from the first FRAME, not from EV_TOCANDO - see escolhasPendentes.
 static volatile int comecou;                 // the FRAME arrived (not EV_TOCANDO)
 static Uint32 comecouEm;                     // when the frame arrived (SDL clock)
+// The frame evidence, every Tizen: an absolute position opens the gate on a
+// resumed episode before anything is decoded (src/firstframe.h; log 16 on
+// Tizen 9 printed "first frame at 156.42s" the moment the player reopened).
+// Stepped ONCE per tick (escolhasPendentes); quadroVisto is that tick's answer.
+static NvFirstFrame firstFrame;
+static int quadroVisto;
 static volatile int audioComecou;            // audio only needs the first tick
 static int audioPend = -1, legPend = -1;     // choice waiting to be written
 // A seek landing right after a track write resets demuxer selection to track 0.
@@ -242,6 +249,18 @@ static atomic_int foraDaTela;
 static atomic_int adiPedidoMs = -1;
 // Seek enviado sem confirmacao do host: a recuperacao retoma nele.
 static atomic_int buscaAlvoMs = -1;
+#ifdef NV_TPK40
+// A seek asked for before a frame is decoded. Coalesced: only the latest target
+// matters, and it leaves when the gate opens (escolhasPendentes), or
+// FIRST_SEEK_PRAZO_MS after playback started if the gate never opens (a stall
+// at the start must not swallow every seek).
+static double firstSeekPend = -1.0;
+static Uint32 firstSeekTocandoEm;            // playing with a seek held, since
+#define FIRST_SEEK_PRAZO_MS 8000u
+// 1 while video_buscar runs for a seek that must not be held: the app's own
+// resume seek (video_tpk_buscar_retomada) and a held seek leaving.
+static int buscaSemPortao;
+#endif
 // ---- RELOGIO DA LEGENDA (dono 25/10) ------------------------------------------
 // Leituras reais da posicao, carimbadas pelo host no MEIO da consulta
 // (nv_tpk_video_posicao). Antes: depois de um seek o host guardava o ALVO como
@@ -695,7 +714,7 @@ static struct {
   int avisou;            // "nao da para buscar" ja foi dito nesta fonte
   // Legendas de texto escondidas da TV (mkvfix.h): a abertura espera a sonda
   // quando o cabecalho ja mostrou ASS/SSA; senao, uma reabertura cedo.
-  int esperando; Uint32 esperaDesde;
+  int esperando; Uint32 esperaDesde, esperaMs;   // esperaMs: MF_ESPERA_MS or MF_ESPERA_CURTA_MS
   int reabriuLeg;
   Uint32 ligouEm;        // ultima reabertura pelo servidor local (mfLigar)
   /* The last seek asked (owner 23/11/2026, log 11): the early reopen for the
@@ -1132,6 +1151,11 @@ static void mfSondar(void) {
 // centenas de ms) e o player ja nasce no servidor local; sem resposta em
 // MF_ESPERA_MS, abre o link como sempre e a reabertura cedo cobre depois.
 #define MF_ESPERA_MS 4000u
+// Header NOT read before opening (#17 fix-up): the check runs at open anyway,
+// so wait for it this long and the TV opens ONCE, through the local server if
+// it must, instead of opening directly (fonts and all from the CDN) and being
+// reopened. The check takes 0.2-0.8 s; past this, the direct open as before.
+#define MF_ESPERA_CURTA_MS 1500u
 #define MF_SEGURA_MS 3000u   // um seek espera a sonda no maximo isto (a sonda leva 0,2-0,4 s)
 static int mkvTemAss(void) {
   for (int i = 0; i < mkvN; i++)
@@ -1745,15 +1769,20 @@ static int mfEsperarAntes(const char *url, const char *cab) {
   // 403/timeout sem ele) nunca abre direto: repassa pelo servidor local do
   // mkvfix, cujo curl manda os cabecalhos em todo Range.
   int relay = cab && mkvfix_cab_fora_da_tv(cab);
-  if (!relay && (mkvEstado != 3 || !mkvTemAss())) return 0;
+  // Header not read yet (and not an MP4): the check decides before the TV
+  // opens, with the short cap (MF_ESPERA_CURTA_MS).
+  int semCab = !relay && mkvEstado != 3 && !fonteMp4;
+  if (!relay && !semCab && !mkvTemAss()) return 0;
   mkvfix_modo_ass(modoAss());
   mf.sondou = 1; mf.esperando = 1; mf.esperaDesde = SDL_GetTicks();
+  mf.esperaMs = semCab ? MF_ESPERA_CURTA_MS : MF_ESPERA_MS;
   snprintf(mfEspUrl, sizeof mfEspUrl, "%s", url ? url : "");
   snprintf(mfEspCab, sizeof mfEspCab, "%s", cab ? cab : "");
   if (cdn.arquivo) mkvfix_sondar_arquivo(hostUrl, hostCab, cdn.usenet, cdn.item, cdn.file);
   else if (relay) mkvfix_sondar_relay(hostUrl, hostCab, strcmp(urlAtual, hostUrl) ? urlAtual : NULL);
   else mkvfix_sondar(hostUrl, hostCab, strcmp(urlAtual, hostUrl) ? urlAtual : NULL);
   printf(relay ? "[mkvfix] a fonte exige cabecalho que o player da TV nao envia: abrindo pelo servidor local\n"
+       : semCab ? "[mkvfix] header not read yet: checking the file before the TV opens it (up to 1.5 s)\n"
               : "[mkvfix] the file has ASS/SSA subtitles: checking it before the TV opens it\n");
   fflush(stdout);
   // O player anterior nao segue tocando durante a sonda (como no cdnAbrir).
@@ -1777,14 +1806,52 @@ double video_tpk_mf_alvo(int reabrindo, double posMantida, int reconMs, unsigned
   if (buscaIdadeMs < 10000u) { if (de) *de = "the seek asked just before"; return buscaAlvo; }
   return agora;
 }
+/* Reopen target before or after ready: before ready, ignore posReal() (use
+ * 0.0 s) and preserve any pending X-Nuvio-Start resume target. Pure. */
+double video_tpk_mf_alvo_estado(int ready, int reopening, double keptPos, int reconMs,
+                                int startPendMs, unsigned seekAgeMs, double seekTarget,
+                                double nowPos, const char **from) {
+  int pendMs = reconMs >= 0 ? reconMs : (!ready && startPendMs > 0 ? startPendMs : -1);
+  return video_tpk_mf_alvo(reopening, keptPos, pendMs, seekAgeMs, seekTarget,
+                           ready ? nowPos : 0.0, from);
+}
+static void guardarMkv(const MkvFaixa *fx, int n);
+/* Resume by percent (owner 02/12/2026, logs 17-18, Kaguya at 89%): the TV
+ * opened before the file's length was known, so the open could not carry the
+ * point. It played from 0:00 for ~2 s, then the app seeked, and the subtitle
+ * reader, seeing 0:00, threw away the lines it had fetched for the resume
+ * point. The check before the open (mfEsperarAntes) gives the subtitle
+ * pre-fetch time to read the header: read the length from it now, without
+ * the network, so hostAbrir sends the point with the open (X-Nuvio-Start). */
+static void mfDuracaoAntesDeAbrir(void) {
+  unsigned char *cab = NULL; long cabN = 0;
+  MkvFaixa *fx;
+  int n;
+  if (mkvDurArq > 0 || ini.estado != 0 || ini.enviado || ini.seg > 1.0 || ini.pct <= 0 || !urlAtual[0]) return;
+  if (!mkvass_cabecalho(urlAtual, NULL, NULL) || !mkvass_cabecalho(urlAtual, &cab, &cabN)) {
+    printf("[video] saved point: the subtitle pre-fetch has no header yet, the file's length stays unknown\n");
+    fflush(stdout);
+    return;
+  }
+  fx = calloc(MKV_MAX_FAIXAS, sizeof *fx);
+  n = fx ? mkv_faixas_do_trecho(cab, cabN, fx, MKV_MAX_FAIXAS, NULL, 0, NULL) : 0;
+  if (n > 0 && mkvEstado == 1) {
+    printf("[mkv] sonda pelo trecho da pre-busca (%ld bytes, sem rede, antes de abrir): %d faixa(s)\n", cabN, n);
+    guardarMkv(fx, n); mkvEstado = 3;
+  } else mkvDurArq = mkv_ultima_duracao();   // Info comes before Tracks: the length reads from a cut header too
+  free(fx); free(cab);
+  printf("[video] saved point: file length %s before the open\n", mkvDurArq > 0 ? "read from the header" : "not in the header");
+  fflush(stdout);
+}
 static void mfBombear(void) {
   int e;
   if (mf.esperando) {
     char u[256];
     e = mkvfix_estado();
-    if (e == MKVFIX_SONDANDO && SDL_GetTicks() - mf.esperaDesde < MF_ESPERA_MS) return;
+    if (e == MKVFIX_SONDANDO && SDL_GetTicks() - mf.esperaDesde < mf.esperaMs) return;
     mf.esperando = 0;
     if (!ativo || parado || !hAbrir) return;
+    mfDuracaoAntesDeAbrir();
     if ((mkvfix_ocultas() > 0 || mkvfix_relay()) && mkvfix_url(u, sizeof u)) {
       mf.ativo = 1;
       printf("[mkvfix] the TV opens the file through the local server (%s), %u ms\n",
@@ -1800,7 +1867,7 @@ static void mfBombear(void) {
     }
     return;
   }
-  if (pronto && !mf.sondou) mfSondar();
+  if (ativo && !parado && !mf.sondou && !mf.ativo && !cdn.pend && hostUrl[0] && mfPode()) mfSondar();
   if (!mf.sondou) return;
   e = mkvfix_estado();
   // SEEK SEGURADO (video_buscar): a TV nao recebe o seek enquanto a sonda
@@ -1823,7 +1890,7 @@ static void mfBombear(void) {
     if (e == MKVFIX_PRECISA && !mf.ativo && !cv.ativo && ativo && !parado && esperou < 20000u) {
       printf("[mkvfix] seek to %.1f s held %u ms for the check\n", mf.pendAlvo, (unsigned)esperou);
       mfLigar(mf.pendAlvo, "seek asked during the check (the TV can't seek this file as served)");
-    } else if (mkvfix_ocultas() > 0 && !mf.ativo && !mf.reabriuLeg && !cv.ativo && ativo && !parado && pronto) {
+    } else if (mkvfix_ocultas() > 0 && !mf.ativo && !mf.reabriuLeg && !cv.ativo && ativo && !parado) {
       // A reabertura que esconde as legendas vem logo abaixo e usaria a
       // posicao de AGORA (o seek recem-mandado ainda nao chegou: 0 s). Log da
       // TV, 23/10: o Retomar em 459 s voltava ao inicio. Reabre ja no alvo.
@@ -1838,14 +1905,17 @@ static void mfBombear(void) {
       hBuscar((int)(mf.pendAlvo * 1000.0));
     }
   }
-  // Cabecalho sem ASS conhecido antes de abrir: a sonda de depois do pronto
-  // achou legenda a esconder. Reabre cedo, uma vez, no ponto atual.
-  if (mkvfix_ocultas() > 0 && !mf.ativo && !mf.reabriuLeg && !cv.ativo && ativo && !parado && pronto) {
-    double agoraPos = posReal(), alvo;
+  // Early reopen as soon as the probe finds ASS tracks to hide, without waiting
+  // for the direct open to reach ready.
+  if (mkvfix_ocultas() > 0 && !mf.ativo && !mf.reabriuLeg && !cv.ativo && ativo && !parado) {
+    double agoraPos = pronto ? posReal() : 0.0, alvo;
+    int startPendMs = !pronto && reconBuscarMs < 0 && ini.estado == 0 && ini.enviado && ini.ms > 0 ? ini.ms : -1;
     const char *de = NULL;
     mf.reabriuLeg = 1;
-    alvo = video_tpk_mf_alvo(cv.reabrindo, cv.posMantida, reconBuscarMs,
-                             mf.buscaEm ? SDL_GetTicks() - mf.buscaEm : 0xFFFFFFFFu, mf.buscaAlvo, agoraPos, &de);
+    if (startPendMs > 0) ini.estado = 1;
+    alvo = video_tpk_mf_alvo_estado(pronto, cv.reabrindo, cv.posMantida, reconBuscarMs, startPendMs,
+                                    mf.buscaEm ? SDL_GetTicks() - mf.buscaEm : 0xFFFFFFFFu, mf.buscaAlvo,
+                                    agoraPos, &de);
     if (de && fabs(alvo - agoraPos) > 2.0) {
       printf("[mkvfix] reopening at %.1f s (%s, not the current %.1f s)\n", alvo, de, agoraPos);
       fflush(stdout);
@@ -1894,6 +1964,10 @@ static void abrirSessao(void) {
   }
   audioNaoSup = faixasLidas = audioLogado = 0;
   comecou = 0; comecouEm = 0; audioComecou = 0; audioPend = legPend = -1; legReescrever = -1;
+#ifdef NV_TPK40
+  firstSeekPend = -1.0; firstSeekTocandoEm = 0;
+#endif
+  nv_firstframe_reset(&firstFrame); quadroVisto = 0;
   legEscrito = -1; seekNearWrite = 0; legEsperaSeekEm = 0;
   atomic_store(&legSeekChegou, 0);
   if (!travaLeg) travaLeg = SDL_CreateMutex();
@@ -3268,33 +3342,67 @@ static void sondaMkv(double pos) {
 // when it fell after the first frame (see the commit message for the table); the
 // one session where it worked was the one whose buffer was slow.
 #define LEG_ACOMODAR_MS 2500u
-// The frame is proven by the position passing 0.25 s - the same signal the hole
-// of #188 uses (player.c). It is the only "there is a picture" evidence Tizen
-// exposes through .NET. Deliberately no ceiling: the one slow-buffer session that
-// worked took 4519 ms, so a timeout would fire mid-buffer and restore the bug.
-#define LEG_QUADRO_S   0.25
+// The frame is proven by the position MOVING 0.10 s away from the first reading
+// after ready (src/firstframe.h, #18 KeijoMika), on every Tizen. It used to be
+// "position past 0.25 s", which a resume satisfies at once: the player reports
+// the resume target before any frame is decoded. It is the only "there is a
+// picture" evidence Tizen exposes through .NET. Deliberately no ceiling: the one
+// slow-buffer session that worked took 4519 ms, so a timeout would fire
+// mid-buffer and restore the bug.
 // Progressivo: o relogio cru do player (video_pos ainda soma o deslocamento).
+// Advances the gate's state: call it once per tick (escolhasPendentes).
 static int temQuadro(void) {
   double p = cv.ativo && cv.prog ? (hPos && pronto ? hPos() / 1000.0 : 0) : posReal();
-  return pronto && p >= LEG_QUADRO_S;
+  return nv_firstframe_step(&firstFrame, pronto, p);
 }
 static void escolhasPendentes(void) {
   Uint32 agora = SDL_GetTicks();
-  // Audio keeps its own state: it leaves on the first tick and never had this
-  // defect, so it must not be made to wait for the frame.
-  if (!audioComecou && (tocando || temQuadro())) audioComecou = 1;
+  quadroVisto = temQuadro();
+#ifdef NV_TPK40
+  // Tizen 4/5: a seek held before the first frame leaves on the tick the gate
+  // opens, before any deferred audio or subtitle write. If the gate never opens
+  // (a stall at the start), it leaves FIRST_SEEK_PRAZO_MS after playing began.
+  if (firstSeekPend >= 0.0) {
+    if (!tocando) firstSeekTocandoEm = 0;
+    else if (!firstSeekTocandoEm) firstSeekTocandoEm = agora ? agora : 1u;
+    int prazo = firstSeekTocandoEm && (Sint32)(agora - firstSeekTocandoEm) >= (Sint32)FIRST_SEEK_PRAZO_MS;
+    if (quadroVisto || prazo) {
+      double target = firstSeekPend;
+      firstSeekPend = -1.0; firstSeekTocandoEm = 0;
+      printf(quadroVisto ? "[video] held seek sent at the first frame: %.3f s\n"
+                         : "[video] held seek sent: no first frame 8 s after playing began: %.3f s\n",
+             target);
+      fflush(stdout);
+      buscaSemPortao = 1;
+      video_buscar(target);
+      buscaSemPortao = 0;
+    }
+  }
+  // Tizen 4/5: the host accepting Start is not a decoded frame, so an audio write
+  // here lands in a demuxer that is not ready. On a resume it never was "the first
+  // tick" either: the position reads the resume target at once.
+  if (!audioComecou && quadroVisto) audioComecou = 1;
+#else
+  // Audio keeps its own state on the other targets: it leaves on the first tick and
+  // never had this defect there, so it must not be made to wait for the frame.
+  if (!audioComecou && (tocando || quadroVisto)) audioComecou = 1;
+#endif
+#ifdef NV_TPK40
+  if (audioComecou && audioPend >= 0 && atomic_load(&buscaAlvoMs) < 0) {
+#else
   if (audioComecou && audioPend >= 0) {
+#endif
     int i = audioPend; audioPend = -1;
     printf("[video] tpk: deferred audio dispatched track=%d\n", i);
     fflush(stdout);
     if (hEscolher) hEscolher(0, faixaAudio[i].numero);
   }
   // The subtitle window counts from this, the first frame.
-  if (!comecou && temQuadro()) {
+  if (!comecou && quadroVisto) {
     comecou = 1; comecouEm = agora;
-    // The position is the frame evidence and this logs it: on a RESUMED episode
-    // the seek target can read >= LEG_QUADRO_S before any frame is decoded, and
-    // the log would show "first frame" at 2730.12s one tick into the session.
+    // The position is the frame evidence and this logs it. With the old "past
+    // 0.25 s" test a RESUMED episode logged "first frame" at 2730.12s one tick
+    // into the session; now the clock must have moved.
     printf("[video] tpk: first frame at %.2fs\n", video_pos());
     if (cv.ativo && !cv.tocou)
       printf("[dts-tpk] primeiro quadro do convertido %u ms depois de abrir (modo %s, %s)\n",
@@ -3987,7 +4095,13 @@ void video_bombear(void) {
   if (pronto && reconBuscarMs < 0) nv_recon_progresso(&recon, pos);
   // O seek do recarregar sai com o player ja tocando: o host da Start logo
   // depois do prepare, e um seek no meio disso concorre com ele.
+#ifdef NV_TPK40
+  // Tizen 4/5: wait for a decoded frame before sending a host seek after a
+  // reconnect or reopen; progressive converted streams reopen a new URL instead.
+  if (reconBuscarMs >= 0 && pronto && tocando && ((cv.ativo && cv.prog) || quadroVisto)) {
+#else
   if (reconBuscarMs >= 0 && pronto && tocando) {
+#endif
     int ms = reconBuscarMs;
     reconBuscarMs = -1;
     if (cv.ativo && cv.prog) {
@@ -4194,6 +4308,10 @@ void video_parar(void) {
   mkvfix_parar();
   capmkv_zerar();   // fio de capitulos em voo nao alimenta o proximo titulo
   audioPend = legPend = -1; comecou = 0; comecouEm = 0; audioComecou = 0; legReescrever = -1;
+#ifdef NV_TPK40
+  firstSeekPend = -1.0; firstSeekTocandoEm = 0;
+#endif
+  nv_firstframe_reset(&firstFrame); quadroVisto = 0;
   legEscrito = -1; seekNearWrite = 0; legEsperaSeekEm = 0;
   atomic_store(&legSeekChegou, 0);
   legendaLimpar(1);
@@ -4257,6 +4375,21 @@ void video_buscar(double s) {
     recon.alvo = s;
     if (recon.pendente || reconErroPend || !pronto || reconBuscarMs >= 0) { reconBuscarMs = (int)(s * 1000.0); return; }
   }
+#ifdef NV_TPK40
+  // Tizen 4/5: a seek before the first decoded frame is refused or discarded, and
+  // the reconnect then retries the same impossible seek. Hold the latest target and
+  // let escolhasPendentes send it once the gate opens. Progressive converted streams
+  // reopen a new HTTP stream instead of calling buscarHost, so they pass through.
+  // So do the app's own resume seek (player.c already waits for pronto+tocando;
+  // holding it would play the episode start before jumping) and a held seek
+  // leaving (buscaSemPortao).
+  if (!firstFrame.arrived && !(cv.ativo && cv.prog) && !buscaSemPortao) {
+    firstSeekPend = s;
+    printf("[video] seek to %.3f s held until the first frame\n", s);
+    fflush(stdout);
+    return;
+  }
+#endif
   progressoEm = SDL_GetTicks(); progressoPos = video_pos(); vigiaAtiva = 1;
   atomic_store(&pausaAck, 0);   // o host reconfirma ao pousar pausado
   buscaAlvoMs = (int)(s * 1000.0);
@@ -4398,7 +4531,7 @@ static int tizenMaior;
 void video_tpk_tizen_definir(const char *v) {
   tizenMaior = v ? atoi(v) : 0;
   assperf_tv_lenta_definir(tizenMaior >= 4 && tizenMaior <= 6);   /* busy ASS scenes: 50 %, further ahead */
-  assperf_tizen_definir(tizenMaior);   /* default render mode: 7+ High, 6 Medium, 4/5 Low (owner 23/11/2026) */
+  assperf_tizen_definir(tizenMaior);   /* default render mode: Optimized on every TV (owner 03/12/2026) */
 }
 // How the TV is kept off the ASS tracks (mkvfix.h): Void on Tizen 4-6 (their
 // players broke up the video with 2.0.8's Hidden; Void confirmed on a Tizen 6
@@ -4557,7 +4690,22 @@ static double posReal(void) {
 // the OLD position. The player keeps its target while this says 1.
 int video_busca_em_voo(void) {
   return atomic_load(&buscaAlvoMs) >= 0 || reconBuscarMs >= 0 || cv.reabrindo ||
-         (cv.ativo && cv.seekPend) || mf.pend;
+         (cv.ativo && cv.seekPend) || mf.pend
+#ifdef NV_TPK40
+         || firstSeekPend >= 0.0
+#endif
+         ;
+}
+// The app's own resume seek (player.c, after pronto + tocando): never held for
+// the first frame on Tizen 4/5 (#18 fix-up); a plain seek everywhere else.
+void video_tpk_buscar_retomada(double s) {
+#ifdef NV_TPK40
+  buscaSemPortao = 1;
+  video_buscar(s);
+  buscaSemPortao = 0;
+#else
+  video_buscar(s);
+#endif
 }
 unsigned video_busca_falhas(void) { return atomic_load(&buscaFalhas); }
 // The TV itself still seeking (sent, not confirmed, or reopening): without the

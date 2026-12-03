@@ -138,6 +138,9 @@ int video_tpk_queimar_tardio_ok(void);
 int video_tpk_queimar_abrindo(void);
 double video_tpk_mf_alvo(int reabrindo, double posMantida, int reconMs, unsigned buscaIdadeMs, double buscaAlvo,
                          double agora, const char **de);
+double video_tpk_mf_alvo_estado(int ready, int reopening, double keptPos, int reconMs,
+                                int startPendMs, unsigned seekAgeMs, double seekTarget,
+                                double nowPos, const char **from);
 static int itemConta, readicoes;
 int  tbburn_item_na_conta(const char *u) { (void)u; return itemConta; }
 void tbburn_readicionar(const char *u, int s, int a) { (void)u; (void)s; (void)a; readicoes++; }
@@ -223,10 +226,40 @@ static void queimadoTocando(const char *url, double ponto) {
   zerarHost(); pedidos = 0;
 }
 
+// The same start with Info (TimecodeScale 1 ms, Duration 1497 s) before Tracks.
+static void cabecalhoComDuracao(void) {
+  unsigned char c[256]; long n = 0; float d = 1497000.0f; unsigned char db[4]; unsigned u;
+  memcpy(&u, &d, 4); db[0] = (unsigned char)(u >> 24); db[1] = (unsigned char)(u >> 16); db[2] = (unsigned char)(u >> 8); db[3] = (unsigned char)u;
+  montarCabecalho();
+  memcpy(c, cabMkv, 5); n = 5;                                    // EBML header
+  { static const unsigned char info[] = { 0x15, 0x49, 0xA9, 0x66, 0x80 | 14,
+      0x2A, 0xD7, 0xB1, 0x83, 0x0F, 0x42, 0x40, 0x44, 0x89, 0x84 };
+    memcpy(c + n, info, sizeof info); n += (long)sizeof info;
+    memcpy(c + n, db, 4); n += 4; }
+  memcpy(c + n, cabMkv + 5, (size_t)(cabMkvN - 5)); n += cabMkvN - 5;
+  memcpy(cabMkv, c, (size_t)n); cabMkvN = n;
+}
+
 int main(void) {
   nv_tpk_video_registrar(hAbrir, hSem, hPausar, hBuscar, hInt, hJanela, hPos);
   nv_tpk_video_registrar_faixas(hEscolher);
   video_tpk_tela_publicar(1);
+
+  // 0. Resume by PERCENT, header not read when the player opens (owner
+  //    02/12/2026, logs 17-18, Kaguya at 89%): the pre-fetch brings it during
+  //    the check before the TV opens. The open must carry the point
+  //    (89% of 1497 s), not play from 0:00 and seek after ready.
+  cabecalhoComDuracao();
+  temCab = 0; fase = 2; memoria = 1;
+  zerarHost(); pedidos = 0; resultado = TBB_BUSCANDO;
+  video_definir_reconexao(1);
+  video_tocar_retomada("http://x/kaguya.mkv", 0.0, 89.0);
+  temCab = 1;   // the subtitle pre-fetch read the header meanwhile
+  bombearPor(MF_ESPERA_MS + 300);
+  ok("percent resume, header late: one open", nAbrir == 1 && strstr(ultUrl, "kaguya.mkv") != NULL);
+  ok("percent resume, header late: the point goes with the open (89% of 1497 s)", strstr(ultCab, "X-Nuvio-Start: 13323") != NULL);
+  video_parar(); bombearPor(100); zerarHost();
+  memoria = 0;
   montarCabecalho();
 
   // 1. Header known at the open, saved point: the original opens first, at the point.
@@ -363,7 +396,15 @@ int main(void) {
     a = video_tpk_mf_alvo(0, 0, -1, 4000u, 600.0, 0.2, &de);
     ok("local-fix reopen: the seek asked in the last 10 s", fabs(a - 600.0) < 0.01 && de);
     a = video_tpk_mf_alvo(0, 0, -1, 12000u, 600.0, 42.0, &de);
-    ok("local-fix reopen: otherwise the TV's clock", fabs(a - 42.0) < 0.01 && !de); }
+    ok("local-fix reopen: otherwise the TV's clock", fabs(a - 42.0) < 0.01 && !de);
+    a = video_tpk_mf_alvo_estado(0, 0, 0, -1, -1, 0xFFFFFFFFu, 0, 123.4, &de);
+    ok("local-fix reopen before ready: ignores stale clock and uses 0.0 s", fabs(a) < 0.01 && !de);
+    a = video_tpk_mf_alvo_estado(0, 0, 0, -1, 600000, 0xFFFFFFFFu, 0, 123.4, &de);
+    ok("local-fix reopen before ready: preserves pending resume start target", fabs(a - 600.0) < 0.01 && de && strstr(de, "pending seek"));
+    a = video_tpk_mf_alvo_estado(0, 0, 0, 450000, 600000, 0xFFFFFFFFu, 0, 123.4, &de);
+    ok("local-fix reopen before ready: pending reconnect seek wins over start target", fabs(a - 450.0) < 0.01 && de && strstr(de, "pending seek"));
+    a = video_tpk_mf_alvo_estado(1, 0, 0, -1, 600000, 0xFFFFFFFFu, 0, 42.0, &de);
+    ok("local-fix reopen after ready: uses TV clock instead of old start target", fabs(a - 42.0) < 0.01 && !de); }
 
   printf("tpk-tbqueima: %s\n", falhas ? "FALHOU" : "ok");
   return falhas ? 1 : 0;

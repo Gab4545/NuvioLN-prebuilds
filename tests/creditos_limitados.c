@@ -144,7 +144,7 @@ int main(void) {
   assert(intro_auto_ja(tipo, fim)); // recuo nao repete o pulo
   intro_auto_recuar(960, 890);
   assert(!intro_auto_ativo(910, &fim, &tipo)); // protege resposta tardia tambem
-  geracao++; // outra reproducao permite o marcador novamente
+  reproducao++; // outra reproducao permite o marcador novamente
   assert(intro_auto_ativo(910, &fim, &tipo));
   nCreditosLimitados = 0;
   assert(intro_ativo(910, &fim, &tipo) && !intro_auto_ativo(910, &fim, &tipo));

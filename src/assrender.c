@@ -165,10 +165,71 @@ char *assrender_marcar_escrita(const char *txt, int (*eh)(unsigned), const char 
   return out;
 }
 
+/* Undoes assrender_marcar_escrita: removes every `ini` and `fim` (malloc, or
+ * NULL when there is neither). Used to decide a line again after the fonts
+ * change (the user's own font, attached fonts arriving late). */
+char *assrender_desmarcar_escrita(const char *txt, const char *ini, const char *fim) {
+  size_t n = strlen(txt), ni = strlen(ini), nf = strlen(fim), i = 0, o = 0;
+  char *out;
+  if (!strstr(txt, ini) && !strstr(txt, fim)) return NULL;
+  if (!(out = (char *)malloc(n + 1))) return NULL;
+  while (i < n) {
+    if (!strncmp(txt + i, ini, ni)) { i += ni; continue; }
+    if (!strncmp(txt + i, fim, nf)) { i += nf; continue; }
+    out[o++] = txt[i++];
+  }
+  out[o] = 0;
+  return out;
+}
+
+/* Arabic letters drawn with a font libass does not have (community report,
+ * 03/12/2026: boxes in ASS/SSA): libass has no glyph fallback over in-memory
+ * fonts, so a family that is not loaded becomes the default (Inter, no
+ * Arabic). Walks the line with the font in effect: the style's, then each
+ * \fn (empty \fn and \r go back to the style's). 1 = some Arabic letter is
+ * under a family `tem` does not know. */
+int assrender_arabe_sem_fonte(const char *txt, const char *estilo,
+                              int (*tem)(const char *familia, void *u), void *u) {
+  const unsigned char *p = (const unsigned char *)txt;
+  size_t n = strlen(txt), i = 0;
+  char atual[256];
+  int temAtual = -1, l;
+  snprintf(atual, sizeof atual, "%s", estilo ? estilo : "");
+  while (i < n) {
+    if (txt[i] == '{') {
+      const char *fimBloco = memchr(txt + i, '}', n - i);
+      size_t j = i + 1, fb = fimBloco ? (size_t)(fimBloco - txt) : n;
+      while (j < fb) {
+        if (txt[j] == '\\' && j + 2 < fb && txt[j + 1] == 'f' && txt[j + 2] == 'n') {
+          size_t a = j + 3, b = a;
+          while (b < fb && txt[b] != '\\') b++;
+          if (b > a) { size_t k = b - a < sizeof atual - 1 ? b - a : sizeof atual - 1; memcpy(atual, txt + a, k); atual[k] = 0; }
+          else snprintf(atual, sizeof atual, "%s", estilo ? estilo : "");
+          temAtual = -1; j = b; continue;
+        }
+        if (txt[j] == '\\' && j + 1 < fb && txt[j + 1] == 'r') {
+          snprintf(atual, sizeof atual, "%s", estilo ? estilo : "");
+          temAtual = -1;
+        }
+        j++;
+      }
+      i = fimBloco ? fb + 1 : n;
+      continue;
+    }
+    if (assrender_eh_arabe(ass_cp_utf8(p + i, n - i, &l))) {
+      if (temAtual < 0) temAtual = atual[0] && tem(atual, u) ? 1 : 0;
+      if (!temAtual) return 1;
+    }
+    i += (size_t)l;
+  }
+  return 0;
+}
+
 #ifdef NV_ASS_LIBASS
 #include <SDL2/SDL.h>
 #include <ass/ass.h>
 #include "asssinais.h"
+#include "fontefamilias.h"
 #include "assperf.h"
 /* Guards (25/11/2026, LG/Android port): ASS_NOVO (assperf.h) is the new
  * engine and everything it does, on every platform that turns it on (.tpk,
@@ -191,6 +252,7 @@ char *assrender_marcar_escrita(const char *txt, int (*eh)(unsigned), const char 
 #endif
 #ifdef NV_TPK
 #include "mkvfix.h"   // mkvfix_medidas ("[mkvfix] 10s")
+#include "legimagem.h"   // legimagem_viradas ("[ass] 10s timing")
 #endif
 #if !defined(__EMSCRIPTEN__)
 #include <sys/resource.h>
@@ -251,7 +313,92 @@ typedef struct {
   unsigned long long chave;   // assperf: conteudo (bitmap + w + h); 0 = nao calculada
   float esc;                  // the soft (blur) pass: its own pixels per layout unit; 0 = the frame's
   float subX, subY;           // fractional offset in this image's pixel space (rigid cache)
+  int compart;                // 1 = `bitmap` is a shared buffer (ass_buf_*), else plain malloc
 } AssCpuImage;
+
+/* SHARED BITMAPS (.tpk, 01/12/2026). The worker copied every image of every
+ * subtitle frame (malloc + row memcpy), then hashed every byte for the texture
+ * cache, although most images had not changed since the last frame (S95C:
+ * `copy` 5-10 ms per frame in Kaguya S03E02, as much as libass). An image the
+ * last frame had (same libass id, ass_nv_image_id) and a rigid-cache hit now
+ * point at the same buffer: a reference, no copy, the texture key kept. The
+ * buffers are never written after they are filled, so sharing is safe across
+ * the worker, the queue and the GL thread. */
+/* `bloco`: the image block it lives in (ass_buf_novo_quadro), NULL = its own malloc. */
+typedef struct { int ref; int pad; unsigned long long chave; void *bloco; } __attribute__((aligned(16))) AssBufCab;   // 32 bytes: the data stays aligned
+static unsigned char *ass_buf_novo(size_t n) {
+  AssBufCab *c = (AssBufCab *)malloc(sizeof *c + (n ? n : 1));
+  if (!c) return NULL;
+  c->ref = 1; c->pad = 0; c->chave = 0; c->bloco = NULL;
+  return (unsigned char *)(c + 1);
+}
+/* IMAGE BLOCKS (.tpk, fixed On after log 16: a little smoother in the Fate
+ * OP, no RAM growth). Fate OP: ~700 new images a frame, one malloc (and later
+ * one free) each, ~8 us an image of `copy` on the S95C together with the
+ * reuse bookkeeping. New images up to 16 KB are cut from 256 KB blocks one
+ * after another; a block is freed when its last image goes (each image holds a reference on its block; the
+ * worker holds one on the block it is filling). A long-lived image keeps its
+ * whole block: blocks stop at 48 MB in all (then plain malloc), and the log
+ * shows how many are alive. Worker only (the rigid cache keeps plain malloc:
+ * its entries live long). */
+typedef struct { int ref; int pad; size_t usado, cap; } __attribute__((aligned(16))) AssBloco;
+#define ASS_BLOCO_LADO (256u * 1024u)
+#define ASS_BLOCO_IMG_MAX (16u * 1024u)
+#define ASS_BLOCO_TETO (48LL * 1024 * 1024)
+static AssBloco *assBlocoAtual;                 /* worker */
+static long assBlocosVivos, assBlocosPico;      /* __atomic: [ass] 10s switches */
+static long long assBlocosBytes;                /* __atomic */
+static long assBlocoImgs, assBlocoFora;         /* worker: images cut from blocks / too big or over the cap */
+static void ass_bloco_soltar(AssBloco *b) {
+  if (__atomic_sub_fetch(&b->ref, 1, __ATOMIC_ACQ_REL) == 0) {
+    __atomic_sub_fetch(&assBlocosVivos, 1, __ATOMIC_RELAXED);
+    __atomic_sub_fetch(&assBlocosBytes, (long long)(sizeof *b + b->cap), __ATOMIC_RELAXED);
+    free(b);
+  }
+}
+static __attribute__((unused)) unsigned char *ass_buf_novo_quadro(size_t n) {
+  size_t precisa = (sizeof(AssBufCab) + (n ? n : 1) + 15u) & ~(size_t)15u;
+  AssBloco *b = assBlocoAtual;
+  AssBufCab *c;
+  if (!ASS_NOVO) return ass_buf_novo(n);
+  if (n > ASS_BLOCO_IMG_MAX) { assBlocoFora++; return ass_buf_novo(n); }
+  if (!b || b->usado + precisa > b->cap) {
+    if (b) { assBlocoAtual = NULL; ass_bloco_soltar(b); }
+    if (__atomic_load_n(&assBlocosBytes, __ATOMIC_RELAXED) + (long long)ASS_BLOCO_LADO > ASS_BLOCO_TETO) { assBlocoFora++; return ass_buf_novo(n); }
+    b = (AssBloco *)malloc(sizeof *b + ASS_BLOCO_LADO);
+    if (!b) return ass_buf_novo(n);
+    b->ref = 1; b->pad = 0; b->usado = 0; b->cap = ASS_BLOCO_LADO;
+    { long v = __atomic_add_fetch(&assBlocosVivos, 1, __ATOMIC_RELAXED);
+      if (v > __atomic_load_n(&assBlocosPico, __ATOMIC_RELAXED)) __atomic_store_n(&assBlocosPico, v, __ATOMIC_RELAXED); }
+    __atomic_add_fetch(&assBlocosBytes, (long long)(sizeof *b + b->cap), __ATOMIC_RELAXED);
+    assBlocoAtual = b;
+  }
+  c = (AssBufCab *)((unsigned char *)(b + 1) + b->usado);
+  b->usado += precisa;
+  c->ref = 1; c->pad = 0; c->chave = 0; c->bloco = b;
+  __atomic_add_fetch(&b->ref, 1, __ATOMIC_RELAXED);
+  assBlocoImgs++;
+  return (unsigned char *)(c + 1);
+}
+static unsigned char *ass_buf_ref(unsigned char *p) {
+  __atomic_add_fetch(&((AssBufCab *)p - 1)->ref, 1, __ATOMIC_RELAXED);
+  return p;
+}
+static void ass_buf_soltar(unsigned char *p) {
+  AssBufCab *c;
+  if (!p) return;
+  c = (AssBufCab *)p - 1;
+  if (__atomic_sub_fetch(&c->ref, 1, __ATOMIC_ACQ_REL) == 0) {
+    if (c->bloco) ass_bloco_soltar((AssBloco *)c->bloco);
+    else free(c);
+  }
+}
+static unsigned long long ass_buf_chave(const unsigned char *p) { return ((const AssBufCab *)p - 1)->chave; }
+static void ass_buf_chave_definir(unsigned char *p, unsigned long long k) { ((AssBufCab *)p - 1)->chave = k; }
+static void ass_img_soltar(AssCpuImage *im) {
+  if (im->compart) ass_buf_soltar(im->bitmap); else free(im->bitmap);
+  im->bitmap = NULL; im->compart = 0;
+}
 
 typedef struct {
   AssCpuImage *images;
@@ -316,7 +463,7 @@ static unsigned assEpoch;
  * vez; enquanto isso o worker ja faz os seguintes, entao cabe mais de um.
  * Sem hold a fila tem teto 1 e e o comportamento de sempre. Sob assFilaTrava,
  * em ordem de pedido (ms crescente dentro de um epoch). */
-#define ASS_FILA_MAX 4
+#define ASS_FILA_MAX 12   /* 02/12/2026: was 4; busy scenes render up to 0.5 s ahead (Every frame Auto) */
 /* 22/11: 64 MB (was 24; RAM has headroom, 4K-UI flattened frames). */
 #define ASS_FILA_BYTES (64u * 1024u * 1024u)
 static AssCpuFrame assFila[ASS_FILA_MAX];
@@ -344,7 +491,14 @@ static unsigned assSeqEpoch, assSeqGeracao;
 static long long assAgoraUiMs = LLONG_MIN;     // o quadro em tela agora (desenho)
 static unsigned assAgoraUiGeracao;
 static int assPedidoForcado;                   // documento/tela mudou: nada de pular pela validade
+/* An mkvass batch forced the request (02/12/2026): the earliest Start of its
+ * new lines, with the epoch it belongs to. Frames rendered ahead before that
+ * instant are still right; only from it on are they redone. LLONG_MAX = the
+ * force was something else (redo from now). Under assFilaTrava. */
+static long long assLoteDesde = LLONG_MAX;
+static unsigned assLoteEpoch;
 static double assRenderPico;                   // ms: pico recente do render (cai 5 % por render), __atomic
+static double assRenderMedia;                  // ms: average of the recent renders (10 % per render), __atomic
 static int assAdianteMax;                      // ms: largest render-ahead asked in the 10 s window ("[ass] 10s tv"), __atomic
 static int assEventos, assFontes, assResolucaoFonte;
 static long long assCoberturaIni, assCoberturaFim;
@@ -421,6 +575,29 @@ static struct {
   long long ultimoTextoMs, ultimoInicioLogado;
   double ultimoRelatorio;
 } assMed;
+/* TIMING ON THE TV (owner 02/12/2026, Kaguya "judders a little, signs a little
+ * late" that the PC harness does not show): how far each new picture steps in
+ * video frames, how late it is against the subtitle clock when it goes up, and
+ * how late each new line shows. GL thread, under assFilaTrava (like assMed).
+ * Histograms of 5 ms from -40 ms: idx = (v + 40) / 5, clamped. */
+#define TM_BALDES 48
+static long tmPasso[5];                         // [0] backwards, [1] 1 frame, [2] 2, [3] 3, [4] 4+
+static long tmTroca[TM_BALDES], tmFala[TM_BALDES];
+static long long tmUltMs = LLONG_MIN, tmTrocaMax, tmFalaMax;
+static void tm_hist(long *h, long long v) {
+  long long i = (v + 40) / 5;
+  if (v < -40) i = 0;
+  if (i >= TM_BALDES) i = TM_BALDES - 1;
+  h[i]++;
+}
+static int tm_pct(const long *h, double p) {   // ms (bucket's upper edge), -99 = empty
+  long n = 0, c = 0;
+  int i;
+  for (i = 0; i < TM_BALDES; i++) n += h[i];
+  if (!n) return -99;
+  for (i = 0; i < TM_BALDES; i++) { c += h[i]; if ((double)c >= p * (double)n) return i * 5 - 35; }
+  return TM_BALDES * 5 - 35;
+}
 static pthread_mutex_t assDiagTrava = PTHREAD_MUTEX_INITIALIZER;
 static char assDiag[160] = "libass pronto";
 static int assGlifoMsgs;   // assperf: mensagens de glifo ausente desta faixa (sob assTrava)
@@ -486,6 +663,22 @@ typedef struct { char nome[96]; size_t tam; unsigned long long amostra; } AssFon
 #define ASS_FONTES_TETO_BYTES (96u * 1024u * 1024u)
 static AssFonteVista assFontesVistas[ASS_FONTES_MAX];
 static int assNFontesVistas;
+/* For the Arabic rule (assrender_arabe_sem_fonte): every name libass can find
+ * an attached font (or the user's own font) by, the same name matching as
+ * fontselect (fontefamilias.h), but ONLY fonts that really have Arabic
+ * letters (alef in their cmap). A loaded font without Arabic draws boxes
+ * just like a missing one, so it counts as missing: Noto Naskh fills in.
+ * Emptied with the fonts (ass_clear_fonts). assFamLocal empty while the
+ * user's font is active = that font has no Arabic. */
+static FonteFamilias assFamAnexadas, assFamLocal;
+static void ass_fam_nome(const char *nome, void *u) { fontefam_por((FonteFamilias *)u, nome, strlen(nome)); }
+static void ass_fam_juntar(FonteFamilias *s, const void *dados, size_t n) {
+  fontefam_nomes_com((const unsigned char *)dados, n, 0x0627, ass_fam_nome, s);
+}
+static int ass_fam_tem(const char *familia, void *u) {
+  (void)u;
+  return fontefam_tem(&assFamAnexadas, familia) || fontefam_tem(&assFamLocal, familia);
+}
 static size_t assBytesFontesVistas;
 static char assFallbackFont[768], assFonteLocal[768];
 static int assFonteRegistrada;
@@ -630,7 +823,9 @@ static void ass_aplicar_fontes_locked(void) {
 // font cache path; a full current batch lets us restore attachment precedence.
 static void ass_fontes_reconstruir_locked(const unsigned char *selecionada, size_t n) {
   ass_clear_fonts(assLib);
+  fontefam_liberar(&assFamLocal); fontefam_liberar(&assFamAnexadas);
   if (selecionada) ass_add_font(assLib, assFonteLocal, (const char *)selecionada, (int)n);
+  if (selecionada) ass_fam_juntar(&assFamLocal, selecionada, n);
   assFonteRegistrada = selecionada != NULL;
   ass_fonte_espelho_locked();
   ass_carregar_pasta_locked();
@@ -638,6 +833,7 @@ static void ass_fontes_reconstruir_locked(const unsigned char *selecionada, size
   for (int i = 0; i < assNFontesAtuais; i++) {
     const AssFonteAtual *f = &assFontesAtuais[i];
     ass_add_font(assLib, f->nome, (const char *)f->dados, (int)f->tam);
+    ass_fam_juntar(&assFamAnexadas, f->dados, f->tam);
     AssFonteVista *v = &assFontesVistas[assNFontesVistas++];
     snprintf(v->nome, sizeof v->nome, "%.95s", f->nome);
     v->tam = f->tam; v->amostra = ass_amostra_fonte(f->dados, f->tam);
@@ -744,7 +940,8 @@ static void ass_iniciar_locked(int sistema) {
   snprintf(assPastaFontes, sizeof assPastaFontes, "%s", fontDir);
   if (assFonteLocal[0]) {
     size_t n; unsigned char *b = ass_fonte_local_ler(assFonteLocal, &n);
-    if (b) { ass_add_font(assLib, assFonteLocal, (const char *)b, (int)n); assFonteRegistrada = 1; }
+    fontefam_liberar(&assFamLocal);
+    if (b) { ass_add_font(assLib, assFonteLocal, (const char *)b, (int)n); assFonteRegistrada = 1; ass_fam_juntar(&assFamLocal, b, n); }
     else assFonteRegistrada = 0;
     free(b);
     ass_fonte_espelho_locked();
@@ -753,6 +950,7 @@ static void ass_iniciar_locked(int sistema) {
   snprintf(assFallbackFont, sizeof assFallbackFont, "%s", fallbackFont);
   ass_aplicar_fontes_locked();
   assNFontesVistas = 0; assBytesFontesVistas = 0;
+  fontefam_liberar(&assFamAnexadas);   /* a new library: no attached font yet */
   ass_set_cache_limits(assRenderer, 0, 96);   /* 22/11: RAM has headroom (owner); was 32 */
   assFrameW = 1920; assFrameH = 1080;
   ass_set_frame_size(assRenderer, assFrameW, assFrameH);
@@ -770,7 +968,7 @@ static void ass_iniciar_locked(int sistema) {
 
 static void ass_frame_liberar(AssCpuFrame *frame) {
   int i;
-  for (i = 0; i < frame->count; i++) free(frame->images[i].bitmap);
+  for (i = 0; i < frame->count; i++) ass_img_soltar(&frame->images[i]);
   free(frame->images);
   memset(frame, 0, sizeof *frame);
 }
@@ -817,10 +1015,47 @@ static void ass_fila_publicar_locked(AssCpuFrame *f) {
 /* assperf (texcache): chave do CONTEUDO de uma imagem, para a textura de um
  * letreiro que nao mudou nao subir de novo. Palavra de 4 bytes por vez (o
  * ARMv7 da TV), linha a linha do bitmap ja compacto. Nunca 0. */
+/* FAST KEY (.tpk; A/B in logs 13-15, fixed On): the key above does a 64-bit
+ * multiply per 4 bytes, several instructions on the TV's ARMv7, and runs as
+ * a second pass over each new image after its copy (Fate OP: ~690 new images
+ * a frame, `copy` 5-6 ms). This one is two 32-bit murmur3 lanes, 8 bytes a
+ * step, row by row, so the copy can hash each row while it is still in
+ * cache (ass_img_encher). Its keys differ from the other's: switching only
+ * costs re-uploads, never a wrong picture. */
+typedef struct { uint32_t h1, h2; } AssChaveR;
+static inline uint32_t ass_cr_k(uint32_t k) { k *= 0xCC9E2D51u; k = (k << 15) | (k >> 17); return k * 0x1B873593u; }
+static inline uint32_t ass_cr_l(uint32_t h, uint32_t v) { h ^= ass_cr_k(v); h = (h << 13) | (h >> 19); return h * 5u + 0xE6546B64u; }
+static void ass_cr_inicio(AssChaveR *s, int w, int h, unsigned extra) {
+  s->h1 = 0x9E3779B9u ^ (uint32_t)w ^ ((uint32_t)extra << 17);
+  s->h2 = 0x85EBCA6Bu ^ (uint32_t)h ^ ((uint32_t)w << 16);
+}
+static void ass_cr_linha(AssChaveR *s, const unsigned char *r, int w) {
+  uint32_t h1 = s->h1, h2 = s->h2, v1, v2, t = 0;
+  int i = 0;
+  for (; i + 8 <= w; i += 8) { memcpy(&v1, r + i, 4); memcpy(&v2, r + i + 4, 4); h1 = ass_cr_l(h1, v1); h2 = ass_cr_l(h2, v2); }
+  if (i + 4 <= w) { memcpy(&v1, r + i, 4); h1 = ass_cr_l(h1, v1); i += 4; }
+  if (i < w) { for (; i < w; i++) t = (t << 8) | r[i]; h2 = ass_cr_l(h2, t); }
+  s->h1 = h1; s->h2 = h2;
+}
+static inline uint32_t ass_cr_fmix(uint32_t h) { h ^= h >> 16; h *= 0x85EBCA6Bu; h ^= h >> 13; h *= 0xC2B2AE35u; return h ^ (h >> 16); }
+static unsigned long long ass_cr_fim(const AssChaveR *s, int w, int h) {
+  uint32_t n = (uint32_t)w * (uint32_t)h, a = ass_cr_fmix(s->h1 ^ n), b = ass_cr_fmix(s->h2 ^ n);
+  unsigned long long k;
+  a += b; b += a;
+  k = ((unsigned long long)a << 32) | b;
+  return k ? k : 1;
+}
+static int ass_chave_rapida(void) { return ASS_NOVO; }   /* fixed since log 15 (keys 0.3-0.5 ms -> 0 in Kaguya) */
 static unsigned long long ass_chave_bitmap(const unsigned char *b, int w, int h, unsigned extra) {
   unsigned long long hsh = 0x9E3779B97F4A7C15ULL ^ ((unsigned long long)(unsigned)w << 32) ^ (unsigned)h ^
                            ((unsigned long long)extra << 17);
   size_t n = (size_t)w * (size_t)h, i = 0;
+  if (ass_chave_rapida()) {   /* a compact bitmap: rows of w bytes */
+    AssChaveR s; int y;
+    ass_cr_inicio(&s, w, h, extra);
+    for (y = 0; y < h; y++) ass_cr_linha(&s, b + (size_t)y * (size_t)w, w);
+    return ass_cr_fim(&s, w, h);
+  }
   for (; i + 4 <= n; i += 4) {
     uint32_t v; memcpy(&v, b + i, 4);
     hsh = (hsh ^ v) * 0x100000001B3ULL;
@@ -828,6 +1063,120 @@ static unsigned long long ass_chave_bitmap(const unsigned char *b, int w, int h,
   }
   for (; i < n; i++) hsh = (hsh ^ b[i]) * 0x100000001B3ULL;
   return hsh ? hsh : 1;
+}
+
+/* The last frame's images by libass id (.tpk): worker thread only. Each
+ * entry holds a reference on its buffer until the next frame is copied. */
+#if defined(ASS_NV_API_IMAGE_ID)
+#define ASS_REUSO_OK 1
+#else
+#define ASS_REUSO_OK 0
+#endif
+typedef struct { unsigned long long id; int w, h; unsigned char *buf; } AssReusoEnt;
+static AssReusoEnt *reusoAnt, *reusoNovo;
+static int reusoAntN, reusoNovoN, reusoAntCap, reusoNovoCap;
+static int *reusoHash, reusoHashCap;
+static long reusoAcertos, reusoCopias, reusoRigid;   // 10 s counters ([ass] 10s switches)
+static double reusoBytesPoupados;
+static unsigned ass_reuso_h(unsigned long long id) { id *= 0x9E3779B97F4A7C15ULL; return (unsigned)(id >> 32); }
+static unsigned char *ass_reuso_achar(unsigned long long id, int w, int h) {
+  unsigned i;
+  if (!reusoHashCap) return NULL;
+  for (i = ass_reuso_h(id) & (unsigned)(reusoHashCap - 1); reusoHash[i] >= 0; i = (i + 1) & (unsigned)(reusoHashCap - 1)) {
+    const AssReusoEnt *e = &reusoAnt[reusoHash[i]];
+    if (e->id == id && e->w == w && e->h == h) return e->buf;
+  }
+  return NULL;
+}
+static void ass_reuso_anotar(unsigned long long id, int w, int h, unsigned char *buf) {
+  if (reusoNovoN == reusoNovoCap) {
+    int nc = reusoNovoCap ? reusoNovoCap * 2 : 256;
+    AssReusoEnt *nv = (AssReusoEnt *)realloc(reusoNovo, (size_t)nc * sizeof *nv);
+    if (!nv) return;   // not remembered: copied again next frame
+    reusoNovo = nv; reusoNovoCap = nc;
+  }
+  reusoNovo[reusoNovoN].id = id; reusoNovo[reusoNovoN].w = w; reusoNovo[reusoNovoN].h = h;
+  reusoNovo[reusoNovoN].buf = ass_buf_ref(buf);
+  reusoNovoN++;
+}
+/* Start of a frame's copy: what an aborted copy noted goes. */
+static void ass_reuso_comecar(void) {
+  int i;
+  for (i = 0; i < reusoNovoN; i++) ass_buf_soltar(reusoNovo[i].buf);
+  reusoNovoN = 0;
+}
+/* End of a frame's copy: it becomes "the last frame". */
+static void ass_reuso_virar(void) {
+  AssReusoEnt *t; int tc, i, hc;
+  for (i = 0; i < reusoAntN; i++) ass_buf_soltar(reusoAnt[i].buf);
+  t = reusoAnt; tc = reusoAntCap;
+  reusoAnt = reusoNovo; reusoAntN = reusoNovoN; reusoAntCap = reusoNovoCap;
+  reusoNovo = t; reusoNovoCap = tc; reusoNovoN = 0;
+  for (hc = 64; hc < 2 * reusoAntN + 2; hc *= 2) {}
+  if (hc != reusoHashCap) {
+    int *nh = (int *)realloc(reusoHash, (size_t)hc * sizeof *nh);
+    if (!nh) { reusoHashCap = 0; return; }
+    reusoHash = nh; reusoHashCap = hc;
+  }
+  for (i = 0; i < reusoHashCap; i++) reusoHash[i] = -1;
+  for (i = 0; i < reusoAntN; i++) {
+    unsigned h = ass_reuso_h(reusoAnt[i].id) & (unsigned)(reusoHashCap - 1);
+    while (reusoHash[h] >= 0) h = (h + 1) & (unsigned)(reusoHashCap - 1);
+    reusoHash[h] = i;
+  }
+}
+/* `dst` gets the picture of `im`: the last frame's buffer when libass says it
+ * is the same one, else a copy. hashear: the texture key now (else later, in
+ * ass_frame_chaves). 0 = no memory. */
+static int ass_img_encher(AssCpuImage *dst, const ASS_Image *im, int hashear) {
+  size_t bytes = (size_t)im->w * (size_t)im->h;
+  unsigned char *b;
+  int y;
+#if ASS_REUSO_OK
+  unsigned long long id = 0;
+  if (ASS_NOVO) {
+    id = ass_nv_image_id(im);
+    b = id ? ass_reuso_achar(id, im->w, im->h) : NULL;
+    if (b) {
+      dst->bitmap = ass_buf_ref(b); dst->compart = 1;
+      dst->chave = ass_buf_chave(b);
+      if (!dst->chave && hashear) { dst->chave = ass_chave_bitmap(b, im->w, im->h, 0u); ass_buf_chave_definir(b, dst->chave); }
+      ass_reuso_anotar(id, im->w, im->h, b);
+      reusoAcertos++; reusoBytesPoupados += (double)bytes;
+      return 1;
+    }
+    b = ass_buf_novo_quadro(bytes);
+    if (!b) return 0;
+    if (ass_chave_rapida()) {   /* copy and key in one pass (the key is always needed with the atlas) */
+      AssChaveR s;
+      ass_cr_inicio(&s, im->w, im->h, 0u);
+      for (y = 0; y < im->h; y++) {
+        unsigned char *r = b + (size_t)y * (size_t)im->w;
+        memcpy(r, im->bitmap + (size_t)y * (size_t)im->stride, (size_t)im->w);
+        ass_cr_linha(&s, r, im->w);
+      }
+      dst->chave = ass_cr_fim(&s, im->w, im->h);
+    } else {
+      for (y = 0; y < im->h; y++)
+        memcpy(b + (size_t)y * (size_t)im->w, im->bitmap + (size_t)y * (size_t)im->stride, (size_t)im->w);
+      dst->chave = hashear ? ass_chave_bitmap(b, im->w, im->h, 0u) : 0;
+    }
+    dst->bitmap = b; dst->compart = 1;
+    if (dst->chave) ass_buf_chave_definir(b, dst->chave);
+    if (id) ass_reuso_anotar(id, im->w, im->h, b);
+    reusoCopias++;
+    return 1;
+  }
+#endif
+  b = (unsigned char *)malloc(bytes ? bytes : 1);
+  if (!b) return 0;
+  for (y = 0; y < im->h; y++)
+    memcpy(b + (size_t)y * (size_t)im->w, im->bitmap + (size_t)y * (size_t)im->stride, (size_t)im->w);
+  dst->bitmap = b; dst->compart = 0;
+  /* Texture cache key (new engine). Alpha 8-bit is tinted at draw time:
+   * the same bitmap serves any colour. */
+  dst->chave = hashear ? ass_chave_bitmap(b, im->w, im->h, 0u) : 0;
+  return 1;
 }
 
 
@@ -840,6 +1189,7 @@ static int ass_frame_copiar2(ASS_Image *a, ASS_Image *b, float escB, AssCpuFrame
   int n = 0, i = 0;
   size_t total = 0;
   memset(out, 0, sizeof *out);
+  ass_reuso_comecar();
   for (p = a; p; p = p->next) {
     if (p->bitmap && p->w > 0 && p->h > 0 && p->stride >= p->w) n++;
     if (n > 4096) return 0;
@@ -858,7 +1208,7 @@ static int ass_frame_copiar2(ASS_Image *a, ASS_Image *b, float escB, AssCpuFrame
     AssCpuImage *dst;
     ASS_Image *im;
     size_t bytes;
-    int y, doB;
+    int doB;
 #if ASS_DIVIDIR
     doB = q && (!p || ass_nv_image_key(q) < ass_nv_image_key(p));
 #else
@@ -875,21 +1225,15 @@ static int ass_frame_copiar2(ASS_Image *a, ASS_Image *b, float escB, AssCpuFrame
       ass_frame_liberar(out); return 0;
     }
     dst = &out->images[i];
-    dst->bitmap = malloc(bytes);
-    if (!dst->bitmap) { ass_frame_liberar(out); return 0; }
+    if (!ass_img_encher(dst, im, hashear)) { ass_frame_liberar(out); return 0; }
     dst->x = im->dst_x; dst->y = im->dst_y;
     dst->w = im->w; dst->h = im->h; dst->stride = im->w;
     dst->type = im->type; dst->color = im->color;
     dst->esc = doB ? escB : 0.0f;
-    for (y = 0; y < im->h; y++)
-      memcpy(dst->bitmap + (size_t)y * (size_t)im->w,
-             im->bitmap + (size_t)y * (size_t)im->stride, (size_t)im->w);
-    /* Texture cache key (new engine). Alpha 8-bit is tinted at draw time:
-     * the same bitmap serves any colour. */
-    dst->chave = hashear ? ass_chave_bitmap(dst->bitmap, im->w, im->h, 0u) : 0;
     total += bytes; i++;
   }
   out->count = i; out->bytes = total;
+  ass_reuso_virar();
   return 1;
 }
 
@@ -908,19 +1252,52 @@ static void ass_trilha_marcar(ASS_Track *t, int de, char *(*marcar)(const char *
 static char *ass_marcar_hebraico(const char *txt) {
   return assrender_marcar_escrita(txt, assrender_eh_hebraico, "{\\fnNoto Sans Hebrew}", "{\\fn}");
 }
-/* Naskh's tall metrics: the same 1.5x as plainass.c, undone after the run. */
+/* Naskh's tall metrics: the same 1.5x as plainass.c, undone after the run.
+ * "nv" before the first tag is ignored by libass (text in a block outside a
+ * tag) and makes the marks ours: removing them before deciding a line again
+ * (ass_trilha_arabe) must not also remove a file's own {\fn\fscx100\fscy100}. */
+#define ASS_ARABE_INI "{nv\\fnNoto Naskh Arabic\\fscx150\\fscy150}"
+#define ASS_ARABE_FIM "{nv\\fn\\fscx100\\fscy100}"
 static char *ass_marcar_arabe(const char *txt) {
-  return assrender_marcar_escrita(txt, assrender_eh_arabe, "{\\fnNoto Naskh Arabic\\fscx150\\fscy150}",
-                                  "{\\fn\\fscx100\\fscy100}");
+  return assrender_marcar_escrita(txt, assrender_eh_arabe, ASS_ARABE_INI, ASS_ARABE_FIM);
 }
 /* Authored ASS (not the plain RTL document, which picks its fonts itself).
- * Arabic only when the file attaches no font: an attached one is how fansubs
- * bring their Arabic face, and its styling wins. */
+ * Arabic: per line, only when its Arabic letters ask for a font that is not
+ * loaded (community report 03/12/2026: boxes). An attached or user font the
+ * line names is how fansubs bring their Arabic face, and its styling wins;
+ * anything else would fall to Inter, which has no Arabic. Before, a file
+ * with ANY attached font was never marked, so a style naming a font the file
+ * does not carry (or an add-on .ass over an MKV with fonts) showed boxes.
+ * "Loaded" means loaded WITH Arabic letters (ass_fam_juntar). The user's own
+ * font replaces every style's font (player.c, PLAIN_ASS_FONT), so while it
+ * is active it is the style font here: kept when it has Arabic, Noto Naskh
+ * when not. A font picked in Subtitles > Style replaces them the same way
+ * (the bundled families have no Arabic, so Noto Naskh: report 03/12/2026,
+ * "tried all of them, still the same"). Each call first removes this rule's own marks, so a line can be
+ * decided again when the fonts change (ass_trilha_arabe_refazer_locked). */
+static void ass_trilha_arabe(ASS_Track *t, int de) {
+  int i;
+  for (i = de; i < t->n_events; i++) {
+    ASS_Event *e = &t->events[i];
+    const char *estilo = NULL;
+    char *novo;
+    if (!e->Text) continue;
+    if ((novo = assrender_desmarcar_escrita(e->Text, ASS_ARABE_INI, ASS_ARABE_FIM))) { free(e->Text); e->Text = novo; }
+    if (assFonteRegistrada) estilo = assFamLocal.n ? assFamLocal.nomes[0] : "";
+    else if (plainAplValido && (plainApl.overrides & PLAIN_ASS_FONT)) estilo = plainApl.font;
+    else if (e->Style >= 0 && e->Style < authoredStyleCount && authoredStyles) estilo = authoredStyles[e->Style].FontName;
+    else if (e->Style >= 0 && e->Style < t->n_styles) estilo = t->styles[e->Style].FontName;
+    if (!assrender_arabe_sem_fonte(e->Text, estilo, ass_fam_tem, NULL)) continue;
+    if (!(novo = ass_marcar_arabe(e->Text))) continue;
+    free(e->Text); e->Text = novo;
+  }
+}
+static int ass_trilha_arabe_refazer_locked(void);
 static void ass_trilha_escritas(ASS_Track *t, int de, int simples) {
   if (assVistoThai) ass_trilha_marcar(t, de, assrender_marcar_tailandes);
   if (simples) return;
   if (assVistoHebraico) ass_trilha_marcar(t, de, ass_marcar_hebraico);
-  if (assVistoNaskh && !assNFontesAtuais) ass_trilha_marcar(t, de, ass_marcar_arabe);
+  if (assVistoNaskh) ass_trilha_arabe(t, de);
 }
 
 /* The user's Border on a libass Style (owner 14/11/2026, ring 16/11/2026).
@@ -993,7 +1370,12 @@ static void ass_plain_style_locked(const PlainAssStyle *p) {
     /* Flush cached event layout after an explicit style change or reset. */
     ass_set_selective_style_override_enabled(assRenderer, ASS_OVERRIDE_BIT_MARGINS);
     ass_set_selective_style_override_enabled(assRenderer, 0);
-    plainApl = *p; plainAplValido = 1; assTrackStyleVer++;
+    { const char *fa = plainAplValido && (plainApl.overrides & PLAIN_ASS_FONT) ? plainApl.font : NULL;
+      const char *fb = p->overrides & PLAIN_ASS_FONT ? p->font : NULL;
+      int fonteMudou = (!fa != !fb) || (fa && strcmp(fa, fb));
+      plainApl = *p; plainAplValido = 1; assTrackStyleVer++;
+      /* The style font changed: decide each Arabic line again. */
+      if (fonteMudou) ass_trilha_arabe_refazer_locked(); }
     return;
   }
   s = &assTrack->styles[assTrack->default_style];
@@ -1082,6 +1464,23 @@ typedef struct {
   int missN;
 } AssRigidCtx;
 
+/* KEPT LINES (.tpk; A/B in logs 13-14, fixed On). Fate OP: ~1,230 lines on
+ * screen, and every frame each one was looked up in the signature cache, its
+ * Text scanned for animation tags and copied into the snapshot, with fresh
+ * libass collision state (scan-snap 3.2-3.5 ms on the S95C). With the switch,
+ * a line that the last snapshot took as it is (not a rigid hit or miss) and
+ * that is still the same event keeps that copy, its animate flag and its
+ * render_priv. Two buffers: the last frame's (snapAnt) and the one built now
+ * (w->snapEvents); swapped each frame. Every render_priv in either buffer is
+ * NULL or owned by its slot. Worker, under assTrava. */
+typedef struct { int idx; unsigned char anima, rigido; } AssSnapInfo;
+static ASS_Event *snapAnt;            /* the last frame's snapshot */
+static AssSnapInfo *snapInf, *snapInfAnt;
+static int snapAntN, snapAntCap, snapInfCap, snapInfAntCap, snapAntOk;
+static unsigned snapAntGen, snapAntStyleVer;
+static int *snapHash, snapHashCap;    /* track index -> slot of snapAnt */
+static long snapGuardadas, snapNovas, snapRigidos;   /* [ass] 10s switches */
+
 static AssRigidEntry assRigid[ASS_RIGID_CACHE_MAX];
 static size_t assRigidBytes;
 static unsigned assRigidTick;
@@ -1096,7 +1495,7 @@ static AssRigidCtx assRigidCtx;
 static void ass_rigid_entry_free(AssRigidEntry *e) {
   int i;
   if (!e->imgs) return;
-  for (i = 0; i < e->count; i++) free(e->imgs[i].bitmap);
+  for (i = 0; i < e->count; i++) ass_buf_soltar(e->imgs[i].bitmap);
   free(e->imgs);
   if (assRigidBytes >= e->bytes) assRigidBytes -= e->bytes;
   else assRigidBytes = 0;
@@ -1256,14 +1655,14 @@ static void ass_rigid_store(uint64_t sig, unsigned gen, unsigned styleVer,
       sz = (size_t)cur->w * (size_t)cur->h;
       if (bytes + sz > 4u * 1024u * 1024u) {
         int j;
-        for (j = 0; j < idx; j++) free(imgs[j].bitmap);
+        for (j = 0; j < idx; j++) ass_buf_soltar(imgs[j].bitmap);
         free(imgs);
         return;
       }
-      imgs[idx].bitmap = (unsigned char *)malloc(sz);
+      imgs[idx].bitmap = ass_buf_novo(sz);
       if (!imgs[idx].bitmap) {
         int j;
-        for (j = 0; j < idx; j++) free(imgs[j].bitmap);
+        for (j = 0; j < idx; j++) ass_buf_soltar(imgs[j].bitmap);
         free(imgs);
         return;
       }
@@ -1293,7 +1692,7 @@ static void ass_rigid_store(uint64_t sig, unsigned gen, unsigned styleVer,
   pthread_mutex_lock(&assRigidTrava);
   if (ass_rigid_lookup_locked(sig, gen, styleVer, lw, lh, lwB, lhB, vw, vh, dividir, esc)) {
     pthread_mutex_unlock(&assRigidTrava);
-    for (i = 0; i < idx; i++) free(imgs[i].bitmap);
+    for (i = 0; i < idx; i++) ass_buf_soltar(imgs[i].bitmap);
     free(imgs);
     return;
   }
@@ -1321,7 +1720,7 @@ static void ass_rigid_store(uint64_t sig, unsigned gen, unsigned styleVer,
     assRigidBytes += bytes;
     assRigidMisses++;
   } else {
-    for (i = 0; i < idx; i++) free(imgs[i].bitmap);
+    for (i = 0; i < idx; i++) ass_buf_soltar(imgs[i].bitmap);
     free(imgs);
   }
   pthread_mutex_unlock(&assRigidTrava);
@@ -1366,6 +1765,11 @@ static int ass_estilo_autor_locked(void) {
  * the dialogue opacity. Under assTrava, on the worker, when the options
  * change (assperf_versao). Elsewhere nothing. */
 static unsigned assApVersao = ~0u;
+/* Outline LOD tolerance, 1/64 px: 1/8 px on the .tpk (fixed since logs 5-6). */
+static __attribute__((unused)) int ass_lod_tol(void) {
+  return ASS_NOVO ? 8 : 0;
+}
+static double ass_render_media(void) { double m; __atomic_load(&assRenderMedia, &m, __ATOMIC_RELAXED); return m; }
 static int assApSimples = -1;
 static void ass_aplicar_assperf_locked(void) {
   unsigned v = assperf_versao();
@@ -1438,6 +1842,39 @@ static void ass_aplicar_assperf_locked(void) {
 #if ASS_DIVIDIR
   if (assRendererB) ass_nv_set_dialogue_alpha(assRendererB, simples ? 255 : (assperf_get(AP_ASSOPAC) * 255 + 50) / 100);
 #endif
+#endif
+#ifdef ASS_NV_API_OUTLINE_LOD
+  /* Outline LOD (02/12/2026, GPU-VECTORS-PLAN 5g): rough/detailed fonts were
+   * rasterized from ~2000 sub-pixel points per glyph every frame of an
+   * animated transform (Apothecary OP: 78 % of libass). 1/8 px: 1.9x there,
+   * largest pixel change 10/255. A change empties libass's caches, and the
+   * rigid layers drawn the old way get a new key. */
+  { static int lod = -1;
+    int l2 = ass_lod_tol();
+    if (l2 != lod) {
+      if (lod != -1) assTrackStyleVer++;
+      lod = l2;
+      ass_nv_set_outline_lod(assRenderer, l2);
+#if ASS_DIVIDIR
+      if (assRendererB) ass_nv_set_outline_lod(assRendererB, l2);
+#endif
+    } }
+#endif
+#ifdef ASS_NV_API_EDGES
+  /* Edge mode (02/12/2026, plan 5h): mpvNova's LIBASS_EXPERIMENTAL_EDGES,
+   * fixed at 1 since owner log 4 (S95C phone scene: worst frame ~40 ms vs
+   * ~75 ms, no visible change; 2 broke borders). x86: Fate OP 1.46-1.56x, Kaguya 1.4-1.6x, Apothecary OP
+   * 3.5-3.8x; 2-9 % of the subtitle pixels change by more than 16/255. */
+  { static int ar = -1;
+    int a2 = ASS_NOVO;   /* fixed since log 4 */
+    if (a2 != ar) {
+      if (ar != -1) assTrackStyleVer++;
+      ar = a2;
+      ass_nv_set_edges(assRenderer, a2);
+#if ASS_DIVIDIR
+      if (assRendererB) ass_nv_set_edges(assRendererB, a2);
+#endif
+    } }
 #endif
 }
 
@@ -1521,6 +1958,111 @@ static int ass_idx_ordenar_runs(int n) {
   if (a != idxOrd) memcpy(idxOrd, a, (size_t)n * sizeof *idxOrd);
   return 1;
 }
+/* Per track position at the last index: Text pointer, Start and ReadOrder of
+ * events[i] (01/12/2026). An event is the same one later when all three match. */
+static const char **idxTxtA; static long long *idxStA; static int *idxRoA, idxACap;
+static int *idxMapaV, idxMapaVCap, *idxNovos, idxNovosCap;
+static long idxIncrementais;
+static int ass_idx_cresce_ll(long long **p, int *cap, int n, int capAntes) {
+  long long *nv;
+  if (n <= capAntes) { *cap = capAntes; return 1; }
+  nv = (long long *)realloc(*p, (size_t)n * sizeof *nv);
+  if (!nv) return 0;
+  *p = nv; *cap = n;
+  return 1;
+}
+/* The tail of every (re)build: Start and prefix sums in sorted order, the
+ * long list, and who sits where for the next incremental update. */
+static int ass_idx_fechar(int n) {
+  int i, capT = idxACap;
+  idxPre[0] = 0;
+  idxLongoN = 0; idxCurtoMax = 0;
+  for (i = 0; i < n; i++) {
+    const ASS_Event *e = &assTrack->events[idxOrd[i]];
+    idxIni[i] = e->Start;
+    idxPre[i + 1] = idxPre[i] + idxLen[idxOrd[i]];
+  }
+  for (i = 0; i < n; i++) {
+    const ASS_Event *e = &assTrack->events[i];
+    if (e->Duration > ASS_IDX_CURTO) idxLongo[idxLongoN++] = i;
+    else if (e->Duration > idxCurtoMax) idxCurtoMax = e->Duration;
+  }
+  if (n + 1 > idxACap) {
+    int nc = idxACap ? idxACap : 1024;
+    const char **t; int *r;
+    while (nc < n + 1) nc *= 2;
+    t = (const char **)realloc((void *)idxTxtA, (size_t)nc * sizeof *t);
+    if (!t) { idxACap = 0; free((void *)idxTxtA); idxTxtA = NULL; return 0; }
+    idxTxtA = t;
+    if (!ass_idx_cresce_ll(&idxStA, &capT, nc, 0)) { idxACap = 0; return 0; }
+    r = (int *)realloc(idxRoA, (size_t)nc * sizeof *r);
+    if (!r) { idxACap = 0; return 0; }
+    idxRoA = r; idxACap = nc;
+  }
+  for (i = 0; i < n; i++) {
+    const ASS_Event *e = &assTrack->events[i];
+    idxTxtA[i] = e->Text; idxStA[i] = e->Start; idxRoA[i] = e->ReadOrder;
+  }
+  idxTrack = assTrack; idxEvs = assTrack->events; idxN = n;
+  idxMut = __atomic_load_n(&assTrackMut, __ATOMIC_ACQUIRE);
+  return 1;
+}
+/* INCREMENTAL UPDATE (.tpk, 01/12/2026; owner log 2: the Fate OP's
+ * scan went 7.6 -> 17.8 ms per frame as mkvass brought in 75 k events, 20-24
+ * full rebuilds per 10 s). Every change of the track keeps the events that
+ * stay in their relative order (a prune compacts, a batch or a pruned line
+ * coming back is appended), so: match the survivors in one pass, carry their
+ * lengths and their sorted order, sort only the new events and merge. No
+ * hashing, no strlen of old events. 0 = do the full rebuild. */
+static int ass_idx_incremental(int n) {
+  const ASS_Event *ev = assTrack->events;
+  int oldN = idxN, i, j = 0, k, w = 0, nNovos = 0, sobrevive = 1, a, b;
+  if (oldN <= 0 || idxTrack != assTrack || !idxTxtA || idxACap < oldN) return 0;
+  if (!ass_idx_cresce(&idxMapaV, &idxMapaVCap, oldN + 1) || !ass_idx_cresce(&idxNovos, &idxNovosCap, n + 1) ||
+      !ass_idx_cresce(&idxTmp, &idxTmpCap, n + 1)) return 0;
+  for (k = 0; k < oldN; k++) idxMapaV[k] = -1;
+  /* Survivors first, in their old order; the first event that is not one
+   * starts the appended tail (everything after it is new). */
+  for (i = 0; i < n; i++) {
+    const ASS_Event *e = &ev[i];
+    if (sobrevive) {
+      int jj = j;
+      while (jj < oldN && !(idxTxtA[jj] == e->Text && idxStA[jj] == e->Start && idxRoA[jj] == e->ReadOrder)) jj++;
+      if (jj < oldN) {
+        idxMapaV[jj] = i;
+        idxLen[i] = idxLen[jj];   // i <= jj: a compaction only moves down
+        j = jj + 1;
+        continue;
+      }
+      sobrevive = 0;
+    }
+    idxNovos[nNovos++] = i;
+  }
+  if (nNovos > n / 2 + 256) return 0;   // mostly new: the full rebuild is as cheap
+  for (k = 0; k < nNovos; k++) {
+    const ASS_Event *e = &ev[idxNovos[k]];
+    idxLen[idxNovos[k]] = e->Text ? (int)strlen(e->Text) : 0;
+  }
+  /* Survivors keep their sorted order under the new positions (the mapping
+   * only moves them down and keeps their order, so ties stay by position). */
+  for (k = 0; k < oldN; k++) { int m = idxMapaV[idxOrd[k]]; if (m >= 0) idxOrd[w++] = m; }
+  idxCmpEv = ev;
+  if (nNovos > 1) qsort(idxNovos, (size_t)nNovos, sizeof *idxNovos, ass_idx_cmp);
+  /* Merge the two sorted lists into idxTmp, back into idxOrd. */
+  a = 0; b = 0; k = 0;
+  while (a < w && b < nNovos) {
+    const ASS_Event *x = &ev[idxOrd[a]], *y = &ev[idxNovos[b]];
+    if (x->Start < y->Start || (x->Start == y->Start && idxOrd[a] < idxNovos[b])) idxTmp[k++] = idxOrd[a++];
+    else idxTmp[k++] = idxNovos[b++];
+  }
+  while (a < w) idxTmp[k++] = idxOrd[a++];
+  while (b < nNovos) idxTmp[k++] = idxNovos[b++];
+  if (k != n) return 0;   // the track changed some other way: full rebuild
+  memcpy(idxOrd, idxTmp, (size_t)n * sizeof *idxOrd);
+  if (!ass_idx_fechar(n)) return 0;
+  idxIncrementais++;
+  return 1;
+}
 /* 1 = the index matches assTrack. 0 = no memory: callers fall back to a walk. */
 static int ass_idx_garantir(void) {
   int n, i, mc;
@@ -1529,15 +2071,16 @@ static int ass_idx_garantir(void) {
   n = assTrack->n_events;
   if (idxTrack == assTrack && idxEvs == assTrack->events && idxN == n &&
       idxMut == __atomic_load_n(&assTrackMut, __ATOMIC_ACQUIRE)) return 1;
-  idxN = -1;
   if (!ass_idx_cresce(&idxOrd, &idxCap, n + 1) || !ass_idx_cresce(&idxLen, &idxLenCap, n + 1) ||
-      !ass_idx_cresce(&idxLongo, &idxLongoCap, n + 1)) return 0;
+      !ass_idx_cresce(&idxLongo, &idxLongoCap, n + 1)) { idxN = -1; return 0; }
   { long long *a = (long long *)realloc(idxIni, (size_t)(n + 1) * sizeof *a);
-    if (!a) return 0;
+    if (!a) { idxN = -1; return 0; }
     idxIni = a;
     a = (long long *)realloc(idxPre, (size_t)(n + 2) * sizeof *a);
-    if (!a) return 0;
+    if (!a) { idxN = -1; return 0; }
     idxPre = a; }
+  if (ASS_NOVO && ass_idx_incremental(n)) return 1;
+  idxN = -1;
   /* Lengths: reuse the previous rebuild's (same Text pointer, Start and
    * ReadOrder), strlen only what is new. */
   for (mc = 1024; mc < 2 * n + 2; mc *= 2) {}
@@ -1559,25 +2102,16 @@ static int ass_idx_garantir(void) {
     novo[h].txt = e->Text; novo[h].ini = e->Start; novo[h].ro = e->ReadOrder; novo[h].len = len;
   }
   free(idxMapa); idxMapa = novo; idxMapaCap = mc;
-  idxLongoN = 0; idxCurtoMax = 0;
-  for (i = 0; i < n; i++) {
-    const ASS_Event *e = &assTrack->events[i];
-    idxOrd[i] = i;
-    if (e->Duration > ASS_IDX_CURTO) idxLongo[idxLongoN++] = i;
-    else if (e->Duration > idxCurtoMax) idxCurtoMax = e->Duration;
-  }
+  for (i = 0; i < n; i++) idxOrd[i] = i;
   idxCmpEv = assTrack->events;
   /* Owner 22/11/2026 (log 1): rebuilds after a seek cost 12-18 ms per frame.
    * The track is a few runs already in Start order (each mkvass batch is), so
    * a natural merge sort (runs merged pairwise) replaces qsort. */
   if (!ass_idx_ordenar_runs(n)) qsort(idxOrd, (size_t)n, sizeof *idxOrd, ass_idx_cmp);
-  idxPre[0] = 0;
-  for (i = 0; i < n; i++) {
-    idxIni[i] = assTrack->events[idxOrd[i]].Start;
-    idxPre[i + 1] = idxPre[i] + idxLen[idxOrd[i]];
-  }
-  idxTrack = assTrack; idxEvs = assTrack->events; idxN = n;
-  idxMut = __atomic_load_n(&assTrackMut, __ATOMIC_ACQUIRE);
+  /* The incremental update can't follow a rebuild that had no room for the
+   * positions: the next change rebuilds in full (idxACap stays 0). */
+  if (!ass_idx_fechar(n)) { idxTrack = assTrack; idxEvs = assTrack->events; idxN = n;
+                            idxMut = __atomic_load_n(&assTrackMut, __ATOMIC_ACQUIRE); }
   idxReconstrucoes++;
   return 1;
 }
@@ -1598,8 +2132,98 @@ static long long ass_idx_prox(long long t) {
   return i < idxN ? idxIni[i] : LLONG_MAX;
 }
 static int ass_int_cmp(const void *a, const void *b) { int x = *(const int *)a, y = *(const int *)b; return x - y; }
-/* Events with Start <= ate and End > t, in track order (as the old walk). */
+/* KEEP THE LINE SET BETWEEN FRAMES (02/12/2026). Fate OP on the S95C: `scan`
+ * 4.6-6.3 ms a frame (log 7), two walks of every line starting in t-2 s..t+1 s
+ * plus a qsort each, every frame. Each caller (window width ate - t) keeps
+ * its last list; while the track and the index are unchanged and time moves
+ * forward a little, the next list is the last one minus the lines that ended
+ * plus the lines that started since (merged in track order). Any change of
+ * the track (an embedded batch, a prune) or a jump: the full walk. */
+#define ASS_CAND_SLOTS 2
+static struct {
+  int *v; int n, cap;
+  long long t, ate, largura;
+  const ASS_Track *trk; const ASS_Event *evs; int idxN; unsigned mut; int valido;
+} assCand[ASS_CAND_SLOTS];
+static long candIncr, candCheio;   /* [ass] cost line */
+static int ass_idx_candidatos_cheio(long long t, long long ate, const int **out);
 static int ass_idx_candidatos(long long t, long long ate, const int **out) {
+  int s, i, nVelho, nNovo = 0, a, b, k = 0, *novo;
+  const ASS_Event *ev = assTrack->events;
+  unsigned mut = __atomic_load_n(&assTrackMut, __ATOMIC_ACQUIRE);
+  for (s = 0; s < ASS_CAND_SLOTS; s++)
+    if (assCand[s].valido && assCand[s].largura == ate - t) break;
+  if (s == ASS_CAND_SLOTS) {   /* a new width: the slot used least recently (here: the first free or 1) */
+    for (s = 0; s < ASS_CAND_SLOTS && assCand[s].valido; s++) {}
+    if (s == ASS_CAND_SLOTS) s = ASS_CAND_SLOTS - 1;
+  }
+  if (!(assCand[s].valido && assCand[s].largura == ate - t && assCand[s].trk == assTrack &&
+        assCand[s].evs == ev && assCand[s].idxN == idxN && assCand[s].mut == mut &&
+        t >= assCand[s].t && ate >= assCand[s].ate && t - assCand[s].t <= 2000)) {
+    int n = ass_idx_candidatos_cheio(t, ate, out);
+    if (n < 0) { assCand[s].valido = 0; return n; }
+    if (n > assCand[s].cap) {
+      int *nv = (int *)realloc(assCand[s].v, (size_t)(n + 64) * sizeof *nv);
+      if (!nv) { assCand[s].valido = 0; return n; }
+      assCand[s].v = nv; assCand[s].cap = n + 64;
+    }
+    memcpy(assCand[s].v, *out, (size_t)n * sizeof *assCand[s].v);
+    assCand[s].n = n; assCand[s].t = t; assCand[s].ate = ate; assCand[s].largura = ate - t;
+    assCand[s].trk = assTrack; assCand[s].evs = ev; assCand[s].idxN = idxN; assCand[s].mut = mut;
+    assCand[s].valido = 1;
+    candCheio++;
+    return n;
+  }
+  /* Lines that started in (old ate, ate], sorted, then merged with the old list minus the ended ones. */
+  a = ass_idx_lb(assCand[s].ate + 1);
+  b = ass_idx_lb(ate + 1);
+  if (b < a) b = a;
+  if (!ass_idx_cresce(&idxCand, &idxCandCap, (b - a) + idxLongoN + assCand[s].n + 1)) { assCand[s].valido = 0; *out = NULL; return -1; }
+  novo = idxCand + assCand[s].n;   /* the new ones go after room for the merge */
+  for (i = a; i < b; i++) {
+    const ASS_Event *e = &ev[idxOrd[i]];
+    if (e->Duration > ASS_IDX_CURTO) continue;
+    if (e->Start + e->Duration > t) novo[nNovo++] = idxOrd[i];
+  }
+  for (i = 0; i < idxLongoN; i++) {
+    const ASS_Event *e = &ev[idxLongo[i]];
+    if (e->Start > assCand[s].ate && e->Start <= ate && e->Start + e->Duration > t) novo[nNovo++] = idxLongo[i];
+  }
+  if (nNovo > 1) qsort(novo, (size_t)nNovo, sizeof *novo, ass_int_cmp);
+  nVelho = 0;
+  for (i = 0; i < assCand[s].n; i++) {   /* the old list, ended lines out (in place, in order) */
+    const ASS_Event *e = &ev[assCand[s].v[i]];
+    if (e->Start + e->Duration > t) assCand[s].v[nVelho++] = assCand[s].v[i];
+  }
+  { int x = 0, y = 0;   /* merge into idxCand: the new ones sit after the old count, never overrun */
+    int *dst = idxCand;
+    int *tmp = assCand[s].v;
+    if (nVelho + nNovo > assCand[s].cap) {
+      int *nv = (int *)realloc(assCand[s].v, (size_t)(nVelho + nNovo + 64) * sizeof *nv);
+      if (!nv) { assCand[s].valido = 0; *out = NULL; return -1; }
+      assCand[s].v = tmp = nv; assCand[s].cap = nVelho + nNovo + 64;
+    }
+    /* novo lives at idxCand + old n >= nVelho: writing dst[k] with k < x + y never reaches novo[y]
+     * while k <= nVelho + y - 1 < old n + y. */
+    while (x < nVelho || y < nNovo) {
+      int v = (y >= nNovo || (x < nVelho && tmp[x] < novo[y])) ? tmp[x++] : novo[y++];
+      dst[k++] = v;
+    }
+    memcpy(assCand[s].v, dst, (size_t)k * sizeof *dst); }
+  assCand[s].n = k; assCand[s].t = t; assCand[s].ate = ate;
+  candIncr++;
+#ifdef ASS_CAND_VERIFY   /* PC harness: the carried list == the full walk */
+  { const int *f = NULL; int nf = ass_idx_candidatos_cheio(t, ate, &f);
+    if (nf != k || memcmp(f, assCand[s].v, (size_t)k * sizeof *f)) {
+      static long ruins; if (ruins++ < 5) printf("[ass] CAND MISMATCH t=%lld ate=%lld carried %d full %d\n", t, ate, k, nf);
+    }
+    memcpy(idxCand, assCand[s].v, (size_t)k * sizeof *idxCand); }
+#endif
+  *out = idxCand;
+  return k;
+}
+/* Events with Start <= ate and End > t, in track order (as the old walk). */
+static int ass_idx_candidatos_cheio(long long t, long long ate, const int **out) {
   int i, n = 0, a, b;
   const ASS_Event *ev = assTrack->events;
   a = ass_idx_lb(t - idxCurtoMax);
@@ -1639,6 +2263,12 @@ static void ass_b_criar_locked(void) {
                             (assperf_get(AP_ASSOPAC) * 255 + 50) / 100);
 #endif
   ass_nv_set_split(assRendererB, 2, 1);
+#ifdef ASS_NV_API_OUTLINE_LOD
+  ass_nv_set_outline_lod(assRendererB, ass_lod_tol());
+#endif
+#ifdef ASS_NV_API_EDGES
+  ass_nv_set_edges(assRendererB, ASS_NOVO);
+#endif
   layBW = layBH = 0;
   printf("[ass] custom auto: second renderer (soft pass) created\n");
   fflush(stdout);
@@ -1683,6 +2313,10 @@ static void ass_rigid_free_ctx_locked(void) {
    * Only the slots in use: past n_events the array is uninitialised. */
   for (i = 0; i < n; i++) free(assRigidCtx.snapEvents[i].render_priv);
   free(assRigidCtx.snapEvents); assRigidCtx.snapEvents = NULL; assRigidCtx.snapCap = 0;
+  for (i = 0; i < snapAntCap; i++) free(snapAnt[i].render_priv);   /* NULL or owned */
+  free(snapAnt); snapAnt = NULL; snapAntN = snapAntCap = 0; snapAntOk = 0;
+  free(snapInf); free(snapInfAnt); snapInf = snapInfAnt = NULL; snapInfCap = snapInfAntCap = 0;
+  free(snapHash); snapHash = NULL; snapHashCap = 0;
   free(assRigidCtx.rigidEvent.render_priv);
   assRigidCtx.rigidEvent.render_priv = NULL;
   if (assRigidCtx.snapTrack) {
@@ -1959,6 +2593,58 @@ achou:
   return 1;
 }
 
+/* Kept-lines helpers (see snapAnt). */
+static int snap_mesmo(const ASS_Event *a, const ASS_Event *b) {
+  return a->Text == b->Text && a->Start == b->Start && a->Duration == b->Duration &&
+         a->ReadOrder == b->ReadOrder && a->Layer == b->Layer && a->Style == b->Style &&
+         a->MarginL == b->MarginL && a->MarginR == b->MarginR && a->MarginV == b->MarginV &&
+         a->Effect == b->Effect && a->Name == b->Name
+#ifdef ASS_NV_API
+         && a->nv_sign == b->nv_sign
+#endif
+         ;
+}
+static unsigned snap_h(int idx) { return ((unsigned)idx * 2654435761u) >> 7; }
+static int snap_ant_achar(int idx) {
+  unsigned h;
+  if (!snapAntOk || !snapHashCap) return -1;
+  for (h = snap_h(idx) & (unsigned)(snapHashCap - 1); snapHash[h] >= 0; h = (h + 1) & (unsigned)(snapHashCap - 1))
+    if (snapHash[h] < snapAntN && snapInfAnt[snapHash[h]].idx == idx) return snapHash[h];
+  return -1;
+}
+/* snapInf holds at least `n` slots. */
+static int snap_inf_garantir(int n) {
+  if (n <= snapInfCap) return 1;
+  { int nc = snapInfCap ? snapInfCap : 256;
+    AssSnapInfo *ni;
+    while (nc < n) nc *= 2;
+    ni = (AssSnapInfo *)realloc(snapInf, (size_t)nc * sizeof *ni);
+    if (!ni) return 0;
+    snapInf = ni; snapInfCap = nc; }
+  return 1;
+}
+/* End of a kept-lines build: what the last snapshot still owns goes, and the
+ * one just built (slots 0..n-1) becomes findable by track index. */
+static void snap_parcial_fim(int n, unsigned generation, int ok) {
+  int i, hc;
+  for (i = 0; i < snapAntCap; i++) { free(snapAnt[i].render_priv); snapAnt[i].render_priv = NULL; }
+  snapAntOk = 0;
+  if (!ok) return;
+  for (hc = 64; hc < 2 * n + 2; hc *= 2) {}
+  if (hc != snapHashCap) {
+    int *nh = (int *)realloc(snapHash, (size_t)hc * sizeof *nh);
+    if (!nh) return;
+    snapHash = nh; snapHashCap = hc;
+  }
+  for (i = 0; i < snapHashCap; i++) snapHash[i] = -1;
+  for (i = 0; i < n; i++) {
+    unsigned h = snap_h(snapInf[i].idx) & (unsigned)(snapHashCap - 1);
+    while (snapHash[h] >= 0) h = (h + 1) & (unsigned)(snapHashCap - 1);
+    snapHash[h] = i;
+  }
+  snapAntOk = 1; snapAntGen = generation; snapAntStyleVer = assTrackStyleVer;
+}
+
 static int ass_snap_build_locked(AssRigidCtx *w, unsigned generation, long long t,
                                  int lw, int lh, int lwB, int lhB, int vw, int vh,
                                  int dividir, double esc,
@@ -1966,9 +2652,11 @@ static int ass_snap_build_locked(AssRigidCtx *w, unsigned generation, long long 
                                  int *nIni, long *chars, int *nIniC, long *charsC,
                                  long long *inicioMax) {
   int i, activeN = 0, anima = 0;
+  int parcial = ASS_NOVO;   /* kept lines: fixed On since log 13 (scan-snap ~3 -> ~1.5 ms in Fate) */
   *validoDe = t; *validoAte = LLONG_MAX; *prox = LLONG_MAX;
   *nIni = *nIniC = 0; *chars = *charsC = 0; *inicioMax = -1;
   w->hitN = 0; w->missN = 0;
+  if (!parcial) snapAntOk = 0;
   if (!assTrack || !w->snapTrack || !w->rigidTrack) return 0;
   if (w->snapGen != generation || w->snapStyleVer != assTrackStyleVer ||
       w->snapTrack->n_styles != assTrack->n_styles) {
@@ -1976,6 +2664,18 @@ static int ass_snap_build_locked(AssRigidCtx *w, unsigned generation, long long 
     if (!ass_track_copy_header_locked(w->rigidTrack, assTrack)) return 0;
     w->snapGen = generation;
     w->snapStyleVer = assTrackStyleVer;
+  }
+  if (parcial) {   /* the last snapshot becomes snapAnt; build into the other buffer */
+    ASS_Event *tb = snapAnt; int tc = snapAntCap;
+    AssSnapInfo *ti = snapInfAnt; int tic = snapInfAntCap;
+    if (snapAntGen != generation || snapAntStyleVer != assTrackStyleVer) snapAntOk = 0;
+    snapAnt = w->snapEvents; snapAntCap = w->snapCap;
+    snapAntN = w->snapTrack->events == w->snapEvents ? w->snapTrack->n_events : 0;
+    if (snapAntN > snapAntCap) snapAntN = snapAntCap;
+    w->snapEvents = tb; w->snapCap = tc;
+    snapInfAnt = snapInf; snapInfAntCap = snapInfCap;
+    snapInf = ti; snapInfCap = tic;
+    w->snapTrack->events = w->snapEvents; w->snapTrack->n_events = 0; w->snapTrack->max_events = w->snapCap;
   }
   /* The time index (22/11/2026): only the active events and the forecast
    * window, not the whole track. Without memory for it: the old full walk. */
@@ -2005,14 +2705,39 @@ static int ass_snap_build_locked(AssRigidCtx *w, unsigned generation, long long 
       if (ini < *validoAte) *validoAte = ini;
     } else if (fimE > t) {
       uint64_t rSig = 0;
-      int rMode = 0;
+      int rMode = 0, an = 2, rigido = 0;
       double rPx = 0.0, rPy = 0.0;
       if (fimE < *validoAte) *validoAte = fimE;
-      if (!anima && ass_evento_anima(ev)) anima = 1;
       if (ini > *inicioMax) *inicioMax = ini;
+      if (parcial) {   /* the same line in the last snapshot, taken as it was: keep it */
+        int p = snap_ant_achar(i);
+        if (p >= 0 && !snapInfAnt[p].rigido && snap_mesmo(&snapAnt[p], ev)) {
+          if (!anima) {
+            if (snapInfAnt[p].anima == 2) snapInfAnt[p].anima = (unsigned char)ass_evento_anima(ev);
+            if (snapInfAnt[p].anima) anima = 1;
+          }
+          if (activeN >= w->snapCap) {
+            int nc = w->snapCap ? w->snapCap * 2 : 256;
+            ASS_Event *ne = (ASS_Event *)realloc(w->snapEvents, (size_t)nc * sizeof *ne);
+            if (!ne) goto falhou;
+            memset(ne + w->snapCap, 0, (size_t)(nc - w->snapCap) * sizeof *ne);
+            w->snapEvents = ne; w->snapCap = nc;
+          }
+          if (!snap_inf_garantir(activeN + 1)) goto falhou;
+          free(w->snapEvents[activeN].render_priv);
+          w->snapEvents[activeN] = snapAnt[p];        /* its render_priv moves with it */
+          snapAnt[p].render_priv = NULL;
+          snapInf[activeN] = snapInfAnt[p];
+          activeN++; snapGuardadas++;
+          continue;
+        }
+      }
+      if (!anima) { an = ass_evento_anima(ev); if (an) anima = 1; }
+      if (ASS_NOVO && w->hitN >= ASS_RIGID_FRAME_MAX && !ASS_EV_DIALOGO_CONHECIDO(ev)) rigido = 1;
       if (ASS_NOVO && w->hitN < ASS_RIGID_FRAME_MAX && !ASS_EV_DIALOGO_CONHECIDO(ev) &&
           ass_rigid_parse(ev, t, assTrack->PlayResX, assTrack->PlayResY,
                           &rSig, &rPx, &rPy, &rMode)) {
+        rigido = 1;
         if (ass_rigid_has(rSig, generation, assTrackStyleVer, lw, lh, lwB, lhB, vw, vh, dividir, esc)) {
           AssRigidHit *hit = &w->hits[w->hitN++];
           hit->sig = rSig; hit->px = rPx; hit->py = rPy;
@@ -2033,10 +2758,15 @@ static int ass_snap_build_locked(AssRigidCtx *w, unsigned generation, long long 
       if (activeN >= w->snapCap) {
         int nc = w->snapCap ? w->snapCap * 2 : 256;
         ASS_Event *ne = (ASS_Event *)realloc(w->snapEvents, (size_t)nc * sizeof *ne);
-        if (!ne) return 0;
+        if (!ne) goto falhou;
         /* The new tail must start zeroed: the release path walks these. */
         memset(ne + w->snapCap, 0, (size_t)(nc - w->snapCap) * sizeof *ne);
         w->snapEvents = ne; w->snapCap = nc;
+      }
+      if (parcial) {
+        if (!snap_inf_garantir(activeN + 1)) goto falhou;
+        snapInf[activeN].idx = i; snapInf[activeN].anima = (unsigned char)an; snapInf[activeN].rigido = (unsigned char)rigido;
+        snapNovas++; if (rigido) snapRigidos++;
       }
       /* libass reuses render_priv only while render_id matches, and that id is
        * per renderer, so a slot reused for a different event would keep the
@@ -2054,7 +2784,14 @@ static int ass_snap_build_locked(AssRigidCtx *w, unsigned generation, long long 
   w->snapTrack->events = w->snapEvents;
   w->snapTrack->n_events = activeN;
   w->snapTrack->max_events = w->snapCap;
+  if (parcial) snap_parcial_fim(activeN, generation, 1);
   return 1;
+falhou:
+  w->snapTrack->events = w->snapEvents;
+  w->snapTrack->n_events = activeN;
+  w->snapTrack->max_events = w->snapCap;
+  if (parcial) snap_parcial_fim(activeN, generation, 0);
+  return 0;
 }
 
 static void ass_rigid_render_misses(AssRigidCtx *w, unsigned generation,
@@ -2179,6 +2916,7 @@ static int ass_frame_merge_rigid(AssRigidCtx *w, unsigned generation,
                    : ass_frame_copiar(headA, dst, ASS_NOVO);
   }
   ass_frame_liberar(dst);
+  ass_reuso_comecar();
   for (cur = headA; cur; cur = cur->next) if (cur->w > 0 && cur->h > 0 && cur->bitmap) count++;
   for (cur = headB; cur; cur = cur->next) if (cur->w > 0 && cur->h > 0 && cur->bitmap) count++;
   pthread_mutex_lock(&assRigidTrava);
@@ -2240,19 +2978,15 @@ static int ass_frame_merge_rigid(AssRigidCtx *w, unsigned generation,
       if (totalBytes + sz > 32u * 1024u * 1024u) {
         free(items); pthread_mutex_unlock(&assRigidTrava); ass_frame_liberar(dst); return 0;
       }
-      out->bitmap = (unsigned char *)malloc(sz);
-      if (!out->bitmap) {
+      if (!ass_img_encher(out, im, 0)) {
         free(items); pthread_mutex_unlock(&assRigidTrava); ass_frame_liberar(dst); return 0;
       }
-      { int y;
-        for (y = 0; y < im->h; y++)
-          memcpy(out->bitmap + (size_t)y * (size_t)im->w,
-                 im->bitmap + (size_t)y * (size_t)im->stride, (size_t)im->w); }
       out->w = im->w; out->h = im->h; out->stride = im->w;
       out->x = im->dst_x; out->y = im->dst_y;
       out->subX = 0.0f; out->subY = 0.0f;
       out->color = im->color; out->type = im->type; out->esc = items[i].esc;
-      out->chave = 0;   /* after the flatten decision: ass_frame_chaves (22/11/2026) */
+      /* after the flatten decision: ass_frame_chaves (22/11/2026); a shared
+       * buffer may already carry it (ass_img_encher) */
       totalBytes += sz;
     } else {
       const AssRigidImg *rim = items[i].rim;
@@ -2260,11 +2994,18 @@ static int ass_frame_merge_rigid(AssRigidCtx *w, unsigned generation,
       if (totalBytes + sz > 32u * 1024u * 1024u) {
         free(items); pthread_mutex_unlock(&assRigidTrava); ass_frame_liberar(dst); return 0;
       }
-      out->bitmap = (unsigned char *)malloc(sz);
-      if (!out->bitmap) {
-        free(items); pthread_mutex_unlock(&assRigidTrava); ass_frame_liberar(dst); return 0;
+      if (ASS_NOVO) {
+        /* A rigid hit is the cached picture moved: share it (the entry's
+         * buffer outlives its eviction while a frame holds it). */
+        out->bitmap = ass_buf_ref(rim->bitmap); out->compart = 1;
+        reusoRigid++; reusoBytesPoupados += (double)sz;
+      } else {
+        out->bitmap = (unsigned char *)malloc(sz);
+        if (!out->bitmap) {
+          free(items); pthread_mutex_unlock(&assRigidTrava); ass_frame_liberar(dst); return 0;
+        }
+        memcpy(out->bitmap, rim->bitmap, sz);
       }
-      memcpy(out->bitmap, rim->bitmap, sz);
       out->w = rim->w; out->h = rim->h; out->stride = rim->w;
       { int ix = (int)llround(items[i].dx), iy = (int)llround(items[i].dy);
         out->x = rim->x + ix;
@@ -2279,6 +3020,7 @@ static int ass_frame_merge_rigid(AssRigidCtx *w, unsigned generation,
   dst->bytes = totalBytes;
   free(items);
   pthread_mutex_unlock(&assRigidTrava);
+  ass_reuso_virar();
   return 1;
 }
 
@@ -2481,6 +3223,7 @@ static unsigned char *ass_flat_compor(const AssCpuFrame *f, const int *idx, int 
  * busy scenes (Kaguya ED: 12-57 images) never reach it, so their per-image
  * path is unchanged. */
 static long assSobreQuadros, assSobreImgsSoma, assSobreImgsMax;   // [ass] cost (under assFilaTrava when read)
+static int assAtAtivo;   // __atomic: the GL thread draws from the texture atlas: no flatten
 static long assTcFora;   // images left out: every texture slot was drawn in the last frames (GL thread, __atomic)
 static int ass_frame_flatten(AssCpuFrame *f, int frameW, int frameH, int corAtiva) {
   int i, minX, minY, maxX, maxY, outW, outH, sobrecarga;
@@ -2489,6 +3232,9 @@ static int ass_frame_flatten(AssCpuFrame *f, int frameW, int frameH, int corAtiv
   float escF;
   AssCpuImage plano;
   if (!f || f->count <= 16 || !f->images || frameW <= 0 || frameH <= 0) return 0;
+  /* Texture atlas on: many images cost the GL thread a few calls,
+   * so the frame stays per image (Fate OP: 6-10 ms a frame here). */
+  if (__atomic_load_n(&assAtAtivo, __ATOMIC_ACQUIRE)) return 0;
   sobrecarga = f->count > ASS_FLAT_SOBRECARGA;
   escF = f->esc > 0.01f ? f->esc : 1.0f;
   minX = frameW; minY = frameH; maxX = 0; maxY = 0;
@@ -2536,7 +3282,7 @@ static int ass_frame_flatten(AssCpuFrame *f, int frameW, int frameH, int corAtiv
     free(idx);
     if (!plano.bitmap) return 0;
     plano.stride = plano.w * 4; plano.rgba = 1; }
-  for (i = 0; i < f->count; i++) free(f->images[i].bitmap);
+  for (i = 0; i < f->count; i++) ass_img_soltar(&f->images[i]);
   f->images[0] = plano; f->count = 1; f->bytes = (size_t)plano.w * (size_t)plano.h * 4u;
   { AssCpuImage *novo = (AssCpuImage *)realloc(f->images, sizeof *novo);
     if (novo) f->images = novo; }
@@ -2550,8 +3296,11 @@ static void ass_frame_chaves(AssCpuFrame *f) {
   int i;
   for (i = 0; i < f->count; i++) {
     AssCpuImage *im = &f->images[i];
-    if (!im->chave && !im->rgba && im->bitmap && im->w > 0 && im->h > 0)
+    if (!im->chave && !im->rgba && im->bitmap && im->w > 0 && im->h > 0) {
       im->chave = ass_chave_bitmap(im->bitmap, im->w, im->h, 0u);
+      /* A shared buffer keeps it: the next frame that reuses it skips the hash. */
+      if (im->compart) ass_buf_chave_definir(im->bitmap, im->chave);
+    }
   }
 }
 #endif
@@ -2560,8 +3309,9 @@ static void ass_frame_chaves(AssCpuFrame *f) {
  * worker, so the next log shows where the time goes (scan of the event list,
  * libass pass A / B, rigid misses, copy/merge, flatten, texture keys). Under
  * assFilaTrava. */
-enum { CU_SCAN, CU_A, CU_B, CU_MISS, CU_COPIA, CU_FLAT, CU_CHAVE, CU_N };
-static const char *const cuNome[CU_N] = { "scan", "libassA", "libassB", "misses", "copy", "flat", "keys" };
+enum { CU_SCAN, CU_A, CU_B, CU_MISS, CU_COPIA, CU_FLAT, CU_CHAVE, CU_SINAIS, CU_SNAP, CU_N };
+/* scan = forecast + signs + snapshot; scan-signs and scan-snap are its parts (log 9: Fate scan 6-8 ms on the S95C). */
+static const char *const cuNome[CU_N] = { "scan", "libassA", "libassB", "misses", "copy", "flat", "keys", "scan-signs", "scan-snap" };   /* no "x:" names: logrede.c masks "word:...=" as a URL scheme */
 static double cuSoma[CU_N], cuMax[CU_N];
 static long cuQuadros, cuEventos, cuAtivos;
 static double ass_ms_desde(const struct timespec *t0) {
@@ -2722,7 +3472,20 @@ static void *ass_worker_loop(void *unused) {
       /* Salto: o quadro de agora primeiro. Documento novo (lote do mkvass): do
        * PROXIMO quadro, o de agora ja esta na tela. */
       else if (!continua) prox = agoraUi;
-      else if (assPedidoForcado) prox = ass_grade_seguinte(agoraUi);
+      else if (assPedidoForcado) {
+        prox = ass_grade_seguinte(agoraUi);
+        /* A batch of embedded lines (owner 02/12/2026: embedded subtitles
+         * dropped frames on every new packet, external ones did not): the
+         * frames queued before its first new line stay; the sequence goes
+         * on from the earlier of that line and where it was, never before
+         * the screen. Queued frames from that line on stay until their redone
+         * ones replace them (same instant, ass_fila_publicar_locked): no gap. */
+        if (assLoteDesde != LLONG_MAX && assLoteDesde != LLONG_MIN && assLoteEpoch == epoch) {
+          long long d = ass_grade_desde(assLoteDesde), cont = ass_grade_seguinte(assSeqUltMs);
+          long long de = d < cont ? d : cont;
+          if (de > prox) prox = de;
+        }
+      }
       else if (assSeqUltMs < alvo) {
         prox = ass_grade_seguinte(assSeqUltMs);
         /* Nada muda ate assValidoAte (Render only on changes): os quadros do
@@ -2735,6 +3498,7 @@ static void *ass_worker_loop(void *unused) {
       if (prox < alvo) { ms = (double)prox; seq = 1; }
     }
     serial = ++assSerial;   // cada quadro publicado e outro (as texturas sobem de novo)
+    if (assPedidoForcado) assLoteDesde = LLONG_MAX;   // used by this request (or not a batch)
     assPedidoForcado = 0;
     int baseW = layPedW, baseH = layPedH;
     ox = layPedX; oy = layPedY; lw = baseW; lh = baseH; k = layPedK;
@@ -2871,7 +3635,7 @@ static void *ass_worker_loop(void *unused) {
       }
       clock_gettime(CLOCK_MONOTONIC, &cuT);
       if (ass_estilo_autor_locked()) ass_marcar_sinais_locked(generation, t);
-      cu[CU_SCAN] += ass_ms_desde(&cuT);
+      { double d = ass_ms_desde(&cuT); cu[CU_SCAN] += d; cu[CU_SINAIS] = d; }
 #endif
       int useRigid = ASS_NOVO && !__atomic_load_n(&assTextoSimples, __ATOMIC_ACQUIRE);
       long long prox = LLONG_MAX, inicioMax = -1;
@@ -2882,7 +3646,7 @@ static void *ass_worker_loop(void *unused) {
         snapOk = ass_snap_build_locked(&assRigidCtx, generation, t, lw, lh, lwB, lhB, vw, vh, dividir, esc,
                                        &validoDe, &validoAte, &prox, &nIni, &chars, &nIniC, &charsC, &inicioMax);
       }
-      cu[CU_SCAN] += ass_ms_desde(&cuT);
+      { double d = ass_ms_desde(&cuT); cu[CU_SCAN] += d; cu[CU_SNAP] = d; }
       cuEv = assTrack->n_events; cuAt = assIdxAtivosUlt;
 #if ASS_NOVO
       /* Crash capture (owner 14/11): what libass is asked to draw, once per
@@ -3064,7 +3828,10 @@ static void *ass_worker_loop(void *unused) {
       { double puro = ass_ms_entre(&c0, &b), pico;   // render without the wait for the lock
         __atomic_load(&assRenderPico, &pico, __ATOMIC_RELAXED);
         pico = puro > pico ? puro : pico * 0.95;
-        __atomic_store(&assRenderPico, &pico, __ATOMIC_RELAXED); }
+        __atomic_store(&assRenderPico, &pico, __ATOMIC_RELAXED);
+        { double med; __atomic_load(&assRenderMedia, &med, __ATOMIC_RELAXED);
+          med = med > 0.0 ? med * 0.9 + puro * 0.1 : puro;
+          __atomic_store(&assRenderMedia, &med, __ATOMIC_RELAXED); } }
       assMed.renders++; assMed.renderSomaUs += us;
       if (divOk) {   /* Split frame: under assFilaTrava, like the log that reads it */
         assDiv.quadros++; assDiv.msA += msPassA; assDiv.msB += msPassB;
@@ -3348,6 +4115,7 @@ static int ass_flat_bucket(int v) {
 }
 
 static size_t ass_tc_tam(int w, int h) { return (size_t)w * (size_t)h; }
+static void ass_at_liberar(void);   /* the texture atlas, below */
 
 static void ass_tc_apagar(void) {
   int i;
@@ -3360,6 +4128,7 @@ static void ass_tc_apagar(void) {
   }
   assFlatCur = 0;
   assMainEnviado = 0;
+  ass_at_liberar();
 }
 
 static void ass_main_soltar(void) {
@@ -3455,6 +4224,415 @@ static void ass_cor_final(const AssCpuImage *im, int corAtiva, int cr, int cg, i
   *r = (float)v[0]; *g = (float)v[1]; *b = (float)v[2];
 }
 
+/* ===== SUBTITLE TEXTURE ATLAS (02/12/2026) =================================
+ * Apothecary S02E02 OP on the S95C: UI at 20-30 fps from the GL thread alone,
+ * 100-150 texture uploads (one per new image) and ~250 gfx_rect draws per new
+ * picture; Fate's OP: every frame over 300 images, flattened into one RGBA
+ * picture on the worker (6-10 ms a frame). Here every image goes into a few
+ * big alpha pages (shelf-packed, keyed by the texture key like ass_tc_obter)
+ * and a picture is drawn with one call per page (gfx_lote_*). The many new
+ * images of a frame go up as ONE band per page; a few go up one by one.
+ *
+ * Mali copies a texture that is written while a queued draw still reads it,
+ * so a page is only written when it was not drawn in the last ASS_TC_RECICLA
+ * GL frames (or was already written this frame); otherwise the images go to
+ * another page, a reset page or a new one. Each image keeps a 1 texel border
+ * copied from its own edge: linear filtering then reads what CLAMP_TO_EDGE
+ * read on its own texture, so the pixels are the per-image path's.
+ * Images wider than a page, RGBA (flattened) images and anything the atlas
+ * has no room for go through the old per-image textures (counted).
+ * On wherever GL has the batched draw (fixed since log 9, 02/12/2026); else
+ * the old per-image path with the worker's flatten of overloaded frames. */
+#define ASS_AT_LADO 1024
+#define ASS_AT_PAGINAS 16             /* 16 x 1 MB at most */
+#define ASS_AT_SOLO 6                 /* up to this many new images: one upload each */
+typedef struct { int y, h, x; } AssAtPrat;   /* a shelf: its rows, height, next free column */
+typedef struct {
+  GLuint tex;
+  unsigned ger;          /* bumped on reset: entries of an older generation are gone */
+  unsigned desenho;      /* assGlQuadro of the last draw that used it */
+  unsigned escrita;      /* assGlQuadro of the last write */
+  unsigned fixa;         /* assGlQuadro of the last frame that found an image in it */
+  int topo;              /* first row no shelf has */
+  AssAtPrat *prat; int pratN, pratCap;
+} AssAtPag;
+typedef struct { unsigned long long chave; int w, h, x, y; short pag; unsigned ger; } AssAtEnt;
+static AssAtPag assAt[ASS_AT_PAGINAS];
+static int assAtN;                     /* pages created */
+static AssAtEnt *assAtTab; static int assAtCap, assAtUsadas;
+static int assAtLigado = -1;           /* GL thread: -1 = not decided yet */
+static unsigned char *assAtBuf; static size_t assAtBufCap;
+static unsigned assAtVersao = 1;
+/* Per image of assMain: its page (-1 = per-image texture or left out) and texture window. */
+static short *assMainPag; static float *assMainUv; static int assMainAtCap;
+static GfxLoteQuad *assMainQuad; static int assMainQuadCap;
+/* Draw runs of the picture: first image, quads, pages (ASS_AT_PAGINAS slots each). */
+static int *assRunImg, *assRunQ0, *assRunQn, *assRunNTex; static GLuint *assRunTex;
+/* [ass] 10s atlas (GL thread, __atomic where the report reads them) */
+static long atAcertos, atNovas, atBandas, atSolos, atFora, atResets, atGrandes, atChamadas, atSolto, atEsvaziadas;
+static int assAtEscrita = -1;          /* the page the last new images went to */
+static long long atBytes;
+static int atPicoPag;
+
+static unsigned ass_at_h(unsigned long long k, int w, int h) {
+  unsigned long long x = k ^ ((unsigned long long)(unsigned)w << 40) ^ ((unsigned long long)(unsigned)h << 20);
+  x ^= x >> 33; x *= 0xff51afd7ed558ccdULL; x ^= x >> 33;
+  return (unsigned)x;
+}
+static int ass_at_vivo(const AssAtEnt *e) {
+  return e->chave && e->pag >= 0 && e->pag < assAtN && assAt[e->pag].ger == e->ger;
+}
+static AssAtEnt *ass_at_achar(unsigned long long k, int w, int h) {
+  unsigned i;
+  if (!assAtCap) return NULL;
+  for (i = ass_at_h(k, w, h) & (unsigned)(assAtCap - 1); assAtTab[i].chave; i = (i + 1) & (unsigned)(assAtCap - 1)) {
+    AssAtEnt *e = &assAtTab[i];
+    if (e->chave == k && e->w == w && e->h == h && ass_at_vivo(e)) return e;
+  }
+  return NULL;
+}
+/* The table again with live entries only (pages reset leave dead ones). */
+static int ass_at_tabela(int precisa) {
+  int cap = 4096, i;
+  AssAtEnt *nt;
+  int vivas = 0;
+  for (i = 0; i < assAtCap; i++) if (ass_at_vivo(&assAtTab[i])) vivas++;
+  while (cap < (vivas + precisa) * 2) cap *= 2;
+  nt = (AssAtEnt *)calloc((size_t)cap, sizeof *nt);
+  if (!nt) return 0;
+  for (i = 0; i < assAtCap; i++) {
+    const AssAtEnt *e = &assAtTab[i];
+    unsigned j;
+    if (!ass_at_vivo(e)) continue;
+    for (j = ass_at_h(e->chave, e->w, e->h) & (unsigned)(cap - 1); nt[j].chave; j = (j + 1) & (unsigned)(cap - 1)) {}
+    nt[j] = *e;
+  }
+  free(assAtTab); assAtTab = nt; assAtCap = cap; assAtUsadas = vivas;
+  return 1;
+}
+static void ass_at_guardar(unsigned long long k, int w, int h, int pag, int x, int y) {
+  unsigned j;
+  if ((assAtUsadas + 1) * 2 > assAtCap && !ass_at_tabela(1)) return;
+  for (j = ass_at_h(k, w, h) & (unsigned)(assAtCap - 1); assAtTab[j].chave; j = (j + 1) & (unsigned)(assAtCap - 1)) {}
+  assAtTab[j].chave = k; assAtTab[j].w = w; assAtTab[j].h = h; assAtTab[j].x = x; assAtTab[j].y = y;
+  assAtTab[j].pag = (short)pag; assAtTab[j].ger = assAt[pag].ger;
+  assAtUsadas++;
+}
+static void ass_at_liberar(void) {
+  int i;
+  for (i = 0; i < assAtN; i++) {
+    if (assAt[i].tex) { gfx_tex_esquecer(assAt[i].tex); glDeleteTextures(1, &assAt[i].tex); }
+    free(assAt[i].prat);
+  }
+  memset(assAt, 0, sizeof assAt); assAtN = 0; assAtEscrita = -1;
+  free(assAtTab); assAtTab = NULL; assAtCap = assAtUsadas = 0;
+  free(assAtBuf); assAtBuf = NULL; assAtBufCap = 0;
+  assAtVersao++;
+}
+static int ass_at_alt(int h) {   /* shelf height for an image of h rows (+2 border) */
+  h += 2;
+  if (h <= 32) return (h + 3) & ~3;
+  if (h <= 128) return (h + 7) & ~7;
+  return (h + 15) & ~15;
+}
+/* May page p take writes now? Not drawn in the last frames, or already written this frame. */
+static int ass_at_gravavel(const AssAtPag *p) {
+  return p->escrita == assGlQuadro || assGlQuadro - p->desenho >= ASS_TC_RECICLA;
+}
+static int ass_at_nova_pagina(void) {
+  AssAtPag *p;
+  if (assAtN >= ASS_AT_PAGINAS) return -1;
+  p = &assAt[assAtN];
+  memset(p, 0, sizeof *p);
+  glGenTextures(1, &p->tex);
+  if (!p->tex) return -1;
+  glBindTexture(GL_TEXTURE_2D, p->tex);
+  glTexImage2D(GL_TEXTURE_2D, 0, GL_ALPHA, ASS_AT_LADO, ASS_AT_LADO, 0, GL_ALPHA, GL_UNSIGNED_BYTE, NULL);
+  glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
+  glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+  glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+  glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+  p->ger = 1; p->desenho = assGlQuadro - 1000u; p->escrita = p->fixa = assGlQuadro - 1000u;
+  if (++assAtN > atPicoPag) atPicoPag = assAtN;
+  return assAtN - 1;
+}
+/* A page to write `alt` rows into now (shelves of new images): one that can be
+ * written and has the room, else a reset one (the least recently drawn of
+ * those nobody drew lately and no image of this frame is in), else a new
+ * one; -1 when none (the images use the per-image path). */
+static int ass_at_pagina_livre(int alt, int ultima) {
+  int i, velha = -1;
+  if (ultima >= 0 && ultima < assAtN && ass_at_gravavel(&assAt[ultima]) && assAt[ultima].topo + alt <= ASS_AT_LADO) return ultima;
+  for (i = 0; i < assAtN; i++)
+    if (ass_at_gravavel(&assAt[i]) && assAt[i].topo + alt <= ASS_AT_LADO) return i;
+  for (i = 0; i < assAtN; i++) {
+    const AssAtPag *p = &assAt[i];
+    if (p->fixa == assGlQuadro || p->escrita == assGlQuadro || assGlQuadro - p->desenho < ASS_TC_RECICLA) continue;
+    if (velha < 0 || (int)(p->desenho - assAt[velha].desenho) < 0) velha = i;
+  }
+  /* A page nobody shows any more is reused before a new one is made (RAM). */
+  if (velha >= 0) {
+    AssAtPag *p = &assAt[velha];
+    p->ger++; p->topo = 0; p->pratN = 0;
+    atResets++;
+    return velha;
+  }
+  return ass_at_nova_pagina();
+}
+/* A page to be emptied: its images of this frame go up again elsewhere (they
+ * are counted as new), it is not drawn from now on, and once the GPU is done
+ * with it (ASS_TC_RECICLA frames) it takes writes again. */
+static void ass_at_esvaziar(AssAtPag *p) {
+  p->ger++; p->topo = 0; p->pratN = 0;
+  p->fixa = assGlQuadro - 1000u;
+  atEsvaziadas++;
+}
+static int ass_at_prateleira(AssAtPag *p, int alt) {
+  if (p->topo + alt > ASS_AT_LADO) return -1;
+  if (p->pratN == p->pratCap) {
+    int nc = p->pratCap ? p->pratCap * 2 : 32;
+    AssAtPrat *np = (AssAtPrat *)realloc(p->prat, (size_t)nc * sizeof *np);
+    if (!np) return -1;
+    p->prat = np; p->pratCap = nc;
+  }
+  p->prat[p->pratN].y = p->topo; p->prat[p->pratN].h = alt; p->prat[p->pratN].x = 0;
+  p->topo += alt;
+  return p->pratN++;
+}
+/* Image + its 1 texel edge copy into dst (row pitch `passo`) at its top-left border texel. */
+static void ass_at_copiar(unsigned char *dst, int passo, const AssCpuImage *im) {
+  int y;
+  for (y = -1; y <= im->h; y++) {
+    const unsigned char *s = im->bitmap + (size_t)(y < 0 ? 0 : y >= im->h ? im->h - 1 : y) * (size_t)im->w;
+    unsigned char *d = dst + (size_t)(y + 1) * (size_t)passo;
+    d[0] = s[0];
+    memcpy(d + 1, s, (size_t)im->w);
+    d[im->w + 1] = s[im->w - 1];
+  }
+}
+static unsigned char *ass_at_buf(size_t n) {
+  if (n > assAtBufCap) {
+    unsigned char *nb = (unsigned char *)realloc(assAtBuf, n);
+    if (!nb) return NULL;
+    assAtBuf = nb; assAtBufCap = n;
+  }
+  return assAtBuf;
+}
+static int ass_at_lado_ok(void) {
+  static int ok = -1;
+  if (ok < 0) { GLint m = 0; glGetIntegerv(GL_MAX_TEXTURE_SIZE, &m); ok = m >= ASS_AT_LADO; }
+  return ok;
+}
+/* The test programs stub gfx_* by hand (no gfx.c): these weak ones say "no
+ * batched draw" there, so the atlas stays off and they test the per-image
+ * path as before. The app links gfx.c's. */
+__attribute__((weak)) int gfx_lote_disponivel(void) { return 0; }
+__attribute__((weak)) int gfx_lote_carregar(const GfxLoteQuad *q, int n, unsigned versao) { (void)q; (void)n; (void)versao; return 0; }
+__attribute__((weak)) int gfx_lote_unidades(void) { return 1; }
+__attribute__((weak)) void gfx_lote_desenhar(const GLuint *tex, int nTex, int primeiro, int n) { (void)tex; (void)nTex; (void)primeiro; (void)n; }
+__attribute__((weak)) long gfx_lote_chamadas, gfx_lote_quads, gfx_lote_envios;
+static int assAtFalhou, assMainAtlas;
+/* The atlas, if this GL context can do it. Fio GL. */
+static int ass_at_usar(void) {
+  int quer;
+  if (!assAtFalhou && ASS_NOVO && !gfx_lote_disponivel()) {
+    assAtFalhou = 1;
+    printf("[ass] atlas off: the batched draw program did not link here\n");
+  }
+  quer = !assAtFalhou && ASS_NOVO && ass_at_lado_ok();
+  if (quer != assAtLigado) {
+    if (!quer && assAtLigado > 0) ass_at_liberar();
+    if (quer) {   /* the flattened pictures' RGBA ring (up to 3 x 8 MB at 1080p) is not needed any more */
+      int s, c;
+      for (s = 0; s < ASS_FLAT_RING; s++) for (c = 0; c < ASS_FLAT_CAMADAS; c++) {
+        if (assFlatTex[s][c]) { gfx_tex_esquecer(assFlatTex[s][c]); glDeleteTextures(1, &assFlatTex[s][c]); assFlatTex[s][c] = 0; }
+        assFlatW[s][c] = assFlatH[s][c] = 0;
+      }
+      assMainEnviado = 0;   /* a flattened picture on screen now goes up again */
+    }
+    assAtLigado = quer;
+    __atomic_store_n(&assAtAtivo, quer, __ATOMIC_RELEASE);
+    printf("[ass] atlas %s (pages of %dx%d, at most %d)\n", quer ? "on" : "off", ASS_AT_LADO, ASS_AT_LADO, ASS_AT_PAGINAS);
+  }
+  return quer;
+}
+static int ass_cmp_alt_desc(const void *a, const void *b) {
+  const int *x = (const int *)a, *y = (const int *)b;
+  return y[1] != x[1] ? y[1] - x[1] : x[0] - y[0];
+}
+/* Places the images of assMain in the atlas (uploads the new ones). Returns
+ * how many went per image (assMainPag -1). Fio GL. */
+static int ass_at_enviar(void) {
+  int i, n = assMain.count, nNovas = 0, fora = 0, ultima = assAtEscrita;
+  int *novas;
+  long vivo[ASS_AT_PAGINAS];
+  memset(vivo, 0, sizeof vivo);
+  if (n > assMainAtCap) {
+    short *np = (short *)realloc(assMainPag, (size_t)n * sizeof *np);
+    float *nu;
+    if (!np) return -1;
+    assMainPag = np;
+    nu = (float *)realloc(assMainUv, (size_t)n * 4u * sizeof *nu);
+    if (!nu) return -1;
+    assMainUv = nu; assMainAtCap = n;
+  }
+  novas = (int *)malloc((size_t)(n ? n : 1) * 2u * sizeof *novas);
+  if (!novas) return -1;
+  /* 1. What is already there: those pages stay this frame. */
+  for (i = 0; i < n; i++) {
+    AssCpuImage *im = &assMain.images[i];
+    AssAtEnt *e;
+    assMainPag[i] = -1;
+    if (im->rgba || !im->bitmap || im->w <= 0 || im->h <= 0) continue;
+    if (im->w + 2 > ASS_AT_LADO || ass_at_alt(im->h) > ASS_AT_LADO) { atGrandes++; continue; }
+    if (!im->chave) im->chave = ass_chave_bitmap(im->bitmap, im->w, im->h, 0u);
+    e = ass_at_achar(im->chave, im->w, im->h);
+    if (e) {
+      assMainPag[i] = e->pag;
+      assMainUv[i * 4 + 0] = (float)e->x / ASS_AT_LADO; assMainUv[i * 4 + 1] = (float)e->y / ASS_AT_LADO;
+      assMainUv[i * 4 + 2] = (float)(e->x + im->w) / ASS_AT_LADO; assMainUv[i * 4 + 3] = (float)(e->y + im->h) / ASS_AT_LADO;
+      assAt[e->pag].fixa = assGlQuadro;
+      vivo[e->pag] += (long)(im->w + 2) * ass_at_alt(im->h);
+      atAcertos++;
+      continue;
+    }
+    novas[nNovas * 2] = i; novas[nNovas * 2 + 1] = ass_at_alt(im->h);
+    nNovas++;
+  }
+  /* 1b. Reclaim (copying, like a GC): a page this frame still shows only a
+   * little of (under a quarter of what it holds) pins the whole page. When
+   * half the pages exist, its images of this frame go up again with the new
+   * ones and the page frees up in ASS_TC_RECICLA frames. At most two a frame,
+   * never the page being filled. Apothecary OP: without this, every page kept
+   * a few long-lived images and the atlas ran out in 2 s. */
+  if (assAtN >= ASS_AT_PAGINAS / 2) {
+    int vez;
+    for (vez = 0; vez < 2; vez++) {
+      int p, alvo = -1;
+      for (p = 0; p < assAtN; p++) {
+        long usado = (long)assAt[p].topo * ASS_AT_LADO;
+        if (p == ultima || assAt[p].fixa != assGlQuadro || usado <= 0 || vivo[p] * 4 >= usado) continue;
+        if (alvo < 0 || vivo[p] * (long)assAt[alvo].topo < vivo[alvo] * (long)assAt[p].topo) alvo = p;
+      }
+      if (alvo < 0) break;
+      for (i = 0; i < n; i++)
+        if (assMainPag[i] == alvo) {
+          assMainPag[i] = -1;
+          novas[nNovas * 2] = i; novas[nNovas * 2 + 1] = ass_at_alt(assMain.images[i].h);
+          nNovas++; atAcertos--;
+        }
+      ass_at_esvaziar(&assAt[alvo]);
+      vivo[alvo] = 0;
+    }
+  }
+  glPixelStorei(GL_UNPACK_ALIGNMENT, 1);
+  if (nNovas > 0 && nNovas <= ASS_AT_SOLO) {
+    /* 2a. A few: each into a shelf of its height, one upload each. */
+    for (i = 0; i < nNovas; i++) {
+      AssCpuImage *im = &assMain.images[novas[i * 2]];
+      int alt = novas[i * 2 + 1], w2 = im->w + 2, pg = -1, s = -1, k;
+      unsigned char *b;
+      for (k = -1; k < assAtN && s < 0; k++) {   /* an open shelf of this height in a writable page */
+        int c = k < 0 ? ultima : k, j;
+        if (c < 0 || c >= assAtN || !ass_at_gravavel(&assAt[c])) continue;
+        for (j = assAt[c].pratN - 1; j >= 0; j--)
+          if (assAt[c].prat[j].h == alt && assAt[c].prat[j].x + w2 <= ASS_AT_LADO) { pg = c; s = j; break; }
+      }
+      if (s < 0) {
+        pg = ass_at_pagina_livre(alt, ultima);
+        if (pg >= 0) s = ass_at_prateleira(&assAt[pg], alt);
+      }
+      if (pg < 0 || s < 0 || !(b = ass_at_buf((size_t)w2 * (size_t)(im->h + 2)))) { fora++; continue; }
+      { AssAtPag *p = &assAt[pg];
+        int x = p->prat[s].x, y = p->prat[s].y;
+        ass_at_copiar(b, w2, im);
+        glBindTexture(GL_TEXTURE_2D, p->tex);
+        glTexSubImage2D(GL_TEXTURE_2D, 0, x, y, w2, im->h + 2, GL_ALPHA, GL_UNSIGNED_BYTE, b);
+        p->prat[s].x += w2; p->escrita = assGlQuadro; ultima = pg;
+        ass_at_guardar(im->chave, im->w, im->h, pg, x + 1, y + 1);
+        atSolos++; atBytes += (long long)w2 * (im->h + 2); }
+    }
+  } else if (nNovas > 0) {
+    /* 2b. Many: tallest first into new shelves of one band per page, one upload per band. */
+    int q = 0;
+    qsort(novas, (size_t)nNovas, 2u * sizeof *novas, ass_cmp_alt_desc);
+    while (q < nNovas) {
+      int pg = ass_at_pagina_livre(novas[q * 2 + 1], ultima), y0, pr = -1, r0 = q, s0;
+      AssAtPag *p;
+      unsigned char *b;
+      if (pg < 0) break;
+      p = &assAt[pg];
+      y0 = p->topo; s0 = p->pratN;
+      if (!(b = ass_at_buf((size_t)ASS_AT_LADO * (size_t)(ASS_AT_LADO - y0)))) break;
+      for (; q < nNovas; q++) {   /* new shelves from row y0 down; they stay open for later single uploads */
+        const AssCpuImage *im = &assMain.images[novas[q * 2]];
+        int alt = novas[q * 2 + 1], w2 = im->w + 2, x, y;
+        if (pr < 0 || p->prat[pr].x + w2 > ASS_AT_LADO) {
+          if (p->topo + alt > ASS_AT_LADO || (pr = ass_at_prateleira(p, alt)) < 0) break;
+          memset(b + (size_t)(p->prat[pr].y - y0) * ASS_AT_LADO, 0, (size_t)alt * ASS_AT_LADO);
+        }
+        x = p->prat[pr].x; y = p->prat[pr].y;
+        ass_at_copiar(b + (size_t)(y - y0) * ASS_AT_LADO + (size_t)x, ASS_AT_LADO, im);
+        novas[q * 2 + 1] = (y << 16) | x;   /* where it went (its height is not needed any more) */
+        p->prat[pr].x += w2;
+      }
+      if (q == r0) break;
+      glBindTexture(GL_TEXTURE_2D, p->tex);
+      /* One upload of the whole rows, or (few shelves, much of them empty:
+       * Kaguya's big signs) one per shelf of only its used width, rows packed
+       * tight first (GLES2 has no UNPACK_ROW_LENGTH). */
+      { int s, usado = 0, nS = p->pratN - s0;
+        for (s = s0; s < p->pratN; s++) usado += p->prat[s].x * p->prat[s].h;
+        if (nS <= 8 && (long long)usado * 10 < (long long)ASS_AT_LADO * (p->topo - y0) * 6) {
+          for (s = s0; s < p->pratN; s++) {
+            const AssAtPrat *pr2 = &p->prat[s];
+            int yy;
+            unsigned char *t;
+            if (pr2->x <= 0) continue;
+            t = b + (size_t)(pr2->y - y0) * ASS_AT_LADO;   /* rows of this shelf, packed in place */
+            for (yy = 1; yy < pr2->h; yy++) memmove(t + (size_t)yy * pr2->x, t + (size_t)yy * ASS_AT_LADO, (size_t)pr2->x);
+            glTexSubImage2D(GL_TEXTURE_2D, 0, 0, pr2->y, pr2->x, pr2->h, GL_ALPHA, GL_UNSIGNED_BYTE, t);
+            atBytes += (long long)pr2->x * pr2->h;
+          }
+        } else {
+          glTexSubImage2D(GL_TEXTURE_2D, 0, 0, y0, ASS_AT_LADO, p->topo - y0, GL_ALPHA, GL_UNSIGNED_BYTE, b);
+          atBytes += (long long)ASS_AT_LADO * (p->topo - y0);
+        } }
+      p->escrita = assGlQuadro; ultima = pg;
+      atBandas++;
+      { int j;
+        for (j = r0; j < q; j++) {
+          const AssCpuImage *im = &assMain.images[novas[j * 2]];
+          int pos = novas[j * 2 + 1];
+          ass_at_guardar(im->chave, im->w, im->h, pg, (pos & 0xFFFF) + 1, (pos >> 16) + 1);
+        } }
+    }
+    fora += nNovas - q;
+  }
+  glPixelStorei(GL_UNPACK_ALIGNMENT, 4);
+  gfx_tex_esquecer(0);
+  atNovas += nNovas; assAtEscrita = ultima;
+  free(novas);
+  /* 3. Where each new one (and each repeat) went. */
+  for (i = 0; i < n; i++) {
+    const AssCpuImage *im = &assMain.images[i];
+    AssAtEnt *e;
+    if (assMainPag[i] >= 0 || im->rgba || !im->bitmap || im->w <= 0 || im->h <= 0) continue;
+    if (im->w + 2 > ASS_AT_LADO || ass_at_alt(im->h) > ASS_AT_LADO) continue;
+    assMainPag[i] = -1;
+    e = ass_at_achar(im->chave, im->w, im->h);
+    if (!e) continue;
+    assMainPag[i] = e->pag;
+    assMainUv[i * 4 + 0] = (float)e->x / ASS_AT_LADO; assMainUv[i * 4 + 1] = (float)e->y / ASS_AT_LADO;
+    assMainUv[i * 4 + 2] = (float)(e->x + im->w) / ASS_AT_LADO; assMainUv[i * 4 + 3] = (float)(e->y + im->h) / ASS_AT_LADO;
+    assAt[e->pag].fixa = assGlQuadro;
+  }
+  atFora += fora;
+  { int perImg = 0;
+    for (i = 0; i < n; i++) if (assMainPag[i] < 0) perImg++;
+    return perImg; }
+}
+
 /* Sobe (se o quadro e novo) e desenha assMain. Fio GL. */
 /* "[ass] 10s tv" (Tizen 4-6 playback damage, 16/11): what drawing the subtitles
  * costs the GL thread per frame (uploads of new frames + the draw calls). */
@@ -3480,9 +4658,11 @@ static int ass_main_desenhar(float x, float y, float alpha, int corAtiva, int cr
 }
 static int ass_main_desenhar_corpo(float x, float y, float alpha, int corAtiva, int cr, int cg, int cb,
                                    int quadroNovo) {
-  int i;
+  int i, usarAt;
   float kk = assMain.k > 1 ? (float)assMain.k : 1.0f, esc = assMain.esc > 0.01f ? assMain.esc : kk;
   assGlQuadro++;
+  /* Before the flattened branch: the worker flattens until it sees the atlas on. */
+  usarAt = ass_at_usar();
   /* Flattened frame: 1 RGBA image. */
   if (assMain.count >= 1 && assMain.count <= ASS_FLAT_CAMADAS && assMain.images[0].rgba) {
     int c, nC = assMain.count;
@@ -3533,6 +4713,7 @@ static int ass_main_desenhar_corpo(float x, float y, float alpha, int corAtiva, 
     }
     return 1;
   }
+  if (usarAt != assMainAtlas) assMainEnviado = 0;   /* the Style row changed: place this picture again */
   if (quadroNovo || !assMainEnviado) {
     struct timespec t0, t1;
     clock_gettime(CLOCK_MONOTONIC, &t0);
@@ -3546,16 +4727,23 @@ static int ass_main_desenhar_corpo(float x, float y, float alpha, int corAtiva, 
       assMainIdx = ni;
       assMainTexCap = assMain.count;
     }
+    if (usarAt && ass_at_enviar() < 0) usarAt = 0;   /* no memory: this frame per image */
+    if (usarAt) assAtVersao++;
     glPixelStorei(GL_UNPACK_ALIGNMENT, 1);
     for (i = 0; i < assMain.count; i++) {
       const AssCpuImage *im = &assMain.images[i];
-      unsigned long long ch = im->chave ? im->chave : ass_chave_bitmap(im->bitmap, im->w, im->h, 0u);
+      unsigned long long ch;
+      assMainTex[i] = 0; assMainIdx[i] = -1;
+      if (usarAt && assMainPag[i] >= 0) continue;
+      ch = im->chave ? im->chave : ass_chave_bitmap(im->bitmap, im->w, im->h, 0u);
       assMainTex[i] = ass_tc_obter(im, ch, &assMainIdx[i]);
+      if (usarAt) atSolto++;
     }
     glPixelStorei(GL_UNPACK_ALIGNMENT, 4);
     gfx_tex_esquecer(0);
     clock_gettime(CLOCK_MONOTONIC, &t1);
     assMainEnviado = 1;
+    assMainAtlas = usarAt;
     /* Busy-scene load (picture sync, Auto): what a new frame cost here. */
     if (quadroNovo) assperf_carga_gl(ass_ms_entre(&t0, &t1));
   } else {
@@ -3564,6 +4752,7 @@ static int ass_main_desenhar_corpo(float x, float y, float alpha, int corAtiva, 
     for (i = 0; i < assMain.count; i++) {
       if (assMainIdx[i] >= 0 && assMainIdx[i] < assTcN) assTc[assMainIdx[i]].uso = assGlQuadro;
     }
+    usarAt = assMainAtlas;
   }
   /* Calibracao para casar com o video (AP_CONTRASTE, AP_GAMA): a imagem da TV
    * so processa o plano de video, nunca a nossa camada. Na mesma ordem da TV:
@@ -3577,7 +4766,7 @@ static int ass_main_desenhar_corpo(float x, float y, float alpha, int corAtiva, 
     for (i = 0; i < assMain.count; i++) {
       const AssCpuImage *im = &assMain.images[i];
       float dx = (x + assMain.ox) + (float)im->x / esc, dy = (y + assMain.oy) + (float)im->y / esc;
-      if (!assMainTex[i]) continue;
+      if (!assMainTex[i] && !(usarAt && assMainPag[i] >= 0)) continue;
       if (dx < x0) x0 = dx;
       if (dy < y0) y0 = dy;
       if (dx + (float)im->w / esc > x1) x1 = dx + (float)im->w / esc;
@@ -3585,6 +4774,91 @@ static int ass_main_desenhar_corpo(float x, float y, float alpha, int corAtiva, 
     }
     if (x1 > x0 && y1 > y0 && gfx_grupo_comecar(&grupo, (GfxRect){ x0 - 2.0f, y0 - 2.0f, x1 - x0 + 4.0f, y1 - y0 + 4.0f }, alpha))
       alpha = 1.0f;
+  }
+  if (usarAt) {
+    /* Atlas: every atlas image of the picture in one vertex buffer, then one
+     * call per run of images that reads at most gfx_lote_unidades() pages, in
+     * libass's order; images on per-image textures end a run and are drawn
+     * between runs, as before. */
+    int nq = 0, nRuns = 0, cur = -1, U = gfx_lote_unidades(), r;
+    int slot[ASS_AT_PAGINAS];
+    static struct { float x, y, alpha, gama, contraste; int cor, cr, cg, cb, n; unsigned at; } ult;
+    if (U > ASS_AT_PAGINAS) U = ASS_AT_PAGINAS;
+    if (assMain.count > assMainQuadCap) {
+      GfxLoteQuad *nq2 = (GfxLoteQuad *)realloc(assMainQuad, (size_t)assMain.count * sizeof *nq2);
+      int *ri, *rq0, *rqn, *rnt;
+      GLuint *rt;
+      if (!nq2) return 0;
+      assMainQuad = nq2;
+      ri = (int *)realloc(assRunImg, (size_t)assMain.count * sizeof *ri); if (!ri) return 0; assRunImg = ri;
+      rq0 = (int *)realloc(assRunQ0, (size_t)assMain.count * sizeof *rq0); if (!rq0) return 0; assRunQ0 = rq0;
+      rqn = (int *)realloc(assRunQn, (size_t)assMain.count * sizeof *rqn); if (!rqn) return 0; assRunQn = rqn;
+      rnt = (int *)realloc(assRunNTex, (size_t)assMain.count * sizeof *rnt); if (!rnt) return 0; assRunNTex = rnt;
+      rt = (GLuint *)realloc(assRunTex, (size_t)assMain.count * ASS_AT_PAGINAS * sizeof *rt); if (!rt) return 0; assRunTex = rt;
+      assMainQuadCap = assMain.count;
+    }
+    for (i = 0; i < assMain.count; i++) {
+      const AssCpuImage *im = &assMain.images[i];
+      GfxLoteQuad *q;
+      int pg = assMainPag[i];
+      float e = im->esc > 0.01f ? im->esc : esc, rr, gg, bb, op;
+      if (pg < 0) { if (assMainTex[i]) cur = -1; continue; }   /* a per-image draw ends the run */
+      if (cur >= 0 && slot[pg] < 0 && assRunNTex[cur] == U) cur = -1;   /* a page more than the units */
+      if (cur < 0) {
+        int k;
+        cur = nRuns++;
+        assRunImg[cur] = i; assRunQ0[cur] = nq; assRunQn[cur] = 0; assRunNTex[cur] = 0;
+        for (k = 0; k < ASS_AT_PAGINAS; k++) slot[k] = -1;
+      }
+      if (slot[pg] < 0) { slot[pg] = assRunNTex[cur]; assRunTex[cur * ASS_AT_PAGINAS + assRunNTex[cur]++] = assAt[pg].tex; }
+      assAt[pg].desenho = assGlQuadro;
+      q = &assMainQuad[nq++];
+      assRunQn[cur]++;
+      ass_cor_final(im, corAtiva, cr, cg, cb, gama, contraste, &rr, &gg, &bb, &op);
+      q->x = roundf((x + assMain.ox) * kk) / kk + ((float)im->x + im->subX) / e;
+      q->y = roundf((y + assMain.oy) * kk) / kk + ((float)im->y + im->subY) / e;
+      q->w = (float)im->w / e; q->h = (float)im->h / e;
+      q->u0 = assMainUv[i * 4 + 0]; q->v0 = assMainUv[i * 4 + 1];
+      q->u1 = assMainUv[i * 4 + 2]; q->v1 = assMainUv[i * 4 + 3];
+      q->r = rr; q->g = gg; q->b = bb; q->a = alpha * op; q->pag = (float)slot[pg];
+    }
+    { int mesmo = ult.x == x && ult.y == y && ult.alpha == alpha && ult.gama == (float)gama &&
+                  ult.contraste == (float)contraste && ult.cor == corAtiva && ult.cr == cr && ult.cg == cg &&
+                  ult.cb == cb && ult.n == nq && ult.at == assAtVersao;
+      if (!mesmo) {
+        assAtVersao++;
+        ult.x = x; ult.y = y; ult.alpha = alpha; ult.gama = (float)gama; ult.contraste = (float)contraste;
+        ult.cor = corAtiva; ult.cr = cr; ult.cg = cg; ult.cb = cb; ult.n = nq; ult.at = assAtVersao;
+      } }
+    if (nq > 0 && !gfx_lote_carregar(assMainQuad, nq, assAtVersao)) {
+      /* No batch (no program, or a rotated group): the old path from now on. */
+      printf("[ass] atlas off: the batched draw is not available here\n");
+      assAtFalhou = 1; assAtLigado = 0; __atomic_store_n(&assAtAtivo, 0, __ATOMIC_RELEASE);
+      ass_at_liberar(); assMainAtlas = 0; assMainEnviado = 0;
+      gfx_grupo_terminar(&grupo, alphaGrupo);
+      return ass_main_desenhar_corpo(x, y, alphaGrupo, corAtiva, cr, cg, cb, 0);
+    }
+    for (i = 0, r = 0; i < assMain.count; i++) {
+      if (r < nRuns && assRunImg[r] == i) {
+        gfx_lote_desenhar(assRunTex + (size_t)r * ASS_AT_PAGINAS, assRunNTex[r], assRunQ0[r], assRunQn[r]);
+        atChamadas++;
+        r++;
+      }
+      if (assMainPag[i] >= 0) continue;
+      { const AssCpuImage *im = &assMain.images[i];
+        GLuint tex = assMainTex[i];
+        float e = im->esc > 0.01f ? im->esc : esc, dx, dy, rr, gg, bb, op;
+        if (!tex) continue;
+        gfx_tex_aspect_atual = 0.0f;
+        dx = roundf((x + assMain.ox) * kk) / kk + ((float)im->x + im->subX) / e;
+        dy = roundf((y + assMain.oy) * kk) / kk + ((float)im->y + im->subY) / e;
+        ass_cor_final(im, corAtiva, cr, cg, cb, gama, contraste, &rr, &gg, &bb, &op);
+        gfx_rect((GfxRect){ dx, dy, (float)im->w / e, (float)im->h / e }, tex, GFX_MARCA,
+                 0, 0, 0, 0, rr, gg, bb, alpha * op); }
+    }
+    gfx_grupo_terminar(&grupo, alphaGrupo);
+    gfx_tex_aspect_atual = 0.0f;
+    return assMain.count;
   }
   for (i = 0; i < assMain.count; i++) {
     const AssCpuImage *im = &assMain.images[i];
@@ -3862,6 +5136,7 @@ static int ass_inc_lote(const char *corpo, size_t tamanho, unsigned geracao) {
     goto fim;
   }
   long long minNewStart = LLONG_MAX;
+  int novosDe = assTrack->n_events;   // the new events are [novosDe, n_events) until a prune
   { int antes = assTrack->n_events, k;
     for (k = 0; k < nNovas; k++) {
       int n0 = assTrack->n_events;
@@ -3883,12 +5158,21 @@ static int ass_inc_lote(const char *corpo, size_t tamanho, unsigned geracao) {
       }
     }
     ass_tailandes_de(assTrack, antes); }
-  /* Drop past events. O playhead e o ultimo pedido do desenho. */
+  /* Drop past events. O playhead e o ultimo pedido do desenho.
+   * At most every 5 s of playback (02/12/2026): this walks every event of the
+   * track under assTrava, and an embedded track sends a batch every ~0.6 s
+   * (Kaguya S03E02: 35 k events, ~8 ms a batch on x86, the render worker
+   * waiting the whole time: frames skipped on every batch, owner's "embedded
+   * waits for every new packet"). Lines 2 min old can wait 5 s more. */
   { long poda = ASSPERF_PODA_MS;
-    if (poda > 0 && !desalinhou && incEvN == assTrack->n_events) {
-      long long playhead, limite;
+    static long long podaUlt = LLONG_MIN;
+    long long playhead;
+    pthread_mutex_lock(&assFilaTrava); playhead = (long long)assPedidoMs; pthread_mutex_unlock(&assFilaTrava);
+    if (poda > 0 && !desalinhou && incEvN == assTrack->n_events &&
+        (reconstruir || podaUlt == LLONG_MIN || playhead < podaUlt || playhead - podaUlt >= 5000)) {
+      long long limite;
       int k, w = 0;
-      pthread_mutex_lock(&assFilaTrava); playhead = (long long)assPedidoMs; pthread_mutex_unlock(&assFilaTrava);
+      podaUlt = playhead;
       limite = playhead - poda;
       for (k = 0; k < assTrack->n_events; k++) {
         ASS_Event *e = &assTrack->events[k];
@@ -3907,9 +5191,13 @@ static int ass_inc_lote(const char *corpo, size_t tamanho, unsigned geracao) {
     } }
   total = assTrack->n_events;
   assEventos = total; __atomic_add_fetch(&assTrackMut, 1, __ATOMIC_RELEASE);
-  assCoberturaIni = LLONG_MAX; assCoberturaFim = LLONG_MIN;
+  /* Covered span: from the new events only, unless a prune or a rebuild
+   * changed the old ones (02/12/2026: the full walk ran on every batch). */
+  if (removidos || reconstruir || desalinhou || assCoberturaIni == LLONG_MAX) {
+    assCoberturaIni = LLONG_MAX; assCoberturaFim = LLONG_MIN; novosDe = 0;
+  }
   { int k;
-    for (k = 0; k < total; k++) {
+    for (k = novosDe < 0 ? 0 : novosDe; k < total; k++) {
       long long ini = assTrack->events[k].Start, fimE = ini + assTrack->events[k].Duration;
       if (ini < assCoberturaIni) assCoberturaIni = ini;
       if (fimE > assCoberturaFim) assCoberturaFim = fimE;
@@ -3918,8 +5206,21 @@ static int ass_inc_lote(const char *corpo, size_t tamanho, unsigned geracao) {
   pthread_mutex_unlock(&assTrava);
   if (reconstruir || aceitas) {
     pthread_mutex_lock(&assFilaTrava);
-    if (reconstruir || minNewStart <= (long long)assPedidoMs + 100)
+    /* "Render only on changes" knew only the old lines: the last render's
+     * valid span ended at the next KNOWN start, or never (none known yet).
+     * A new line from minNewStart on ends it there (02/12/2026: with the
+     * first batch incremental, a partly loaded track showed nothing new). */
+    if (aceitas && minNewStart < assValidoAte)
+      assValidoAte = minNewStart > assValidoDe ? minNewStart : assValidoDe;
+    if (reconstruir || minNewStart <= (long long)assPedidoMs + 100) {
       assTemUltimoPedido = 0;   // o worker ve o documento novo mesmo pausado
+      /* From where the queued frames need the new lines (02/12/2026);
+       * a rebuild or a second batch first takes the earlier / from now. */
+      if (reconstruir) assLoteDesde = LLONG_MIN;
+      else if (assLoteEpoch != assEpoch || assLoteDesde == LLONG_MAX) assLoteDesde = minNewStart;
+      else if (assLoteDesde != LLONG_MIN && minNewStart < assLoteDesde) assLoteDesde = minNewStart;
+      assLoteEpoch = assEpoch;
+    }
     pthread_mutex_unlock(&assFilaTrava);
   }
   ok = 1;
@@ -3932,6 +5233,7 @@ fim:
   return ok;
 }
 
+static void ass_inc_base(const char *corpo, size_t tamanho, unsigned geracao, ASS_Track *track);
 static int ass_carregar(const char *corpo, size_t tamanho, unsigned geracao, int manter, int simples) {
   ASS_Track *track;
   char *copia;
@@ -4027,7 +5329,56 @@ static int ass_carregar(const char *corpo, size_t tamanho, unsigned geracao, int
     assTexResetar = 1;
   }
   pthread_mutex_unlock(&assFilaTrava);
+  if (!simples) ass_inc_base(corpo, tamanho, geracao, track);
   return 1;
+}
+
+/* The base of the incremental load from a full one (02/12/2026). Without it
+ * the first mkvass batch after a load found incPronto = 0 and REBUILT the
+ * track: every line flushed and parsed again under assTrava (Kaguya S03E02,
+ * 35 k lines: 337-353 ms on x86, seconds on the TV, the render worker waiting
+ * the whole time). The full load already has those events, one per
+ * "Dialogue:" line in document order (libass ReadOrder = index): their
+ * hashes and counts here are what that rebuild would have made. If the
+ * counts do not match (a line libass refused), the old rebuild stays. */
+static void ass_inc_base(const char *corpo, size_t tamanho, unsigned geracao, ASS_Track *track) {
+  unsigned long long *hs = NULL;
+  int nH = 0, cap = 0, ok = 1;
+  size_t i = ass_inc_cabecalho(corpo, tamanho);
+  while (i < tamanho) {   /* the same lines and hashes as ass_inc_lote, outside the locks */
+    const char *l = corpo + i, *nl = (const char *)memchr(l, '\n', tamanho - i);
+    size_t n = nl ? (size_t)(nl - l) : tamanho - i;
+    i += n + (nl ? 1 : 0);
+    if (n > 0 && l[n - 1] == '\r') n--;
+    if (n < 10 || memcmp(l, "Dialogue:", 9)) continue;
+    if (nH == cap) {
+      int nc = cap ? cap * 2 : 1024;
+      unsigned long long *nv = (unsigned long long *)realloc(hs, (size_t)nc * sizeof *nv);
+      if (!nv) { free(hs); return; }
+      hs = nv; cap = nc;
+    }
+    hs[nH++] = ass_hash_bytes(l, n);
+  }
+  pthread_mutex_lock(&incTrava);
+  pthread_mutex_lock(&assTrava);
+  ok = assTrack == track && track->n_events == nH && incGeracao == geracao && !incPronto && incEvN == 0;
+  if (ok && assLeituraSeq < nH) assLeituraSeq = nH;
+  pthread_mutex_unlock(&assTrava);
+  if (ok && nH && !ass_inc_ev_por(nH)) ok = 0;
+  if (ok) {
+    int k;
+    mapa_limpar(&incAdd);
+    for (k = 0; k < nH; k++) {
+      int *a = mapa_conta(&incAdd, hs[k]);
+      if (!a) { ok = 0; break; }
+      (*a)++;
+      incEv[k] = hs[k];
+    }
+    if (ok) { incEvN = nH; incPronto = 1; }
+    else { mapa_limpar(&incAdd); incEvN = 0; }
+  }
+  pthread_mutex_unlock(&incTrava);
+  free(hs);
 }
 
 int assrender_carregar(const char *corpo, size_t tamanho, unsigned geracao) {
@@ -4122,7 +5473,7 @@ int assrender_fonte_local_transacao(const char *caminho, int (*confirmar)(void *
   if (confirmar && !confirmar(u)) { free(b); pthread_mutex_unlock(&assTrava); return 0; }
   if (mudou) {
     snprintf(assFonteLocal, sizeof assFonteLocal, "%s", caminho);
-    if (assLib) ass_fontes_reconstruir_locked(b, n);
+    if (assLib) { ass_fontes_reconstruir_locked(b, n); ass_trilha_arabe_refazer_locked(); }
     else assFonteRegistrada = 0;
     ass_fonte_espelho_locked();
   }
@@ -4277,6 +5628,56 @@ void assrender_aliviar(void) {
   ass_pouca_memoria_texturas();
 }
 
+/* The attached fonts arrived after the track was already on screen (owner
+ * 02/12/2026, log 18, Kaguya at 22:17: 21 s late). mkvass used to load the
+ * whole document again for them: a new generation cleared the picture (the
+ * subtitles vanished) and the reload of 4 MB froze the app for 0.45 s. The
+ * fonts are already in libass (assrender_adicionar_fonte); here only the font
+ * choice is redone (31 ms in the log) and the frames re-rendered. The picture
+ * on screen stays until the next render replaces it. */
+/* The fonts changed with an authored track loaded (the user's own font, or
+ * attached fonts arriving late): decide each Arabic line again (Noto Naskh
+ * on or off) and drop the images drawn with the old choice. assTrava held. */
+static int ass_trilha_arabe_refazer_locked(void) {
+  if (!assTrack || !assVistoNaskh || __atomic_load_n(&assTextoSimples, __ATOMIC_ACQUIRE)) return 0;
+  ass_trilha_arabe(assTrack, 0);
+  ass_rigid_free_ctx_locked();
+  ass_rigid_clear();
+  assTrackStyleVer++;
+  return 1;
+}
+
+int assrender_fontes_tarde(void) {
+  int fb = 0, refez = 0;
+  long ms = 0;
+  pthread_mutex_lock(&assTrava);
+  if (assRenderer && assTrack && assFonteNovaTarde) {
+    fb = __atomic_load_n(&assFallbacks, __ATOMIC_RELAXED);
+    if (fb > 0) {
+      struct timespec a, b;
+      clock_gettime(CLOCK_MONOTONIC, &a);
+      ass_aplicar_fontes_locked();
+      // Arabic lines given Noto Naskh while their font was missing get it back.
+      ass_trilha_arabe_refazer_locked();
+      // Images kept for reuse were drawn with the fallback fonts.
+      ass_rigid_free_ctx_locked();
+      ass_rigid_clear();
+      clock_gettime(CLOCK_MONOTONIC, &b);
+      ms = (long)((b.tv_sec - a.tv_sec) * 1000L + (b.tv_nsec - a.tv_nsec) / 1000000L);
+      refez = 1;
+    }
+  }
+  pthread_mutex_unlock(&assTrava);
+  if (!refez) return 0;
+  pthread_mutex_lock(&assFilaTrava);
+  assValidoDe = LLONG_MAX; assValidoAte = LLONG_MIN;   // "render only on changes": the fonts changed
+  assTemUltimoPedido = 0;
+  pthread_mutex_unlock(&assFilaTrava);
+  fprintf(stderr, "[ass] attached fonts arrived with the track on screen, after %d fallback font pick(s): "
+          "font choice redone in %ld ms, no reload\n", fb, ms);
+  return fb;
+}
+
 int assrender_adicionar_fonte(const char *nome, const void *dados, size_t tamanho) {
   if (!nome || !*nome || !dados || !tamanho || tamanho > (size_t)INT_MAX) return 0;
   pthread_mutex_lock(&assTrava);
@@ -4297,6 +5698,7 @@ int assrender_adicionar_fonte(const char *nome, const void *dados, size_t tamanh
       if (assNFontesVistas >= ASS_FONTES_MAX ||
           assBytesFontesVistas + tamanho > ASS_FONTES_TETO_BYTES) {
         ass_clear_fonts(assLib);
+        fontefam_liberar(&assFamAnexadas); fontefam_liberar(&assFamLocal);
         // ass_clear_fonts removes every memory face, including the imported
         // device-local selection. Restore it before attachments and system
         // fonts so the selection keeps the same precedence after rollover.
@@ -4304,6 +5706,7 @@ int assrender_adicionar_fonte(const char *nome, const void *dados, size_t tamanh
           size_t localN = 0;
           unsigned char *local = ass_fonte_local_ler(assFonteLocal, &localN);
           if (local) ass_add_font(assLib, assFonteLocal, (const char *)local, (int)localN);
+          if (local) ass_fam_juntar(&assFamLocal, local, localN);
           assFonteRegistrada = local != NULL;
           free(local);
         } else assFonteRegistrada = 0;
@@ -4313,6 +5716,7 @@ int assrender_adicionar_fonte(const char *nome, const void *dados, size_t tamanh
         assNFontesVistas = 0; assBytesFontesVistas = 0;
       }
       ass_add_font(assLib, nome, (const char *)dados, (int)tamanho);
+      ass_fam_juntar(&assFamAnexadas, dados, tamanho);
       assFonteNovaTarde = 1;
       { AssFonteVista *v = &assFontesVistas[assNFontesVistas++];
         snprintf(v->nome, sizeof v->nome, "%s", nome);
@@ -4480,6 +5884,7 @@ static void ass_medir_locked(long long agora, int temTexto, long long inicioMax)
       long long atraso = agora - inicioMax;
       assMed.ultimoInicioLogado = inicioMax;
       assMed.falas++; assMed.atrasoSoma += atraso;
+      if (atraso < 3000) { tm_hist(tmFala, atraso); if (atraso > tmFalaMax) tmFalaMax = atraso; }   // a seek's first line is not "late"
       if (atraso > assMed.atrasoMax) assMed.atrasoMax = atraso;
       /* Uma linha por fala que entra: Start do evento, quando apareceu no
        * relogio do video, e a diferenca. E a medida do "atrasada". Not on the
@@ -4505,6 +5910,25 @@ static void ass_medir_locked(long long agora, int temTexto, long long inicioMax)
              assMed.renders ? assMed.renderSomaUs / 1000.0 / assMed.renders : 0.0,
              assMed.renderMaxUs / 1000.0, assMed.piscas, assMed.vaziosPisca, assMed.falas,
              assMed.falas ? assMed.atrasoSoma / assMed.falas : 0, assMed.atrasoMax, assEventos, rHits, rMiss);
+      /* Timing on the TV (see tmPasso): steps between pictures in video
+       * frames (1 = smooth; 2+ = a picture skipped; back = stepped backwards),
+       * new picture vs the subtitle clock when it went up (the mid-frame grid
+       * makes about -8..+8 normal), new lines vs their Start, and how often the
+       * busy value of picture sync switched (each one now glides). */
+      if (assMed.trocas > 0)
+        printf("[ass] 10s timing: picture steps 1 frame=%ld 2=%ld 3=%ld 4+=%ld back=%ld | new picture vs clock "
+               "p50 %d p90 %d max %lld ms | new lines p50 %d p90 %d max %lld ms | busy sync switches %d (now %d ms)\n",
+               tmPasso[1], tmPasso[2], tmPasso[3], tmPasso[4], tmPasso[0],
+               tm_pct(tmTroca, 0.5), tm_pct(tmTroca, 0.9), tmTrocaMax,
+               tm_pct(tmFala, 0.5), tm_pct(tmFala, 0.9), tmFalaMax,
+#ifdef NV_TPK
+               legimagem_viradas(), legimagem_ms()
+#else
+               0, 0
+#endif
+               );
+      memset(tmPasso, 0, sizeof tmPasso); memset(tmTroca, 0, sizeof tmTroca); memset(tmFala, 0, sizeof tmFala);
+      tmTrocaMax = tmFalaMax = 0;
 #if ASS_NOVO
       /* Where a subtitle frame's worker time goes (22/11/2026): avg/max ms per
        * stage, the event list size vs the events a frame touched (time index),
@@ -4515,16 +5939,28 @@ static void ass_medir_locked(long long agora, int temTexto, long long inicioMax)
         for (ci = 0; ci < CU_N; ci++)
           o += snprintf(b + o, sizeof b - (size_t)o, "%s %s=%.1f/%.1f", ci ? "" : "", cuNome[ci],
                         cuSoma[ci] / (double)cuQuadros, cuMax[ci]);
-        printf("[ass] cost (ms avg/max per frame, %ld frames):%s | events=%ld active avg=%.0f index rebuilds=%ld | "
+        printf("[ass] cost (ms avg/max per frame, %ld frames):%s | events=%ld active avg=%.0f index rebuilds=%ld in place=%ld line sets carried=%ld walked=%ld | "
                "flat=%ld of %ld busy frames | overload=%ld of %ld frames (images avg/max %ld/%ld) | "
                "images left out=%ld | sig cache hits=%ld parses=%ld\n",
-               cuQuadros, b, cuEventos, (double)cuAtivos / (double)cuQuadros, idxReconstrucoes,
+               cuQuadros, b, cuEventos, (double)cuAtivos / (double)cuQuadros, idxReconstrucoes, idxIncrementais, __atomic_exchange_n(&candIncr, 0L, __ATOMIC_RELAXED), __atomic_exchange_n(&candCheio, 0L, __ATOMIC_RELAXED),
                assFlatFeitos, assFlatQuadros, assSobreQuadros, cuQuadros,
                assSobreQuadros ? assSobreImgsSoma / assSobreQuadros : 0L, assSobreImgsMax,
                __atomic_exchange_n(&assTcFora, 0L, __ATOMIC_RELAXED), assSigAcertos, assSigCalculos);
       }
+      /* What the fixed copy savings (image blocks, kept lines, shared
+       * images) did in these 10 s. */
+      printf("[ass] 10s switches: blocks alive %ld = %.1f MB (peak %ld), images in blocks %ld, outside %ld | kept lines=%ld new=%ld (rigid-able %ld) | "
+             "reuse: shared=%ld rigid shared=%ld copied=%ld (%.1f MB not copied)%s\n",
+             __atomic_load_n(&assBlocosVivos, __ATOMIC_RELAXED),
+             __atomic_load_n(&assBlocosBytes, __ATOMIC_RELAXED) / (1024.0 * 1024.0),
+             __atomic_exchange_n(&assBlocosPico, __atomic_load_n(&assBlocosVivos, __ATOMIC_RELAXED), __ATOMIC_RELAXED),
+             assBlocoImgs, assBlocoFora, snapGuardadas, snapNovas, snapRigidos,
+             reusoAcertos, reusoRigid, reusoCopias, reusoBytesPoupados / (1024.0 * 1024.0),
+             ASS_REUSO_OK ? "" : " [libass without ids: rigid only]");
+      reusoAcertos = reusoRigid = reusoCopias = 0; reusoBytesPoupados = 0;
+      snapGuardadas = snapNovas = snapRigidos = 0; assBlocoImgs = assBlocoFora = 0;
       memset(cuSoma, 0, sizeof cuSoma); memset(cuMax, 0, sizeof cuMax);
-      cuQuadros = 0; cuAtivos = 0; idxReconstrucoes = 0;
+      cuQuadros = 0; cuAtivos = 0; idxReconstrucoes = 0; idxIncrementais = 0;
       assFlatFeitos = assFlatQuadros = 0; assSigAcertos = assSigCalculos = 0;
       assSobreQuadros = assSobreImgsSoma = assSobreImgsMax = 0;
 #endif
@@ -4541,11 +5977,12 @@ static void ass_medir_locked(long long agora, int temTexto, long long inicioMax)
       if (dt > 0.0)
         printf("[ass] 10s tv: position readings=%d (%.1f/s, %d dropped) query avg=%.1fms max=%dms | "
                "free RAM=%ldMB | queue=%d frames %.1fMB | textures=%d %.1fMB | scale=%d%% busy=%d "
-               "(now %s) | ahead up to %dms (Tizen 4-6 %s)\n",
+               "(now %s, render avg %.1fms) | ahead up to %dms (Tizen 4-6 %s)\n",
                n, n / dt, fora, n ? (double)somaMs / n : 0.0, maxMs, memlog_livre_mb(),
                assFilaN, ass_fila_bytes_locked() / 1048576.0, assTcN, assTcBytes / 1048576.0,
                (int)(assperf_escala() * 100.0 + 0.5), assperf_pesado(),
                !assperf_pesado() ? "quiet" : ass_so_o_mais_novo() ? "newest only" : "every frame",
+               ass_render_media(),
                __atomic_exchange_n(&assAdianteMax, 0, __ATOMIC_RELAXED), assperf_tv_lenta() ? "yes" : "no");
       /* Render resolution (owner 19/11/2026): the mode, the scales in use
        * now, and what each pass cost on the split (busy) frames. */
@@ -4586,6 +6023,26 @@ static void ass_medir_locked(long long agora, int temTexto, long long inicioMax)
           long long espMx = __atomic_exchange_n(&glTravaMaxUs, 0, __ATOMIC_RELAXED);
           printf("[ass] 10s draw: GL frames with subtitles=%ld (new %ld) avg=%.2fms max=%.1fms | lock waits %ld (max %.1f ms)\n",
                  gn, gnov, gn ? us / 1000.0 / gn : 0.0, mx / 1000.0, esp, espMx / 1000.0);
+#if ASS_NOVO
+          /* Texture atlas (02/12/2026): its GPU memory now and at
+           * most, what went up (bands = many new images in one upload) and how
+           * many draw calls the pictures took. */
+          { int pg = __atomic_load_n(&assAtN, __ATOMIC_RELAXED), pico = __atomic_exchange_n(&atPicoPag, pg, __ATOMIC_RELAXED);
+            long nov = __atomic_exchange_n(&atNovas, 0L, __ATOMIC_RELAXED), ac = __atomic_exchange_n(&atAcertos, 0L, __ATOMIC_RELAXED);
+            long ba = __atomic_exchange_n(&atBandas, 0L, __ATOMIC_RELAXED), so = __atomic_exchange_n(&atSolos, 0L, __ATOMIC_RELAXED);
+            long ch = __atomic_exchange_n(&atChamadas, 0L, __ATOMIC_RELAXED), sol = __atomic_exchange_n(&atSolto, 0L, __ATOMIC_RELAXED);
+            long gr = __atomic_exchange_n(&atGrandes, 0L, __ATOMIC_RELAXED), fo = __atomic_exchange_n(&atFora, 0L, __ATOMIC_RELAXED);
+            long rs = __atomic_exchange_n(&atResets, 0L, __ATOMIC_RELAXED);
+            long long by = __atomic_exchange_n(&atBytes, 0LL, __ATOMIC_RELAXED);
+            long lq = __atomic_exchange_n(&gfx_lote_quads, 0L, __ATOMIC_RELAXED), le = __atomic_exchange_n(&gfx_lote_envios, 0L, __ATOMIC_RELAXED);
+            __atomic_store_n(&gfx_lote_chamadas, 0L, __ATOMIC_RELAXED);
+            if (ASS_NOVO || pg)
+              printf("[ass] 10s atlas: %s | pages %d = %.1f MB (peak %d = %.1f MB) | new images %ld (%ld bands, %ld single, %.0f KB up) "
+                     "found %ld | batched draws %ld (%ld quads, %ld vertex uploads), per-image %ld (too big %ld, no room %ld) | page resets %ld\n",
+                     assAtFalhou ? "off (no batched draw)" : "on",
+                     pg, pg * (double)ASS_AT_LADO * ASS_AT_LADO / 1048576.0, pico, pico * (double)ASS_AT_LADO * ASS_AT_LADO / 1048576.0,
+                     nov, ba, so, by / 1024.0, ac, ch, lq, le, sol, gr, fo, rs); }
+#endif
 #ifdef NV_TPK
           printf("[mkvfix] 10s: mode=%s | to the TV %.2f MB/s (%.1f Mbit/s), blocked sending %lldms, waiting on the CDN %lldms, "
                  "connections=%d | Void: %ld block(s) %.1fKB, resync %ld, lost %ld, undecided %ld\n",
@@ -4618,8 +6075,24 @@ void assrender_definir_fps(double fps) {
 }
 static double ass_fps(void) { double v; __atomic_load(&assFps, &v, __ATOMIC_RELAXED); return v; }
 /* Busy scene: only the newest frame is rendered (owner 23/11/2026: Every
- * frame Off, the row is gone). */
-static int ass_so_o_mais_novo(void) { return assperf_pesado(); }
+ * frame Off, the row is gone). Every frame Auto (owner 02/12/2026, "the
+ * animation going down isn't smooth", Kaguya S03E02 phone scene): the S95C
+ * rendered that scene in ~20 ms a frame, but busy = 300 ms of work a second,
+ * so it showed 154-174 of 240 frames and moving signs jumped. While the
+ * average render fits in a video frame, every frame is rendered (8+ frames
+ * ahead take the spikes, see assrender_desenhar); only a stretch too heavy
+ * for the frame rate on average renders the newest only (even drops).
+ * The app's real path at TV speed (step0/lod/kagpipe.c, Kaguya 22:08-22:30):
+ * skips 41 (Off) -> 13, never late; at 70 % it flipped to newest only on
+ * every spike. */
+static int ass_so_o_mais_novo(void) {
+  double med, fps;
+  if (!assperf_pesado()) return 0;
+  if (!ASS_NOVO) return 1;
+  fps = ass_fps();
+  __atomic_load(&assRenderMedia, &med, __ATOMIC_RELAXED);
+  return !(fps > 0.0 && med > 0.0 && med < 1000.0 / fps);
+}
 static long long ass_na_grade(long long ms) {
   /* O meio do quadro que contem `ms`. Folga de 0,02 quadro (<1 ms: o PTS
    * arredondado ao ms). Era 0,1 (4 ms): o letreiro trocava um tico ANTES do
@@ -4694,7 +6167,23 @@ int assrender_desenhar(double posSeg, int atrasoMs, float alpha,
       /* Cena leve com quadros caros (mascaras do polegar: 50-65 ms no log 15):
        * 3 quadros a frente, senao dois seguidos chegam um quadro tarde. */
       { double pico; __atomic_load(&assRenderPico, &pico, __ATOMIC_RELAXED);
-        if (pico > 40.0 && q < 3) q = 3; }
+        if (pico > 40.0 && q < 3) q = 3;
+        /* Every frame Auto in a busy scene (02/12/2026): the averages fit,
+         * the spikes did not. A new sign's first frame (its rigid layers
+         * drawn for the first time) took 127-165 ms at TV speed, the worker
+         * fell 3+ frames behind and skipped them: 152 of 197 changes shown.
+         * At least 8 frames (1/3 s) ahead, busy or not: the spike comes when
+         * a sign first appears, before the peak or the busy flag can say so
+         * (busy only: 28 skips, 153 ms late; always: 13, never late); more
+         * for a recent bigger peak, up to the queue. */
+        if (ASS_NOVO) {
+          long long qp = (long long)ceil(pico * 1.25 * fps / 1000.0) + 1;
+          if (qp < 8) qp = 8;
+          if (qp > ASS_FILA_MAX - 1) qp = ASS_FILA_MAX - 1;
+          if (qp > q) q = qp;
+          { int ad = (int)llround((double)q * 1000.0 / fps), mx = __atomic_load_n(&assAdianteMax, __ATOMIC_RELAXED);
+            if (ad > mx) __atomic_store_n(&assAdianteMax, ad, __ATOMIC_RELAXED); }
+        } }
       pedido = ass_na_grade(agora + llround((double)q * 1000.0 / fps));
     } else pedido = ass_na_grade(agora + adiante); }
   ass_gl_trava(&assFilaTrava);
@@ -4768,6 +6257,16 @@ int assrender_desenhar(double posSeg, int atrasoMs, float alpha,
       ass_fila_tirar_locked(0, &novo);
       quadroNovo = 1;
       assMed.trocas++;
+      { double fps = ass_fps();   // [ass] 10s timing
+        long long tarde = agora - novo.ms;
+        if (saltou) tmUltMs = LLONG_MIN;
+        if (fps > 0 && tmUltMs != LLONG_MIN) {
+          long long g = llround((double)(novo.ms - tmUltMs) * fps / 1000.0);
+          tmPasso[g < 1 ? 0 : g > 4 ? 4 : g]++;
+        }
+        tmUltMs = novo.ms;
+        tm_hist(tmTroca, tarde);
+        if (tarde > tmTrocaMax) tmTrocaMax = tarde; }
     } }
   reset = assTexResetar; assTexResetar = 0;
   corAtiva = assCorAtiva; cr = assCorR; cg = assCorG; cb = assCorB;   // read under the lock (new path)
@@ -4986,6 +6485,7 @@ void assrender_fios_ambiente(void) {}
 int assrender_adicionar_fonte(const char *nome, const void *dados, size_t tamanho) {
   (void)nome; (void)dados; (void)tamanho; return 0;
 }
+int assrender_fontes_tarde(void) { return 0; }
 void assrender_definir_cor(int enabled, int r, int g, int b) {
   (void)enabled; (void)r; (void)g; (void)b;
 }

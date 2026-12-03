@@ -1041,10 +1041,10 @@ index 0000000..fb245ee
 +#undef RESCALE_AB
 +#undef RESCALE_C
 diff --git a/libass/ass.h b/libass/ass.h
-index 851ca7c..4a5b4c6 100644
+index 851ca7c..39b6f70 100644
 --- a/libass/ass.h
 +++ b/libass/ass.h
-@@ -848,6 +848,71 @@ void *ass_malloc(size_t size);
+@@ -848,6 +848,103 @@ void *ass_malloc(size_t size);
   */
  void ass_free(void *ptr);
  
@@ -1052,9 +1052,9 @@ index 851ca7c..4a5b4c6 100644
 + * Nuvio TPK additions (tools/tpk/libass-nv). Not upstream API.
 + */
 +#define ASS_NV_API 1
-+/* libass-hybrid-test: this libass is Laskco/mpvNova-libass b620927 (event
-+ * threads, clip culling with the moving-clip guard) + the libass-nv patches. */
-+#define ASS_NV_HYBRID "mpvNova-libass b620927 + libass-nv"
++/* This libass is Laskco/mpvNova-libass 6a7c6c9 (event threads, clip culling
++ * with its moving-clip guard, event/plateau caches) + the libass-nv patches. */
++#define ASS_NV_HYBRID "mpvNova-libass 6a7c6c9 + libass-nv"
 +/* The armv7 NEON engine in use: 1 = Nuvio's neon32, 2 = mpvNova's, 0 = not armv7. */
 +int ass_nv_armv7_engine(void);
 +
@@ -1108,10 +1108,42 @@ index 851ca7c..4a5b4c6 100644
 +unsigned long long ass_nv_image_key(const ASS_Image *img);
 +
 +/*
++ * Nuvio (01/12/2026): an id of the image's PIXELS. Two images with the same id
++ * and the same w/h hold the same bytes, also across frames and renderers: the
++ * pixels belong to a cache entry that never changes while it lives, and a
++ * rebuilt entry gets a new id. The app reuses its own copy of the last frame's
++ * picture instead of copying it again. 0 = no bitmap.
++ */
++#define ASS_NV_API_IMAGE_ID 1
++unsigned long long ass_nv_image_id(const ASS_Image *img);
++
++/*
 + * 1 = dialogue lines are not drawn (the app draws them as its own text);
 + * signs and songs (libass's rule or ASS_Event.nv_sign) still are.
 + */
 +void ass_nv_set_skip_dialogue(ASS_Renderer *priv, int skip);
++
++/*
++ * Nuvio (02/12/2026): outline level of detail. Outlines of 256+ points (rough
++ * or detailed fonts, big drawings) are simplified once per screen scale to
++ * `tol` 1/64 px before they are rasterized, kept with the outline, so an
++ * animated transform no longer walks thousands of sub-pixel segments every
++ * frame. 0 = off (the default, libass as before); 8 = 1/8 px (Apothecary OP:
++ * 1.9x faster, largest pixel change 10/255). Changing it empties the caches.
++ */
++#define ASS_NV_API_OUTLINE_LOD 1
++void ass_nv_set_outline_lod(ASS_Renderer *priv, int tol);
++
++/*
++ * Nuvio (02/12/2026): mpvNova's edge mode (LIBASS_EXPERIMENTAL_EDGES) set by
++ * the app at run time. 0 = libass as before; 1 and 2 = coarser rasterizer
++ * tolerance, cheaper blur methods, outline simplification and clip shortcuts
++ * (pixels change: S95C test option). The environment variable still sets the
++ * starting level. Changing it empties the caches.
++ */
++#define ASS_NV_API_EDGES 1
++void ass_nv_set_edges(ASS_Renderer *priv, int level);
++int ass_nv_get_edges(ASS_Renderer *priv);
 +
  #undef ASS_DEPRECATED
  #undef ASS_DEPRECATED_ENUM
@@ -1210,30 +1242,93 @@ index 6a71267..99d23ed 100644
  #endif
      ASS_CPU_FLAG_ALL           = 0x0FFF,
      ASS_FLAG_LARGE_TILES       = 0x1000,
+diff --git a/libass/ass_cache.h b/libass/ass_cache.h
+index c16bd40..b2d521e 100644
+--- a/libass/ass_cache.h
++++ b/libass/ass_cache.h
+@@ -32,6 +32,7 @@ typedef uint64_t ass_hashcode;
+ 
+ typedef struct {
+     Bitmap bm, bm_o, bm_s;
++    uint64_t nv_serial;   // Nuvio: unique per built composite (ass_nv_image_id)
+ } CompositeHashValue;
+ 
+ typedef struct {
+diff --git a/libass/ass_cache_template.h b/libass/ass_cache_template.h
+index c959460..fac8b76 100644
+--- a/libass/ass_cache_template.h
++++ b/libass/ass_cache_template.h
+@@ -164,6 +164,7 @@ START(event, event_hash_key)
+     GENERIC(int, margin_v)
+     GENERIC(long long, plateau_from)
+     GENERIC(long long, plateau_until)
++    GENERIC(int, nv_sign)   // Nuvio 0004: ASS_Event.nv_sign (1 sign, -1 dialogue, 0 libass's rule)
+     STRING(effect)
+     STRING(text)
+ END(EventHashKey)
 diff --git a/libass/ass_render.c b/libass/ass_render.c
-index 938cfb3..9944d6b 100644
+index 022c332..498722d 100644
 --- a/libass/ass_render.c
 +++ b/libass/ass_render.c
-@@ -165,6 +165,10 @@ ASS_Renderer *ass_renderer_init(ASS_Library *library)
-     priv->ftlibrary = ft;
-     const char *edges = getenv("LIBASS_EXPERIMENTAL_EDGES");
-     priv->experimental_edges = edges ? (!strcmp(edges, "2") ? 2 : (!strcmp(edges, "1") ? 1 : 0)) : 0;
-+    {
-+        const char *crop = getenv("ASS_NV_CLIP_CROP");
-+        priv->nv_clip_crop_always = crop && !strcmp(crop, "always");
-+    }
-     if (priv->experimental_edges)
-         ass_msg(library, MSGL_INFO, "Experimental ASS edge processing enabled (level %d)",
-                 priv->experimental_edges);
-@@ -280,6 +284,7 @@ static ASS_Image *my_draw_bitmap(unsigned char *bitmap, int bitmap_w,
+@@ -125,9 +125,14 @@ static bool render_context_init(RenderContext *state, ASS_Renderer *priv)
+                                          priv->cache.shape_cache)))
+         return false;
+ 
+-    int tolerance = priv->experimental_edges >= 2 ? 4 * RASTERIZER_PRECISION :
+-                    (priv->experimental_edges ? 2 * RASTERIZER_PRECISION : RASTERIZER_PRECISION);
+-    return ass_rasterizer_init(&priv->engine, &state->rasterizer, tolerance);
++    return ass_rasterizer_init(&priv->engine, &state->rasterizer,
++                               ass_nv_edges_tolerance(priv->experimental_edges));
++}
++
++int ass_nv_edges_tolerance(int edges)
++{
++    return edges >= 2 ? 4 * RASTERIZER_PRECISION :
++           (edges ? 2 * RASTERIZER_PRECISION : RASTERIZER_PRECISION);
+ }
+ 
+ static void render_context_done(RenderContext *state)
+@@ -267,6 +272,13 @@ void ass_renderer_done(ASS_Renderer *render_priv)
+     free(render_priv);
+ }
+ 
++// Nuvio: serials for ass_nv_image_id, unique in the process.
++static uint64_t nv_serial_seq;
++static uint64_t nv_serial_next(void)
++{
++    return __atomic_add_fetch(&nv_serial_seq, 1, __ATOMIC_RELAXED);
++}
++
+ /**
+  * \brief Create a new ASS_Image
+  * Parameters are the same as ASS_Image fields.
+@@ -295,6 +307,8 @@ static ASS_Image *my_draw_bitmap(unsigned char *bitmap, int bitmap_w,
      ass_cache_inc_ref(source);
      img->buffer = source ? NULL : bitmap;
      img->ref_count = 0;
 +    img->nv_key = 0;
++    img->nv_serial = source ? source->nv_serial : nv_serial_next();
  
      return &img->result;
  }
-@@ -1013,6 +1018,18 @@ static void blend_vector_clip(RenderContext *state, ASS_Image *head)
+@@ -307,6 +321,8 @@ static ASS_Image *clone_image(const ASS_Image *img, void *holder)
+         return NULL;
+     clone->result = *img;
+     clone->result.next = NULL;
++    clone->nv_key = ((const ASS_ImagePriv *) img)->nv_key;   // Nuvio 0004
++    clone->nv_serial = ((const ASS_ImagePriv *) img)->nv_serial;
+     clone->source = holder;
+     ass_cache_inc_ref(holder);
+     clone->buffer = NULL;
+@@ -1095,6 +1111,7 @@ static void blend_vector_clip(RenderContext *state, ASS_Image *head)
+         priv->buffer = cur->bitmap = nbuffer;
+         ass_cache_dec_ref(priv->source);
+         priv->source = NULL;
++        priv->nv_serial = nv_serial_next();   // new pixels
+     }
+ }
+ 
+@@ -1102,6 +1119,18 @@ static void blend_vector_clip(RenderContext *state, ASS_Image *head)
   * \brief Convert TextInfo struct to ASS_Image list
   * Splits glyphs in halves when needed (for \kf karaoke).
   */
@@ -1252,12 +1347,13 @@ index 938cfb3..9944d6b 100644
  static ASS_Image *render_text(RenderContext *state)
  {
      ASS_Image *head;
-@@ -1022,33 +1039,38 @@ static ASS_Image *render_text(RenderContext *state)
+@@ -1112,33 +1141,39 @@ static ASS_Image *render_text(RenderContext *state)
  
      for (unsigned i = 0; i < n_bitmaps; i++) {
          CombinedBitmapInfo *info = &bitmaps[i];
--        if (!info->bm_s || state->border_style == 4)
-+        if (!info->bm_s || state->border_style == 4 || !(info->nv_parts & 4))
+-        if (!info->bm_s || state->border_style == 4 || _a(info->c[3]) >= alpha_skip)
++        if (!info->bm_s || state->border_style == 4 || _a(info->c[3]) >= alpha_skip ||
++            !(info->nv_parts & 4))
              continue;
  
 +        ASS_Image **from = tail;
@@ -1269,8 +1365,8 @@ index 938cfb3..9944d6b 100644
  
      for (unsigned i = 0; i < n_bitmaps; i++) {
          CombinedBitmapInfo *info = &bitmaps[i];
--        if (!info->bm_o)
-+        if (!info->bm_o || !(info->nv_parts & 2))
+-        if (!info->bm_o || _a(info->c[2]) >= alpha_skip)
++        if (!info->bm_o || _a(info->c[2]) >= alpha_skip || !(info->nv_parts & 2))
              continue;
  
          if ((info->effect_type == EF_KARAOKE_KO)
@@ -1294,15 +1390,15 @@ index 938cfb3..9944d6b 100644
  
          if ((info->effect_type == EF_KARAOKE)
                  || (info->effect_type == EF_KARAOKE_KO)) {
-@@ -1071,6 +1093,7 @@ static ASS_Image *render_text(RenderContext *state)
-             tail =
+@@ -1163,6 +1198,7 @@ static ASS_Image *render_text(RenderContext *state)
                  render_glyph(state, info->bm, info->x, info->y, info->c[0],
                               0, 1000000, tail, IMAGE_TYPE_CHARACTER, info->image);
+         }
 +        tail = nv_key_images(state, from, tail, 2, i);
      }
  
      *tail = 0;
-@@ -1123,7 +1146,7 @@ static ASS_Style *handle_selective_style_overrides(RenderContext *state,
+@@ -1215,7 +1251,7 @@ static ASS_Style *handle_selective_style_overrides(RenderContext *state,
      *new = *rstyle;
  
      state->apply_font_scale =
@@ -1311,8 +1407,8 @@ index 938cfb3..9944d6b 100644
  
      // On positioned events, do not apply most overrides.
      if (explicit)
-@@ -1342,6 +1365,15 @@ init_render_context(RenderContext *state, ASS_Event *event)
-     ass_apply_transition_effects(state);
+@@ -1450,6 +1486,15 @@ init_render_context(RenderContext *state, ASS_Event *event)
+     }
      state->explicit = state->evt_type != EVENT_NORMAL ||
                        ass_event_has_hard_overrides(event->Text);
 +    /* Nuvio 0004: a sign for the app's dialogue settings (opacity, size,
@@ -1327,55 +1423,52 @@ index 938cfb3..9944d6b 100644
  
      ass_reset_render_context(state, NULL);
      state->alignment = state->style->Alignment;
-@@ -1578,6 +1610,37 @@ static void calc_transform_matrix(RenderContext *state,
-  */
- static double restore_blur(int qblur);
+@@ -2008,11 +2053,13 @@ static bool copy_or_simplify_outline(ASS_Outline *dst, const ASS_Outline *src,
+ static const ASS_Outline *select_outline_lod(OutlineHashValue *ov,
+                                              const BitmapHashKey *k,
+                                              const double m[3][3],
+-                                             int edges,
++                                             int edges, int lod_tol,
+                                              bool *pre_simplified)
+ {
+     *pre_simplified = false;
+-    if (!edges ||
++    /* Nuvio (02/12/2026): lod_tol = ass_nv_set_outline_lod, the same
++     * simplification without the rest of the edge mode. */
++    if ((!edges && !lod_tol) ||
+         (ov->outline[0].n_points < 256 && ov->outline[1].n_points < 256))
+         return ov->outline;
  
-+/* Nuvio hybrid: mpvNova crops a glyph or drawing to its vector clip and puts
-+ * the crop window in the bitmap key. With a clip that moves from frame to
-+ * frame over the same outline (wipes and reveals, frame-by-frame clipped
-+ * signs) every frame then misses the bitmap and composite caches and redoes
-+ * the rasterizer and the blur: on a blurred full-screen drawing under a
-+ * moving clip that was 3x slower than stock libass. This remembers, per
-+ * renderer, the last crop window of each outline+transform; once it changes,
-+ * that outline is drawn uncropped (stock libass: cached once, clipped
-+ * afterwards by blend_vector_clip), which gives the same bytes. */
-+static bool nv_clip_moving(ASS_Renderer *r, const BitmapHashKey *k,
-+                           int64_t x0, int64_t y0, int64_t x1, int64_t y1)
-+{
-+    uint64_t h = 1469598103934665603ULL;
-+    const uint64_t v[8] = {
-+        (uint64_t) (uintptr_t) k->outline,
-+        (uint64_t) (uint32_t) k->offset.x   << 32 | (uint32_t) k->offset.y,
-+        (uint64_t) (uint32_t) k->matrix_x.x << 32 | (uint32_t) k->matrix_x.y,
-+        (uint64_t) (uint32_t) k->matrix_y.x << 32 | (uint32_t) k->matrix_y.y,
-+        (uint64_t) (uint32_t) k->matrix_z.x << 32 | (uint32_t) k->matrix_z.y,
-+        0, 0, 0 };
-+    for (int i = 0; i < 5; i++) { h ^= v[i]; h *= 1099511628211ULL; h ^= h >> 29; }
-+    NvClipMemo *m = &r->nv_clip_memo[(h ^ (h >> 32)) % NV_CLIP_MEMO];
-+    if (m->h != h) {
-+        m->h = h; m->x0 = x0; m->y0 = y0; m->x1 = x1; m->y1 = y1; m->moving = 0;
-+        return false;
-+    }
-+    if (!m->moving && (m->x0 != x0 || m->y0 != y0 || m->x1 != x1 || m->y1 != y1))
-+        m->moving = 1;
-+    return m->moving;
-+}
-+
- static void set_bitmap_clip(RenderContext *state, GlyphInfo *info,
-                             ASS_Vector pos, BitmapHashKey *key,
-                             const FilterDesc *filter)
-@@ -1636,6 +1699,9 @@ static void set_bitmap_clip(RenderContext *state, GlyphInfo *info,
-     int64_t y1 = (int64_t) ceil(cmax_y) - pos.y + pad_y;
-     if (x0 < INT32_MIN || y0 < INT32_MIN || x1 > INT32_MAX || y1 > INT32_MAX)
-         return;
-+    if (!state->renderer->nv_clip_crop_always &&
-+        nv_clip_moving(state->renderer, key, x0, y0, x1, y1))
-+        return;
-     key->clip_min = (ASS_Vector) {x0, y0};
-     key->clip_max = (ASS_Vector) {x1, y1};
-     key->clip_align = FFMAX(align_x, align_y);
-@@ -2862,6 +2928,24 @@ static void render_and_combine_glyphs(RenderContext *state,
+@@ -2032,7 +2079,7 @@ static const ASS_Outline *select_outline_lod(OutlineHashValue *ov,
+     if (!(max_scale > 1e-6) || !isfinite(max_scale))
+         return ov->outline;
+ 
+-    double screen_tol = edges >= 2 ? 96.0 : 64.0;
++    double screen_tol = lod_tol ? lod_tol : edges >= 2 ? 96.0 : 64.0;
+     double raw_tol = screen_tol / max_scale;
+     if (!(raw_tol >= 8.0) || !isfinite(raw_tol))
+         return ov->outline;
+@@ -2082,6 +2129,7 @@ size_t ass_bitmap_construct(void *key, void *value, void *priv)
+     bool pre_simplified = false;
+     const ASS_Outline *src_ol = select_outline_lod(k->outline, k, m,
+                                                    state->renderer->experimental_edges,
++                                                   state->renderer->nv_lod_tol,
+                                                    &pre_simplified);
+ 
+     ASS_Rect clip = {k->clip_min.x, k->clip_min.y, k->clip_max.x, k->clip_max.y};
+@@ -3135,6 +3183,11 @@ static void set_composite_viewport(RenderContext *state, CombinedBitmapInfo *inf
+          (has_vector_clip && area >= 16 * 1024 &&
+           visible <= area / 2 && area - visible >= 12 * 1024)) &&
+         !composite_clip_moving(renderer, info, x0, y0, x1, y1);
++    /* Nuvio: a giant run's window follows its vector clip; in edge modes it is
++     * not quantized, so a moving clip would re-blur the run every frame. */
++    if (giant_worthwhile && !clipped_worthwhile && has_vector_clip &&
++        composite_clip_moving(renderer, info, x0, y0, x1, y1))
++        giant_worthwhile = false;
+     if (giant_worthwhile || clipped_worthwhile) {
+         key->viewport = (ASS_Rect){x0, y0, x1, y1};
+         key->viewport_align = viewport_align;
+@@ -3188,6 +3241,24 @@ static void render_and_combine_glyphs(RenderContext *state,
                  flags |= FILTER_FILL_IN_BORDER;
  
              if (new_run) {
@@ -1400,7 +1493,7 @@ index 938cfb3..9944d6b 100644
                  if (nb_bitmaps >= text_info->max_bitmaps) {
                      size_t new_size = 2 * text_info->max_bitmaps;
                      if (!ASS_REALLOC_ARRAY(text_info->combined_bitmaps, new_size))
-@@ -2880,6 +2964,10 @@ static void render_and_combine_glyphs(RenderContext *state,
+@@ -3206,6 +3277,10 @@ static void render_and_combine_glyphs(RenderContext *state,
                  current_info->effect_timing = info->effect_timing;
                  current_info->leftmost_x = OUTLINE_MAX;
  
@@ -1411,7 +1504,7 @@ index 938cfb3..9944d6b 100644
                  FilterDesc *filter = &current_info->filter;
                  filter->flags = flags;
                  filter->be = info->be;
-@@ -2914,8 +3002,17 @@ static void render_and_combine_glyphs(RenderContext *state,
+@@ -3240,8 +3315,17 @@ static void render_and_combine_glyphs(RenderContext *state,
              ASS_Vector pos, pos_o;
              info->pos.x = double_to_d6(device_x + d6_to_double(info->pos.x) * render_priv->par_scale_x);
              info->pos.y = double_to_d6(device_y) + info->pos.y;
@@ -1430,7 +1523,15 @@ index 938cfb3..9944d6b 100644
  
              if (!info->bm && !info->bm_o)
                  continue;
-@@ -3215,6 +3312,7 @@ static void add_background(RenderContext *state, EventImages *event_images)
+@@ -3484,6 +3568,7 @@ size_t ass_composite_construct(void *key, void *value, void *priv)
+     CompositeHashKey *k = key;
+     CompositeHashValue *v = value;
+     memset(v, 0, sizeof(*v));
++    v->nv_serial = nv_serial_next();
+ 
+     if (ctx->base) {
+         const CompositeHashValue *base = ctx->base;
+@@ -3663,6 +3748,7 @@ static void add_background(RenderContext *state, EventImages *event_images)
      ASS_Image *img = my_draw_bitmap(nbuffer, w, h, w, left, top,
                                      clr, NULL);
      if (img) {
@@ -1438,7 +1539,7 @@ index 938cfb3..9944d6b 100644
          img->next = event_images->imgs;
          event_images->imgs = img;
      }
-@@ -3265,6 +3363,12 @@ ass_render_event(RenderContext *state, ASS_Event *event,
+@@ -3745,6 +3831,12 @@ render_event(RenderContext *state, ASS_Event *event,
      init_render_context(state, event);
      FLE_START;
  
@@ -1451,7 +1552,7 @@ index 938cfb3..9944d6b 100644
      if (!parse_events(state, event))
          return false;
  
-@@ -3467,10 +3571,23 @@ ass_render_event(RenderContext *state, ASS_Event *event,
+@@ -3949,10 +4041,23 @@ render_event(RenderContext *state, ASS_Event *event,
      event_images->event = event;
      event_images->imgs = render_text(state);
  
@@ -1476,7 +1577,60 @@ index 938cfb3..9944d6b 100644
      ass_shaper_cleanup(state->shaper, text_info);
      free_render_context(state);
      FLE_PHASE(5);
-@@ -4450,17 +4567,21 @@ static int cmp_event_layer(const void *p1, const void *p2)
+@@ -3972,13 +4077,15 @@ struct event_construct {
+ static void update_timed_plateau_hint(ASS_Renderer *render_priv, ASS_Event *event,
+                                       const RenderContext *state)
+ {
+-    ASS_RenderPriv *known = event->render_priv;
+-    if (!known) {
+-        known = event->render_priv = calloc(1, sizeof(ASS_RenderPriv));
+-        if (!known)
++    /* Nuvio 0004: two slots, one per renderer of a split render. */
++    if (!event->render_priv) {
++        event->render_priv = calloc(2, sizeof(ASS_RenderPriv));
++        if (!event->render_priv)
+             return;
+-        known->render_id = render_priv->render_id;
++        event->render_priv[0].render_id = event->render_priv[1].render_id =
++            render_priv->render_id;
+     }
++    ASS_RenderPriv *known = event->render_priv + (render_priv->nv_slot ? 1 : 0);
+     known->timed_text = event->Text;
+     known->timed_look = render_priv->look_generation;
+     known->transparent_from = 0;
+@@ -4102,7 +4209,8 @@ ass_render_event(RenderContext *state, ASS_Event *event,
+                  EventImages *event_images)
+ {
+     ASS_Renderer *render_priv = state->renderer;
+-    ASS_RenderPriv *known = event->render_priv;
++    ASS_RenderPriv *known = event->render_priv ?
++        event->render_priv + (render_priv->nv_slot ? 1 : 0) : NULL;   // Nuvio 0004
+     if (!event->Text || event->Duration < EVENT_CACHE_MIN_MS)
+         return render_event(state, event, event_images);
+ 
+@@ -4146,6 +4254,7 @@ ass_render_event(RenderContext *state, ASS_Event *event,
+         .margin_v = event->MarginV,
+         .plateau_from = key_from,
+         .plateau_until = key_until,
++        .nv_sign = event->nv_sign > 0 ? 1 : event->nv_sign == -1 ? -1 : 0,
+         .effect = { effect, strlen(effect) },
+         .text = { event->Text, text_len },
+     };
+@@ -4396,6 +4505,13 @@ static void update_look(ASS_Renderer *priv)
+     look_append_style(priv, &priv->user_override_style, false);
+     look_append_int(priv, priv->render_id);
+     look_append_int(priv, priv->experimental_edges);
++    /* Nuvio (libass-nv 0003/0004): per-renderer settings that change an
++     * event's images, so the event cache never hands back another setting's. */
++    look_append_size(priv, (size_t) (uintptr_t) priv->engine.add_bitmaps);
++    look_append_int(priv, priv->nv_dialogue_fade);
++    look_append_int(priv, priv->nv_split_pass);
++    look_append_int(priv, priv->nv_skip_dialogue);
++    look_append_int(priv, priv->nv_lod_tol);
+     look_append_size(priv, priv->num_emfonts);
+     look_append_u32(priv, ass_fontselect_generation(priv->fontselect));
+     look_append_double(priv, priv->par_scale_x);
+@@ -5447,29 +5563,33 @@ static int cmp_event_layer(const void *p1, const void *p2)
  static ASS_RenderPriv *get_render_priv(ASS_Renderer *render_priv,
                                         ASS_Event *event)
  {
@@ -1490,32 +1644,59 @@ index 938cfb3..9944d6b 100644
              return NULL;
      }
 -    if (render_priv->render_id != event->render_priv->render_id) {
+-        const char *timed_text = event->render_priv->timed_text;
+-        uint32_t timed_look = event->render_priv->timed_look;
+-        long long plateau_from = event->render_priv->plateau_from;
+-        long long plateau_until = event->render_priv->plateau_until;
+-        long long transparent_from = event->render_priv->transparent_from;
+-        long long transparent_until = event->render_priv->transparent_until;
 -        memset(event->render_priv, 0, sizeof(ASS_RenderPriv));
 -        event->render_priv->render_id = render_priv->render_id;
+-        event->render_priv->timed_text = timed_text;
+-        event->render_priv->timed_look = timed_look;
+-        event->render_priv->plateau_from = plateau_from;
+-        event->render_priv->plateau_until = plateau_until;
+-        event->render_priv->transparent_from = transparent_from;
+-        event->render_priv->transparent_until = transparent_until;
+-    }
+-
+-    return event->render_priv;
 +    ASS_RenderPriv *slot = event->render_priv + (render_priv->nv_slot ? 1 : 0);
 +    if (render_priv->render_id != slot->render_id) {
++        const char *timed_text = slot->timed_text;
++        uint32_t timed_look = slot->timed_look;
++        long long plateau_from = slot->plateau_from;
++        long long plateau_until = slot->plateau_until;
++        long long transparent_from = slot->transparent_from;
++        long long transparent_until = slot->transparent_until;
 +        memset(slot, 0, sizeof(ASS_RenderPriv));
 +        slot->render_id = render_priv->render_id;
-     }
- 
--    return event->render_priv;
++        slot->timed_text = timed_text;
++        slot->timed_look = timed_look;
++        slot->plateau_from = plateau_from;
++        slot->plateau_until = plateau_until;
++        slot->transparent_from = transparent_from;
++        slot->transparent_until = transparent_until;
++    }
++
 +    return slot;
  }
  
  static int overlap(Rect *s1, Rect *s2)
 diff --git a/libass/ass_render.h b/libass/ass_render.h
-index 86f8fd1..ad8f68a 100644
+index 7b0b92e..ea43f41 100644
 --- a/libass/ass_render.h
 +++ b/libass/ass_render.h
-@@ -54,6 +54,7 @@ typedef struct {
-     CompositeHashValue *source;
+@@ -65,6 +65,8 @@ typedef struct {
+     void *source;               // the cache value its bitmap belongs to, held
      unsigned char *buffer;
      size_t ref_count;
 +    unsigned long long nv_key;      // ass_nv_image_key (0004)
++    uint64_t nv_serial;             // Nuvio: its pixels' owner (composite serial, or its own)
  } ASS_ImagePriv;
  
  typedef struct {
-@@ -116,6 +117,7 @@ typedef struct {
+@@ -127,6 +129,7 @@ typedef struct {
      int x, y;
      Bitmap *bm, *bm_o, *bm_s;   // glyphs, outline, shadow bitmaps
      CompositeHashValue *image;
@@ -1523,7 +1704,7 @@ index 86f8fd1..ad8f68a 100644
  } CombinedBitmapInfo;
  
  typedef struct {
-@@ -286,6 +288,8 @@ struct render_context {
+@@ -309,6 +312,8 @@ struct render_context {
      int apply_font_scale;
      // whether this is assumed to be explicitly positioned
      int explicit;
@@ -1532,37 +1713,29 @@ index 86f8fd1..ad8f68a 100644
  
      double screen_scale_x;
      double screen_scale_y;
-@@ -309,6 +313,13 @@ typedef struct {
-     size_t composite_max_size;
- } CacheStore;
- 
-+#define NV_CLIP_MEMO 128
-+typedef struct {
-+    uint64_t h;
-+    int64_t x0, y0, x1, y1;
-+    int moving;
-+} NvClipMemo;
-+
- struct ass_renderer {
-     ASS_Library *library;
-     FT_Library ftlibrary;
-@@ -360,6 +371,14 @@ struct ass_renderer {
-     BlurMethodCacheEntry blur_methods[8];
-     unsigned blur_method_next;
+@@ -410,6 +415,12 @@ struct ass_renderer {
      uint64_t last_event_render_ns;
+     ClipMemoEntry clip_memo[CLIP_MEMO_SIZE];
+     ClipMemoEntry composite_clip_memo[CLIP_MEMO_SIZE];
 +
 +    int nv_dialogue_fade;           // ass_nv_set_dialogue_alpha: 0 = as authored, 255 = invisible
 +    int nv_split_pass;              // ass_nv_set_split: 0 all, 1 sharp, 2 soft
 +    int nv_slot;                    // ass_nv_set_split: collision memory slot (0/1)
-+    int nv_skip_dialogue;           // ass_nv_set_skip_dialogue
-+    // hybrid: last vector-clip crop window per outline (nv_clip_moving)
-+    NvClipMemo nv_clip_memo[NV_CLIP_MEMO];
-+    int nv_clip_crop_always;        // ASS_NV_CLIP_CROP=always: mpvNova's rule
++    int nv_skip_dialogue;
++    int nv_lod_tol;                 // ass_nv_set_outline_lod: 1/64 px, 0 = off           // ass_nv_set_skip_dialogue
  };
  
  typedef struct render_priv {
+@@ -459,4 +470,7 @@ void ass_event_pool_cache_limits(ASS_Renderer *renderer);
+ // XXX: this is actually in ass.c, includes should be fixed later on
+ void ass_lazy_track_init(ASS_Library *lib, ASS_Track *track);
+ 
++/* Nuvio: rasterizer tolerance of an edge level (ass_nv_set_edges). */
++int ass_nv_edges_tolerance(int edges);
++
+ #endif /* LIBASS_RENDER_H */
 diff --git a/libass/ass_render_api.c b/libass/ass_render_api.c
-index b351122..74f9c9c 100644
+index 7912119..05487ad 100644
 --- a/libass/ass_render_api.c
 +++ b/libass/ass_render_api.c
 @@ -25,6 +25,7 @@
@@ -1573,10 +1746,10 @@ index b351122..74f9c9c 100644
  
  static void ass_reconfigure(ASS_Renderer *priv)
  {
-@@ -266,6 +267,80 @@ bool ass_clone_render_settings(ASS_Renderer *dst, const ASS_Renderer *src,
-     dst->settings.line_spacing = src->settings.line_spacing;
+@@ -303,6 +304,123 @@ bool ass_clone_render_settings(ASS_Renderer *dst, const ASS_Renderer *src,
      dst->settings.shaper = src->settings.shaper;
      dst->settings.use_margins = src->settings.use_margins;
+     dst->render_id = src->render_id;
 +    /* Nuvio (libass-nv 0003/0004 on the event workers): the workers are
 +     * renderers of their own, so the app's per-renderer choices go with
 +     * every job: bitmap engine, dialogue opacity, split pass, dialogue skip.
@@ -1589,6 +1762,13 @@ index b351122..74f9c9c 100644
 +    dst->nv_split_pass = src->nv_split_pass;
 +    dst->nv_slot = src->nv_slot;
 +    dst->nv_skip_dialogue = src->nv_skip_dialogue;
++    dst->nv_lod_tol = src->nv_lod_tol;
++    if (dst->experimental_edges != src->experimental_edges) {
++        /* ass_nv_set_edges on the owner: its reconfigure above already
++         * emptied this worker's caches. */
++        dst->experimental_edges = src->experimental_edges;
++        dst->state.rasterizer.outline_error = ass_nv_edges_tolerance(dst->experimental_edges);
++    }
      return true;
  }
  #endif
@@ -1614,9 +1794,45 @@ index b351122..74f9c9c 100644
 +    return img ? ((const ASS_ImagePriv *) img)->nv_key : 0;
 +}
 +
++unsigned long long ass_nv_image_id(const ASS_Image *img)
++{
++    if (!img || !img->bitmap)
++        return 0;
++    uint64_t s = ((const ASS_ImagePriv *) img)->nv_serial;
++    uint64_t h = s * 0x9E3779B97F4A7C15ULL ^ (uint64_t) (uintptr_t) img->bitmap * 0xC2B2AE3D27D4EB4FULL;
++    h ^= h >> 29;
++    return h ? h : 1;
++}
++
 +void ass_nv_set_skip_dialogue(ASS_Renderer *priv, int skip)
 +{
 +    priv->nv_skip_dialogue = skip ? 1 : 0;
++}
++
++void ass_nv_set_edges(ASS_Renderer *priv, int level)
++{
++    level = level < 0 ? 0 : level > 2 ? 2 : level;
++    if (priv->experimental_edges == level)
++        return;
++    priv->experimental_edges = level;
++    priv->state.rasterizer.outline_error = ass_nv_edges_tolerance(level);
++    ass_reconfigure(priv);
++}
++
++int ass_nv_get_edges(ASS_Renderer *priv)
++{
++    return priv->experimental_edges;
++}
++
++void ass_nv_set_outline_lod(ASS_Renderer *priv, int tol)
++{
++    tol = tol <= 0 ? 0 : tol < 8 ? 8 : tol > 128 ? 128 : tol;
++    if (priv->nv_lod_tol == tol)
++        return;
++    priv->nv_lod_tol = tol;
++    /* Cached bitmaps were drawn with the old outlines; the workers see the
++     * new reconfigure_id and empty theirs too. */
++    ass_reconfigure(priv);
 +}
 +
 +int ass_nv_simd_available(void)
@@ -1654,6 +1870,23 @@ index b351122..74f9c9c 100644
 +int ass_nv_set_threads(int n) { (void) n; return 1; }
 +int ass_nv_get_threads(void) { return 1; }
 +#endif
+diff --git a/libass/ass_shaper.c b/libass/ass_shaper.c
+index 654fd25..cbc09df 100644
+--- a/libass/ass_shaper.c
++++ b/libass/ass_shaper.c
+@@ -132,7 +132,11 @@ static bool check_codepoint_allocations(ASS_Shaper *shaper, size_t new_size)
+     if (new_size > shaper->n_codepoints) {
+         if (!ASS_REALLOC_ARRAY(shaper->ctypes, new_size) ||
+ #ifdef USE_FRIBIDI_EX_API
+-            (shaper->bidi_brackets && !ASS_REALLOC_ARRAY(shaper->btypes, new_size)) ||
++            /* Nuvio: always, not only while bidi_brackets is on. A track
++             * with brackets on after one with them off (authored ASS, then
++             * an Arabic SRT) found the arrays already big enough and btypes
++             * still NULL: fribidi_get_bracket_types wrote to it (crash). */
++            !ASS_REALLOC_ARRAY(shaper->btypes, new_size) ||
+ #endif
+             !ASS_REALLOC_ARRAY(shaper->emblevels, new_size) ||
+             !ASS_REALLOC_ARRAY(shaper->cmap, new_size))
 diff --git a/libass/ass_types.h b/libass/ass_types.h
 index 4d9e0ec..ee254be 100644
 --- a/libass/ass_types.h

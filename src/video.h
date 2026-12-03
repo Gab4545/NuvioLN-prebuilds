@@ -208,6 +208,8 @@ unsigned video_abertura_geracao(void);
 // seeks the TV refused (EV_BUSCA_FALHOU). Used by player.c to hold the bar on
 // the target instead of the stale position.
 int      video_busca_em_voo(void);
+// The resume seek (player.c): on Tizen 4/5 it is not held for the first frame.
+void     video_tpk_buscar_retomada(double s);
 int      video_tpk_busca_tv(void);   // the TV's own seek still pending (no converter wait)
 unsigned video_busca_falhas(void);
 // The player is being reopened on the same source (the local fix for hidden
@@ -222,6 +224,14 @@ int      video_tpk_quadro(double *fps, int *hdr);
 // Colour of the playing MKV's video (Colour element): MatrixCoefficients and
 // Range as in the file (0 = not stated), and HDR. 0 = no MKV video track.
 int      video_tpk_cor(int *matriz, int *faixa, int *hdr);
+#endif
+#ifdef NV_WEBOS
+// webOS (video.c, ported 03/12/2026 for the intro auto-skip retry, #21): a seek
+// waiting to be sent, sent without seekDone, or waiting for its own retry; and
+// a counter of seeks the TV refused until video.c gave up (NV_SEEK_MAX). The
+// refusals video.c still retries by itself are not counted.
+int      video_busca_em_voo(void);
+unsigned video_busca_falhas(void);
 #endif
 // Measurements for the libass log (assrender.c, "[ass] 10s tv"): position
 // readings since the last call. n = arrived, fora = dropped (query older than

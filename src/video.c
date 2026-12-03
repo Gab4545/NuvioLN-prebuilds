@@ -9,6 +9,7 @@
 #include "video_escala.h"
 #include "video_reconexao.h"
 #include "video_seekretry.h"
+#include "firstframe.h"
 #include "video_dvretry.h"
 #include "video_dvaudio.h"
 #include "video_audio_mkv.h"
@@ -461,6 +462,9 @@ static int      mkvFioCapVale;
 static unsigned mkvRetrySessao;
 static char   mkvRetryUrl[NV_MEDIA_URL_MAX];   // do tamanho de urlAtual: o strcmp nao pode falhar por corte
 static Uint32 seekRetryEm;   // != 0: reenviar seekAlvo quando o relogio passar disto
+// Seeks the uMS refused until NV_SEEK_MAX gave up (video_busca_falhas). Only
+// grows, like the .tpk's counter: player.c snapshots it per playback.
+static volatile unsigned buscaDesistiu;
 static int    seekEnvAlvo, seekEnvAviso;
 static int    srcSeekable = -1, srcTrickable = -1;
 // Declarada aqui porque video_bombear a chama antes da definicao. O clang do
@@ -967,6 +971,7 @@ static volatile int bindPendente;
 // "ta lento" e impressao.
 static struct timespec t0Pedido;
 static int cronPediu, cronLoad, cronQuadro;
+static NvFirstFrame cronPrimeiro;   // the first-frame check (firstframe.h)
 static long msDesdePedido(void) {
   struct timespec a;
   clock_gettime(CLOCK_MONOTONIC, &a);
@@ -1890,6 +1895,7 @@ static int eventoPayload(const char *p, unsigned minhaSessao) {
         marco(m2);
       } else {
         seekRetryEm = 0; seekEnvEm = 0;seekView.active=0;
+        buscaDesistiu++;   // video_busca_falhas: the intro auto-skip may try once more
         marco("seek recusado: desistiu, segue tocando de onde esta");
       }
     }
@@ -1916,7 +1922,11 @@ static int eventoPayload(const char *p, unsigned minhaSessao) {
       posSeg = posNativa = v / 1000.0;
       amPublicar(v / 1000.0);
       // Primeiro quadro com avanco: o numero de inicio de verdade.
-      if (cronPediu && !cronQuadro && posSeg > 0.0) {
+      // The clock must MOVE 0.10 s from its first reading (firstframe.h, #18,
+      // ported 03/12/2026): a resumed episode reports the resume point before
+      // any frame, and "past 0 s" was true at once, so the crop re-send below
+      // and this line came before the picture.
+      if (cronPediu && !cronQuadro && nv_firstframe_step(&cronPrimeiro, 1, posSeg)) {
         cronQuadro = 1;
         printf("[video] load->primeiro quadro %lums\n", msDesdePedido());
         // #111 (LG 50UA73006LA, webOS 25): "comeca com tela preta; trocar a
@@ -2320,11 +2330,10 @@ int video_registro_negado(void) { return regNegado; }
 
 /* SLOW-TV RULES for the new subtitle engine (LG port, owner 25/11/2026):
  * the same processor class as Tizen 4-6, the same rules. webOS 4 and older
- * (2017-2019: the owner's C9 is webOS 4) count as slow: busy ASS scenes at
- * 50 % and further ahead. The default render mode follows the Tizen table
- * (assperf_tizen_definir): webOS 4 and older Low auto (as Tizen 4/5),
- * 5-6 (2020-2021) Medium auto, 7+ (webOS 22 and later) High auto, unknown
- * Medium. Once, from the first start of the player. */
+ * (2017-2019: the owner's C9 is webOS 4) count as slow: busy ASS scenes are
+ * read further ahead. The default render mode is Optimized on every TV (owner
+ * 03/12/2026; Low and Medium auto removed). Once, from the first start of
+ * the player. */
 static void assTvDefinir(void) {
 #if ASS_NOVO
   static int feito;
@@ -2334,8 +2343,8 @@ static void assTvDefinir(void) {
   w = nv_webos_major();
   assperf_tv_lenta_definir(w > 0 && w <= 4);
   assperf_tizen_definir(w <= 0 ? 0 : w <= 4 ? 4 : w <= 6 ? 6 : 7);
-  printf("[ass] webos %d: slow-TV rules %s, default render mode %s\n", w,
-         w > 0 && w <= 4 ? "on" : "off", w <= 0 ? "Medium (version unknown)" : w <= 4 ? "Low" : w <= 6 ? "Medium" : "High");
+  printf("[ass] webos %d: slow-TV rules %s, default render mode Optimized\n", w,
+         w > 0 && w <= 4 ? "on" : "off");
   fflush(stdout);
 #endif
 }
@@ -4122,7 +4131,7 @@ static int tocarInternoRota(const char *url, int comDV, int hlsLoad) {
   // A afirmacao de DV da fonte escolhida sobrevive ao reset: e ela que o bind
   // descreve ao tv.display. Sem ela, toda sessao nasceria "none".
   vidDV = dvPedido;
-  cronPediu = 1; cronLoad = 0; cronQuadro = 0;
+  cronPediu = 1; cronLoad = 0; cronQuadro = 0; nv_firstframe_reset(&cronPrimeiro);
   clock_gettime(CLOCK_MONOTONIC, &t0Pedido);
   // windowId "window_id_dummy" NAO e enfeite: com string vazia o load responde
   // returnValue:true, aloca mediaId e nunca busca o arquivo. Falha muda.
@@ -5481,6 +5490,13 @@ void video_buscar(double segundos) {
   seekAlvo = segundos;
   seekEm = SDL_GetTicks() + SEEK_REPOUSO_MS;
 }
+
+#ifdef NV_WEBOS
+// The intro auto-skip retry (player.c, #21), as on the .tpk: a seek still on
+// its way (resting, sent without seekDone, or waiting for video.c's own retry).
+int video_busca_em_voo(void) { return seekEm || seekEnvEm || seekRetryEm; }
+unsigned video_busca_falhas(void) { return buscaDesistiu; }
+#endif
 
 // Manda de fato. Chamado pelo video_bombear quando o repouso vence.
 static void seekAgora(double segundos) {

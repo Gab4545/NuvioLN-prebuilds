@@ -66,6 +66,7 @@ listas-p*.txt
 /docs/*.md
 /design/**/*.md
 /tests/*.md
+/tools/tpk/libass-hybrid/GPU-VECTORS-PLAN.md
 
 # Planos, diagnosticos e saida de ferramenta: internos, como os outros *.md.
 /.planning/

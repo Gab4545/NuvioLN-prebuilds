@@ -17,11 +17,14 @@
 
 /* The person's options start here and live in assperf.txt. Keys of the
  * removed test rows (txtres, blurres, todos_quadros, divididos, pos_inteira,
- * hinting, caches_pequenos, pequenos_100) are ignored when read and dropped on
- * the next save (owner 23/11/2026). */
+ * hinting, caches_pequenos, pequenos_100; since 02/12/2026 also indice_rapido,
+ * reuso, contorno_simples, arestas, todo_quadro, atlas, gpu_legendas,
+ * snap_parcial, copia_rapida, bloco_imagens) are
+ * ignored when read and dropped on the next save. */
 static const struct { const char *chave; int min, max, padrao; } PESSOA[AP_N] __attribute__((unused)) = {
-  [AP_ESCALA] = { "escala", 0, 7, 5 }, [AP_GAMA] = { "gamma", -20, 20, 0 }, [AP_CONTRASTE] = { "contrast", -30, 20, 0 },
+  [AP_ESCALA] = { "escala", 0, 8, 7 }, [AP_GAMA] = { "gamma", -20, 20, 0 }, [AP_CONTRASTE] = { "contrast", -30, 20, 0 },
   [AP_LIBASS] = { "libass", 0, 1, 1 }, [AP_ASSTAM] = { "asstam", 50, 200, 100 }, [AP_ASSOPAC] = { "assopac", 20, 100, 100 },
+  [AP_QUADRO] = { "quadro", 0, 1, 1 },   /* Android's Style row only */
 };
 
 static int val[AP_N] __attribute__((unused));   // read off the .tpk only by the tests
@@ -31,14 +34,14 @@ static pthread_mutex_t trava = PTHREAD_MUTEX_INITIALIZER;
 
 #if ASS_NOVO || defined(NV_ASSPERF_TESTE)
 static int valido(int id, int v) {
-  if (id == AP_ESCALA) return AP_RES_AUTO(v);
+  if (id == AP_ESCALA) return v == AP_RES_ALTO || v == AP_RES_TOTAL;
   return v >= PESSOA[id].min && v <= PESSOA[id].max;
 }
 #endif
 #if ASS_NOVO && !defined(NV_ASSPERF_TESTE)
 
 static void gravar(void) {
-  char b[256]; size_t o = 0;
+  char b[384]; size_t o = 0;
   int i;
   for (i = 0; i < AP_N && o < sizeof b; i++)
     o += (size_t)snprintf(b + o, sizeof b - o, "%s=%d\n", PESSOA[i].chave, val[i]);
@@ -57,25 +60,22 @@ static void gravar(void) {
 #if ASS_NOVO || defined(NV_ASSPERF_TESTE)
 static int valorLido(int id, int v) {
   if (id == AP_ESCALA && v == AP_RES_100_VELHO) return AP_RES_ALTO;
-  if (id == AP_ESCALA && v == AP_RES_75_VELHO) return AP_RES_MEDIO;
+  if (id == AP_ESCALA && v == AP_RES_75_VELHO) return AP_RES_ALTO;
+  /* Low and Medium auto, removed 03/12/2026: Optimized. */
+  if (id == AP_ESCALA && (v == AP_RES_BAIXO || v == AP_RES_MEDIO)) return AP_RES_ALTO;
   return v;
 }
 #endif
 
-/* Default render mode by the TV (owner 23/11/2026): Tizen 7+ High auto, 6/6.5
- * Medium auto, 4/5 Low auto; unknown Medium. Only when nothing is saved. */
-static int tizenMaior;      /* __atomic: video_tpk.c, once */
+/* Default render mode: Optimized on every TV (owner 03/12/2026; until then
+ * it went by the Tizen version). Only when nothing is saved. */
 static int escalaSalva;     /* the file had "escala" (under trava) */
 static int escala_padrao(void) {
-#ifdef NV_TPK40
-  return AP_RES_BAIXO;
-#else
-  int t = __atomic_load_n(&tizenMaior, __ATOMIC_RELAXED);
-  return t >= 7 ? AP_RES_ALTO : t == 6 ? AP_RES_MEDIO : t >= 4 ? AP_RES_BAIXO : AP_RES_MEDIO;
-#endif
+  /* Optimized on every TV (owner 03/12/2026: High worked well on Tizen 4). */
+  return AP_RES_ALTO;
 }
 void assperf_tizen_definir(int maior) {
-  __atomic_store_n(&tizenMaior, maior, __ATOMIC_RELAXED);
+  (void)maior;   /* the default is the same on every TV now */
   /* Read before the version was known and nothing saved: take the TV's default now. */
   pthread_mutex_lock(&trava);
   if (iniciado && !escalaSalva && val[AP_ESCALA] != escala_padrao()) {
@@ -353,25 +353,17 @@ static void escalas_reduzidas(int v, double *texto, double *blur) {
   assperf_grade(&alt, &pry);
   /* Scripts of 540 lines or fewer: 100 % (owner: 480p renders at 100). */
   if (pry <= 540) { *texto = 1.0; *blur = blur_limpo(1.0 + 1e-6, 1.0); return; }
-  if (v == AP_RES_ALTO) { *texto = AP_ALTO_TEXTO; *blur = blur_limpo(AP_ALTO_BLUR, AP_BLUR_TETO); }
-  else if (v == AP_RES_MEDIO) { *texto = AP_MEDIO_TEXTO; *blur = blur_limpo(AP_MEDIO_BLUR, AP_BLUR_TETO); }
-  else {
-    /* Low (owner 22/11/2026, log 1): when the text scale is clean itself (50 %
-     * of a 1080p script on a 1080 or 4K UI), the blur uses it too: one libass
-     * pass at 50 costs less than 50 + 40, and there's no split to composite. */
-    int c;
-    *texto = AP_BAIXO_TEXTO; *blur = blur_limpo(AP_BAIXO_BLUR, AP_BLUR_TETO);
-    for (c = 0; c < AP_LIMPO_N; c++)
-      if (fabs(limpo_p(c) - AP_BAIXO_TEXTO) < 1e-6) { *blur = AP_BAIXO_TEXTO; break; }
-  }
+  (void)v;   /* Optimized is the only mode that reduces */
+  *texto = AP_ALTO_TEXTO; *blur = blur_limpo(AP_ALTO_BLUR, AP_BLUR_TETO);
 }
 
 void assperf_modo_texto(char *b, int n) {
-  static const char *const NOMES[8] = { "?", "?", "?", "Medium auto", "?", "Low auto", "?", "High auto" };
+  static const char *const NOMES[8] = { "?", "?", "?", "?", "?", "?", "?", "Optimized" };
   int v = assperf_get(AP_ESCALA), alt, pry;
   double tx = 1.0, bl = 1.0;
   assperf_grade(&alt, &pry);
   escalas_reduzidas(v, &tx, &bl);
+  if (v == AP_RES_TOTAL) { snprintf(b, (size_t)n, "Full (always 100 %%, no split; frame %d px, PlayResY %d)", alt, pry); return; }
   snprintf(b, (size_t)n, "%s (busy: text %.0f / blur %.1f; px per script px %.2f / %.2f; frame %d px, PlayResY %d)",
            v >= 0 && v < 8 ? NOMES[v] : "?", tx * 100.0, bl * 100.0,
            tx * alt / pry, bl * alt / pry, alt, pry);

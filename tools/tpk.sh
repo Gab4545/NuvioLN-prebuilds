@@ -84,7 +84,7 @@ tpk_sdk
 # autoreconf on the host (the fork is a git tree, no ./configure).
 # NV_ASS_BASE=nv keeps the old 0.17.5 + tools/tpk/libass-nv/patches.
 NV_ASS_BASE=${NV_ASS_BASE:-hybrid}
-NOVA_REV=b6209274415490615baa3f01f2409cb5facda674
+NOVA_REV=6a7c6c98d713cdd07a8b5efdfc08c67b1c7d2841
 if [ "$NV_ASS_BASE" = hybrid ]; then
   NV_ASS_STAMP=$( { echo "$NOVA_REV"; cat tools/tpk/libass-hybrid/hybrid.patch tools/tpk/libass-hybrid/cflags; } | { sha256sum 2>/dev/null || shasum -a 256; } | cut -d' ' -f1)
 else

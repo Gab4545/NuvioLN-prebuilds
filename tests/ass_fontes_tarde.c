@@ -10,6 +10,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <unistd.h>
+#include <sys/wait.h>
 #include <SDL2/SDL_ttf.h>
 static size_t failSize;
 static void *checkedMalloc(size_t n) {
@@ -119,6 +120,27 @@ int main(int argc,char **argv) {
   uint64_t semFonte=current();
   CHECK(semFonte!=comFonte);
   CHECK(__atomic_load_n(&assFallbacks,__ATOMIC_RELAXED)>0);
+  // 1b) .tpk (owner 02/12/2026, log 18): the font arrives with the track on
+  // screen. No reload: the same track, drawn with the font, nothing cleared.
+  // In a child, so step 2 below still finds the fallback state. Both locks
+  // are taken across fork() so no other thread holds them in the child.
+  { pid_t pid; int st = 0;
+    pthread_mutex_lock(&assTrava); pthread_mutex_lock(&assFilaTrava);
+    pid = fork();
+    pthread_mutex_unlock(&assFilaTrava); pthread_mutex_unlock(&assTrava);
+    assert(pid >= 0);
+    if (pid == 0) {
+      ASS_Track *antes = assTrack; unsigned g = __atomic_load_n(&assTrackGeracao, __ATOMIC_ACQUIRE);
+      CHECK(assrender_adicionar_fonte("attached-late.ttf",bold,boldN));
+      CHECK(assrender_fontes_tarde()>0);
+      CHECK(assTrack==antes && __atomic_load_n(&assTrackGeracao,__ATOMIC_ACQUIRE)==g);   // not reloaded
+      CHECK(current()==comFonte);
+      CHECK(__atomic_load_n(&assFallbacks,__ATOMIC_RELAXED)==0&&!assFonteNovaTarde);
+      CHECK(assrender_fontes_tarde()==0);   // nothing left to redo
+      _exit(0);
+    }
+    assert(waitpid(pid, &st, 0) == pid);
+    CHECK(WIFEXITED(st) && WEXITSTATUS(st) == 0); }
   // 2) The attached font arrives; the next delivery carries the same script.
   CHECK(assrender_adicionar_fonte("attached-late.ttf",bold,boldN));
   CHECK(assrender_carregar(doc,strlen(doc),1));ass_set_frame_size(assRenderer,640,360);

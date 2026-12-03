@@ -107,6 +107,8 @@
 #include "descoberta.h"
 #include "trakt.h"
 #include "player.h"
+#include "assperf.h"
+#include "telalead.h"
 #include "retomamorna.h"
 #include "ilha.h"
 #include "resolucao.h"
@@ -2042,7 +2044,7 @@ int main(int argc, char **argv) {
         fflush(stdout);
       }
       player_ciclo_evento(e.type);
-      if (e.type == SDL_APP_DIDENTERFOREGROUND) { atualizacao_retomou(); quadroc_suspendeu(&quadroRel); }
+      if (e.type == SDL_APP_DIDENTERFOREGROUND) { atualizacao_retomou(); quadroc_suspendeu(&quadroRel); telalead_esquecer(); }
 #ifdef NV_WEBOS
       if (e.type == SDL_APP_WILLENTERBACKGROUND || e.type == SDL_APP_DIDENTERBACKGROUND)
         player_webos_janela(1, "app to background");
@@ -2420,6 +2422,11 @@ int main(int argc, char **argv) {
     } else
 #endif
     {
+#if defined(NV_ANDROID) && ASS_NOVO
+    /* Screen look-ahead (telalead.h): while a video plays with Frame sync on,
+     * remember this frame so Android can say when it was really shown. */
+    if (player_aberto() && player_com_video() && assperf_get(AP_QUADRO)) telalead_antes_troca();
+#endif
     SDL_GL_SwapWindow(win);
 #ifndef __EMSCRIPTEN__
     { unsigned wait = player_frame_wait(playerClockUi, SDL_GetTicks() - frameStarted);

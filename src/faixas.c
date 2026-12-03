@@ -878,6 +878,7 @@ static int queimando(void) { return 0; }
 #endif
 static int extMenu(void);
 static int tbaVis(void) { return nTba() && !extMenu(); }
+static unsigned extAprendVer;   // audioext_aprendidos_geracao() the list was built at
 #ifdef NV_DOADOR
 static int extMenu(void) {
   if (queimando()) return 0;
@@ -925,6 +926,20 @@ static void extMontar(int forcar) {
   AudioExtOpcoes o;
   if (!extMenu() || !stream_lista_do_alvo_atual()) { extAllN = 0; extListaN = -1; return; }
 #ifdef NV_DOADOR
+  // The version playing as the donor: its tracks' languages, from its own
+  // header (owner 03/12: a Persian version whose label names no language sat
+  // under Unknown, and the Persian row it was playing counted 0). Once a
+  // second; audioext_aprender_idiomas bumps the generation only for news.
+  { static Uint32 visto;
+    Uint32 t = SDL_GetTicks();
+    if (audioext_tocando() && audioext_url()[0] && (!visto || t - visto >= 1000u)) {
+      DoaRendicao r[AUDIOEXT_FAIXAS_MAX];
+      const char *l[AUDIOEXT_FAIXAS_MAX];
+      int nr = doa_rendicoes(r, AUDIOEXT_FAIXAS_MAX), k = 0;
+      visto = t ? t : 1;
+      for (int i = 0; i < nr; i++) if (r[i].fonte && r[i].lingua[0]) l[k++] = r[i].lingua;
+      audioext_aprender_idiomas(audioext_url(), l, k);
+    } }
 #else
   if (exEpN > 0) audioextep_estado();   // takes in the list that came back
   n = extFontesN();
@@ -932,6 +947,7 @@ static void extMontar(int forcar) {
   // A source's state changed too (marked not cached after a debrid
   // placeholder), or Settings > Addons.
   if (!forcar && extGeracao == stream_lista_geracao() && extListaN == n && extRevisao == stream_revisao() &&
+      extAprendVer == audioext_aprendidos_geracao() &&
 #ifdef NV_DOADOR
       extAddonsVer == audioext_addons_versao()) return;
   // At most every 400 ms while the sheet is open (owner 25/11, Fight Club's
@@ -945,6 +961,7 @@ static void extMontar(int forcar) {
       extAddonsVer == audioext_addons_versao() && extEpVisto == exEpN && extEpGerVisto == audioextep_geracao()) return;
 #endif
   extGeracao = stream_lista_geracao(); extRevisao = stream_revisao(); extAddonsVer = audioext_addons_versao();
+  extAprendVer = audioext_aprendidos_geracao();
 #ifdef NV_DOADOR
 #else
   extEpVisto = exEpN; extEpGerVisto = audioextep_geracao();
@@ -989,6 +1006,19 @@ static void extMontar(int forcar) {
         stream_audioext_versao(st, extVersao[i], sizeof extVersao[i]);
         extImpressao[i] = h; extLido[i] = 1;
       } }
+    // What the file itself said (hold-OK probe, or its donor session): the
+    // label may name no language at all, or not this one.
+    if (st) {
+      char ap[AUDIOEXT_IDIOMAS][8];
+      int na = audioext_idiomas_aprendidos(st->url, ap, AUDIOEXT_IDIOMAS);
+      for (int j = 0; j < na; j++) {
+        AudioExtEntrada *e = &extEnt[i];
+        int dup = 0;
+        for (int q = 0; q < e->nIdiomas && !dup; q++)
+          dup = !strcasecmp(e->idiomas[q], ap[j]) || ling_casa(e->idiomas[q], ap[j]) || ling_casa(ap[j], e->idiomas[q]);
+        if (!dup && e->nIdiomas < AUDIOEXT_IDIOMAS) snprintf(e->idiomas[e->nIdiomas++], sizeof e->idiomas[0], "%s", ap[j]);
+      }
+    }
     extEnt[i].atual = i == atual || (st && urlVideo && urlVideo[0] && !strcmp(st->url, urlVideo));
     extEnt[i].foraFiltro = st && !audioext_addon_ligado(st->addonChave);
   }
@@ -1798,7 +1828,8 @@ static void extUsar(const AudioExtCand *c, const AudioExtFaixa *faixa) {
   // The pick first: the series memory takes the series from the mark it sets
   // (the first pick of an episode had none, and nothing was remembered).
 #ifdef NV_DOADOR
-  audioext_escolher(st->url, st->cabecalhos, st->rotulo, c->idioma);
+  // From the hold-OK track list: that track's language (the version's own may be none).
+  audioext_escolher(st->url, st->cabecalhos, st->rotulo, faixa && faixa->idioma[0] ? faixa->idioma : c->idioma);
 #else
   const char *idioma = faixa && ling_tem_nome(faixa->idioma) ? faixa->idioma : c->idioma;
   audioext_escolher(st->url, st->cabecalhos, st->rotulo, idioma);

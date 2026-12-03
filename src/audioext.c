@@ -8,6 +8,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <strings.h>
 #include <time.h>
 
 static char alvoAtual[64], alvoMarca[64];
@@ -413,6 +414,14 @@ static void *sondaFio(void *arg) {
   SondaPedido *p = arg;
   AudioExtFaixa f[AUDIOEXT_FAIXAS_MAX];
   int n = sondaFn ? sondaFn(p->url, p->cab, f, AUDIOEXT_FAIXAS_MAX) : -1;
+  // The version's languages, as its header says: before the menu sees the
+  // tracks, so the list that follows has them.
+  if (n > 0) {
+    const char *l[AUDIOEXT_FAIXAS_MAX];
+    int k = 0;
+    for (int i = 0; i < n && i < AUDIOEXT_FAIXAS_MAX; i++) if (f[i].idioma[0]) l[k++] = f[i].idioma;
+    audioext_aprender_idiomas(p->url, l, k);
+  }
   pthread_mutex_lock(&sondaLock);
   if (p->ger == sondaGer) {
     sondaN = n == AUDIOEXT_SONDA_PLACEHOLDER ? n : n < 0 ? -1 : n;
@@ -449,6 +458,65 @@ int audioext_sonda_resultado(unsigned ger, AudioExtFaixa *out, int max) {
   if (n > 0) { if (n > max) n = max; memcpy(out, sondaFaixas, (size_t)n * sizeof *out); }
   pthread_mutex_unlock(&sondaLock);
   return n;
+}
+/* Learned languages: a small ring by the URL's hash (a 64-bit FNV-1a; a long
+ * debrid link is not kept twice). The probe thread writes, the UI reads. */
+#define APRENDIDOS_MAX 32
+#define APRENDIDOS_IDIOMAS 8
+static struct { uint64_t h; int n; char cod[APRENDIDOS_IDIOMAS][8]; } aprendidos[APRENDIDOS_MAX];
+static int aprendidosProx;
+static unsigned aprendidosGer;
+static pthread_mutex_t aprendidosLock = PTHREAD_MUTEX_INITIALIZER;
+static uint64_t urlHash(const char *u) {
+  uint64_t h = 1469598103934665603ull;
+  for (; *u; u++) h = (h ^ (unsigned char)*u) * 1099511628211ull;
+  return h ? h : 1;
+}
+static int aprendidoIdx(uint64_t h) {
+  for (int i = 0; i < APRENDIDOS_MAX; i++) if (aprendidos[i].h == h) return i;
+  return -1;
+}
+int audioext_aprender_idiomas(const char *url, const char *const *cods, int n) {
+  uint64_t h;
+  int i, novo = 0, total;
+  if (!url || !*url || !cods || n <= 0) return 0;
+  h = urlHash(url);
+  pthread_mutex_lock(&aprendidosLock);
+  if ((i = aprendidoIdx(h)) < 0) {
+    i = aprendidosProx; aprendidosProx = (aprendidosProx + 1) % APRENDIDOS_MAX;
+    memset(&aprendidos[i], 0, sizeof aprendidos[i]);
+    aprendidos[i].h = h;
+  }
+  for (int k = 0; k < n; k++) {
+    const char *c = cods[k];
+    int j, dup = 0;
+    if (!c || !*c || !strcasecmp(c, "und") || !strcasecmp(c, "mis") || !strcasecmp(c, "zxx") || !strcasecmp(c, "mul")) continue;
+    for (j = 0; j < aprendidos[i].n; j++) if (!strncasecmp(aprendidos[i].cod[j], c, sizeof aprendidos[i].cod[j] - 1)) dup = 1;
+    if (dup || aprendidos[i].n >= APRENDIDOS_IDIOMAS) continue;
+    snprintf(aprendidos[i].cod[aprendidos[i].n++], sizeof aprendidos[i].cod[0], "%.7s", c);
+    novo = 1;
+  }
+  if (novo) aprendidosGer++;
+  total = aprendidos[i].n;
+  pthread_mutex_unlock(&aprendidosLock);
+  if (novo) { printf("[ext-audio] languages learned from the file for this version: %d\n", total); fflush(stdout); }
+  return novo;
+}
+int audioext_idiomas_aprendidos(const char *url, char out[][8], int max) {
+  int i, n = 0;
+  if (!url || !*url || !out || max <= 0) return 0;
+  pthread_mutex_lock(&aprendidosLock);
+  if ((i = aprendidoIdx(urlHash(url))) >= 0)
+    for (n = 0; n < aprendidos[i].n && n < max; n++) snprintf(out[n], 8, "%s", aprendidos[i].cod[n]);
+  pthread_mutex_unlock(&aprendidosLock);
+  return n;
+}
+unsigned audioext_aprendidos_geracao(void) {
+  unsigned g;
+  pthread_mutex_lock(&aprendidosLock);
+  g = aprendidosGer;
+  pthread_mutex_unlock(&aprendidosLock);
+  return g;
 }
 int audioext_tem_marca(void) { return urlMarca[0] != 0; }
 const char *audioext_idioma(void) { return idiomaMarca; }

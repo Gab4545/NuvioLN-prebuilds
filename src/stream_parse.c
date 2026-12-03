@@ -477,7 +477,7 @@ static int faixaIdiomaTextoConhecido(const char *p, const char *fim) {
     "Gujarati", "Hebrew", "Hindi", "Hungarian", "Icelandic", "Indonesian",
     "Japanese", "Kannada", "Khmer", "Korean", "Latvian", "Lithuanian",
     "Macedonian", "Malay", "Malayalam", "Mandarin", "Marathi", "Nepali",
-    "Norwegian", "Persian", "Polish", "Punjabi", "Romanian", "Russian",
+    "Norwegian", "Persian", "Farsi", "\xd9\x81\xd8\xa7\xd8\xb1\xd8\xb3\xdb\x8c", "Polish", "Punjabi", "Romanian", "Russian",
     "Serbian", "Sinhala", "Slovak", "Slovenian", "Swedish", "Tamil",
     "Telugu", "Thai", "Turkish", "Ukrainian", "Urdu", "Vietnamese",
     "Basque", "Galician", "Welsh", "Filipino", "Tagalog", "Latino", "Japonês",

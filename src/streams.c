@@ -4675,7 +4675,8 @@ static const char *faixaIdiomaDoNome(const char *raw) {
     { "Hindi", "hi" }, { "Hungarian", "hu" }, { "Icelandic", "is" },
     { "Indonesian", "id" }, { "Japanese", "ja" }, { "Korean", "ko" },
     { "Latvian", "lv" }, { "Lithuanian", "lt" }, { "Malay", "ms" },
-    { "Norwegian", "no" }, { "Persian", "fa" }, { "Polish", "pl" },
+    { "Norwegian", "no" }, { "Persian", "fa" }, { "Farsi", "fa" },
+    { "\xd9\x81\xd8\xa7\xd8\xb1\xd8\xb3\xdb\x8c", "fa" }, { "Polish", "pl" },
     { "Romanian", "ro" }, { "Russian", "ru" }, { "Serbian", "sr" },
     { "Slovak", "sk" }, { "Slovenian", "sl" }, { "Swedish", "sv" },
     { "Thai", "th" }, { "Turkish", "tr" }, { "Ukrainian", "uk" },
@@ -4863,6 +4864,42 @@ static void aextJuntar(AudioExtEntrada *e, const char *cod) {
   for (int j = 0; j < e->nIdiomas; j++) if (!strcasecmp(e->idiomas[j], cod) || ling_casa(e->idiomas[j], cod) || ling_casa(cod, e->idiomas[j])) return;
   if (e->nIdiomas < AUDIOEXT_IDIOMAS) snprintf(e->idiomas[e->nIdiomas++], sizeof e->idiomas[0], "%.7s", cod);
 }
+/* Persian written out in a label ("Persian", "Farsi", "فارسی", "پارسی"): the
+ * Persian add-ons say it in words, with no flag and no declared list (owner
+ * 03/12, CopyStream). A line about subtitles ("Farsi Sub", "زیرنویس فارسی")
+ * is left out, as for the flags; the add-on's own name is blanked first.
+ * Only Persian: the other languages come from
+ * the filter and the flags above. */
+static int aextPalavraAscii(const char *l, const char *w) {
+  size_t n = strlen(w);
+  for (const char *p = l; (p = strstr(p, w)); p++)
+    if ((p == l || !isalnum((unsigned char)p[-1])) && !isalnum((unsigned char)p[n])) return 1;
+  return 0;
+}
+static void aextPersa(const char *t, const char *addon, AudioExtEntrada *e) {
+  const char *p = t;
+  char ad[96];
+  if (!t) return;
+  // The add-on's own name ("Persian Streams") says nothing of a file's audio.
+  snprintf(ad, sizeof ad, "%s", addon ? addon : "");
+  for (char *c = ad; *c; c++) *c = (char)tolower((unsigned char)*c);
+  while (*p) {
+    const char *fim = strchr(p, '\n');
+    size_t n = fim ? (size_t)(fim - p) : strlen(p);
+    char l[512];
+    snprintf(l, sizeof l, "%.*s", (int)(n < sizeof l ? n : sizeof l - 1), p);
+    for (char *c = l; *c; c++) *c = (char)tolower((unsigned char)*c);
+    if (ad[0]) for (char *q = l; (q = strstr(q, ad)); ) memset(q, ' ', strlen(ad));
+    if (!strstr(l, "sub") && !strstr(l, "legend") && !strstr(l, "\xd8\xb2\xdb\x8c\xd8\xb1\xd9\x86\xd9\x88\xdb\x8c\xd8\xb3") &&
+        (aextPalavraAscii(l, "persian") || aextPalavraAscii(l, "farsi") ||
+         strstr(l, "\xd9\x81\xd8\xa7\xd8\xb1\xd8\xb3\xdb\x8c") || strstr(l, "\xd9\xbe\xd8\xa7\xd8\xb1\xd8\xb3\xdb\x8c"))) {
+      aextJuntar(e, "fa");
+      return;
+    }
+    if (!fim) break;
+    p = fim + 1;
+  }
+}
 static void aextBandeiras(const char *t, AudioExtEntrada *e) {
   const unsigned char *p = (const unsigned char *)t;
   int leg = 0;
@@ -4983,7 +5020,9 @@ void stream_audioext_entrada(const Stream *s, AudioExtEntrada *e) {
       { "Japonês", "ja" }, { "Coreano", "ko" }, { "Chinês", "zh" } };
     for (size_t i = 0; i < sizeof LF / sizeof *LF; i++) if (filtroTem(s, FONTEFILTRO_LINGUAS, LF[i].opc)) aextJuntar(e, LF[i].cod);
     aextBandeiras(s->rotulo, e);
-    aextBandeiras(s->descricao, e); }
+    aextBandeiras(s->descricao, e);
+    aextPersa(s->rotulo, s->provedor, e);
+    aextPersa(s->descricao, s->provedor, e); }
   // Its audio can be read on its own (MP4/MOV: the sample tables point at
   // the audio, no picture bytes): first in its language (owner 17/11).
   { const char *nome = s->arquivo[0] ? s->arquivo : s->url;
@@ -6400,7 +6439,9 @@ static void fonteMarcarFaixa(int i, const AudioExtFaixa *f) {
     audioext_lembrar_serie(&id);
     audioext_lembrar_faixa_serie(f); }   // and this very track, for the next episodes
   if (player_aberto() && audioext_pedido(video_url_atual())) {
-    audioext_escolher(s->url, s->cabecalhos, s->rotulo, "");
+    // The picked track's language, as the file has it (owner 03/12: "lang="
+    // stayed empty for a Persian track).
+    audioext_escolher(s->url, s->cabecalhos, s->rotulo, f->idioma);
     audioext_definir_faixa(f->stream);
     player_toast(i18n("Loading the audio of the other version…"), 2500);
     aberta = 0;

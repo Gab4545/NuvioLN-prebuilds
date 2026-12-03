@@ -372,7 +372,10 @@ static const char *OPCOES_COD[] = {
   // #429 (2.0.6): croata, servio e bosnio, adicionados NO FIM pela regra
   // acima. Ficam fora da ordem alfabetica de proposito — a ordem e
   // compatibilidade, nao estetica.
-  "hr", "sr", "bs"
+  "hr", "sr", "bs",
+  // Persa (fa/fas/per), pela mesma regra: no fim, depois do "bs". So o valor;
+  // o nome "Persa" ja tem traducao em todas as linguas da interface.
+  "fa"
 };
 // LING_OPC_ORIGINAL e o indice do "~": fixo por compatibilidade com todo
 // ajustes.txt ja gravado (ver o comentario acima). Os idiomas novos entram

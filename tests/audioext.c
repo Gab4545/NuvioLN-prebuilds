@@ -280,6 +280,14 @@ int main(void) {
     audioext_definir_sonda(fakeSonda);
     unsigned g = audioext_sondar("https://x/a.mkv", "");
     assert(esperarSonda(g, f) == 2 && f[0].stream == 1 && !strcmp(f[1].idioma, "eng"));
+    // The probe teaches the version its languages (owner 03/12: Persian sat under Unknown).
+    { char ap[8][8]; unsigned ger = audioext_aprendidos_geracao();
+      const char *per[] = { "per", "und", "eng" };
+      assert(audioext_idiomas_aprendidos("https://x/a.mkv", ap, 8) == 2 && !strcmp(ap[0], "pol") && !strcmp(ap[1], "eng"));
+      assert(!audioext_aprender_idiomas("https://x/a.mkv", per + 2, 1) && audioext_aprendidos_geracao() == ger);   // nothing new
+      assert(audioext_aprender_idiomas("https://x/b.mkv", per, 3) && audioext_aprendidos_geracao() != ger);
+      assert(audioext_idiomas_aprendidos("https://x/b.mkv", ap, 8) == 2 && !strcmp(ap[0], "per") && !strcmp(ap[1], "eng"));
+      assert(audioext_idiomas_aprendidos("https://x/none.mkv", ap, 8) == 0); }
     assert(esperarSonda(audioext_sondar("https://x/bad.mkv", ""), f) == -1);
     assert(audioext_sonda_resultado(g, f, AUDIOEXT_FAIXAS_MAX) == -1); }  // an older request
   // The track picked before playing: set, nothing reopened, nothing pending.

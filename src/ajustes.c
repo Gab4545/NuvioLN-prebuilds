@@ -1260,7 +1260,7 @@ _Static_assert(sizeof V_IDIOMA / sizeof *V_IDIOMA == IDIOMA_N + 1,
 // vez de serem uma segunda lista escrita a mao aqui. LING_MAX_OPC e folga: se
 // linguas.c crescer, o excedente simplesmente nao aparece — melhor que ler
 // fora do vetor.
-// 36: a lista de linguas.c tem 34 entradas (2 acoes + 31 idiomas). O valor
+// 36: a lista de linguas.c tem 35 entradas (2 acoes + 32 idiomas + "~"). O valor
 // anterior era 24 e TRUNCAVA em silencio — os idiomas do fim da lista existiam
 // em linguas.c e nao apareciam na tela.
 #define LING_MAX_OPC 36
@@ -5651,7 +5651,8 @@ void ajustes_dir(const char *dir) {
       static const int L[3] = { AJ_LEG_LINGUA, AJ_LEG_LINGUA2, AJ_AUD_LINGUA };
       int k, mexeu = 0;
       for (k = 0; k < 3; k++)
-        if (viuLingua[k] && valor[L[k]] > LING_OPC_ORIGINAL) { valor[L[k]] -= 3; mexeu = 1; }
+        // So 31-33 (a janela): 34+ e de idioma novo no fim ("fa", 2.0.9).
+        if (viuLingua[k] && valor[L[k]] > LING_OPC_ORIGINAL && valor[L[k]] <= LING_OPC_ORIGINAL + 3) { valor[L[k]] -= 3; mexeu = 1; }
       if (mexeu)
         printf("[ajustes] idiomas 31+ -> -3 (migracao unica da 2.0.6, #429)\n");
       dados_gravar("idiomas-206.txt", "1\n");

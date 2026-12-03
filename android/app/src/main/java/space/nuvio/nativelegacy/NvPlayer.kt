@@ -204,6 +204,7 @@ object NvPlayer {
     @JvmStatic external fun nativeErroTexto(texto: String)
     @JvmStatic external fun nativeAudioLog(texto: String)
     /** The FFmpeg renderer's [audio-out] lines into the app log (#345). */
+    private val hdmiDiagFeito = java.util.concurrent.atomic.AtomicBoolean(false)
     @JvmStatic fun logAudioSaida(linha: String) {
         try { nativeAudioLog(linha) } catch (_: UnsatisfiedLinkError) { }
     }
@@ -1715,6 +1716,11 @@ object NvPlayer {
             Log.i(TAG, "[audio] saida=${r.saidaEscolha} stereoDownmix=${r.stereoDownmix} forcePcm=${r.stereoDownmix} " +
                 "tunnelingAllowed=${!r.stereoDownmix && r.saida?.tunelPermitido() != false} route=${r.saida?.rota()}")
             Log.i(TAG, "[player] buffer preset=$preset min=${minMs / 1000}s max=${maxMs / 1000}s teto=${bytes shr 20}MB preparo=$preparando")
+            // [hdmi-diag] once per process: what the box knows about the TV beyond Media3's route.
+            if (hdmiDiagFeito.compareAndSet(false, true)) {
+                val ctx = act.applicationContext
+                Thread({ SaidaAudioRota.diagnostico(ctx).forEach { Log.i(TAG, it); logAudioSaida(it) } }, "hdmi-diag").start()
+            }
             return r
         } catch (e: Exception) {
             soltarRecursosPreparo(r)

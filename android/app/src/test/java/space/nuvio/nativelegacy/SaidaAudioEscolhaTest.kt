@@ -44,7 +44,7 @@ class SaidaAudioEscolhaTest {
 
     @Test fun autoFallsBackToLpcmThenStereo() {
         val l = d(E.AUTO, MimeTypes.AUDIO_DTS, 6, hdmiPcm8)
-        assertEquals(E.PCM16, l.tipo); assertEquals(6, l.canais); assertFalse(l.coreOnly); assertFalse(l.forcaFfmpeg)
+        assertEquals(E.PCM16, l.tipo); assertEquals(6, l.canais); assertFalse(l.coreOnly); assertTrue(l.forcaFfmpeg)
         val s = d(E.AUTO, MimeTypes.AUDIO_DTS_HD, 8, tvSpeakers)
         assertEquals(E.PCM16, s.tipo); assertEquals(2, s.canais); assertTrue(s.coreOnly); assertTrue(s.forcaFfmpeg)
         val st = d(E.AUTO, MimeTypes.AUDIO_AAC, 2, tvSpeakers)
@@ -69,7 +69,7 @@ class SaidaAudioEscolhaTest {
 
     @Test fun fixedChoices() {
         val o = d(E.ORIGINAL, MimeTypes.AUDIO_TRUEHD, 8, tvSpeakers)
-        assertEquals(E.PCM16, o.tipo); assertEquals(8, o.canais); assertFalse(o.forcaFfmpeg)
+        assertEquals(E.PCM16, o.tipo); assertEquals(8, o.canais); assertTrue(o.forcaFfmpeg)
         val l24 = d(E.LPCM24, MimeTypes.AUDIO_TRUEHD, 8, receiverFull)
         assertEquals(E.PCM_FLOAT, l24.tipo); assertEquals(8, l24.canais); assertTrue(l24.forcaFfmpeg); assertFalse(l24.downmixDecoder)
         assertEquals(E.PCM16, d(E.LPCM16, MimeTypes.AUDIO_DTS_HD, 8, receiverFull).tipo)
@@ -85,6 +85,24 @@ class SaidaAudioEscolhaTest {
         assertEquals(2, st.canais); assertTrue(st.coreOnly); assertTrue(st.forcaFfmpeg)
         // Out of range reads as Auto.
         assertEquals(E.CAMINHO_PASSTHROUGH, d(42, MimeTypes.AUDIO_DTS, 6, receiverFull).caminho)
+    }
+
+    @Test fun dolbyAndDtsToPcmAlwaysDecodeInFfmpeg() {
+        // SEI-120G: the box's OMX AC3 decoder gave static (LPCM 16, Stereo) and crashed (LPCM 24).
+        for (c in intArrayOf(E.LPCM24, E.LPCM16, E.ESTEREO)) {
+            val a = d(c, MimeTypes.AUDIO_AC3, 6, receiverFull)
+            assertEquals(E.CAMINHO_PCM, a.caminho); assertTrue(a.forcaFfmpeg)
+            assertTrue(d(c, MimeTypes.AUDIO_E_AC3, 6, receiverFull).forcaFfmpeg)
+        }
+        assertEquals(2, d(E.ESTEREO, MimeTypes.AUDIO_AC3, 6, receiverFull).canais)
+        // Auto and Original falling back to PCM on a PCM-only route.
+        assertTrue(d(E.AUTO, MimeTypes.AUDIO_AC3, 6, tvSpeakers).forcaFfmpeg)
+        assertTrue(d(E.ORIGINAL, MimeTypes.AUDIO_AC3, 6, hdmiPcm8).forcaFfmpeg)
+        // Bitstream stays on the platform renderer; PCM-only codecs keep the platform decoder.
+        val p = d(E.ORIGINAL, MimeTypes.AUDIO_AC3, 6, arcAc3)
+        assertEquals(E.CAMINHO_PASSTHROUGH, p.caminho); assertFalse(p.forcaFfmpeg)
+        assertFalse(d(E.LPCM16, MimeTypes.AUDIO_AAC, 6, receiverFull).forcaFfmpeg)
+        assertFalse(d(E.ESTEREO, MimeTypes.AUDIO_OPUS, 6, receiverFull).forcaFfmpeg)
     }
 
     @Test fun sinkBitstreamRule() {

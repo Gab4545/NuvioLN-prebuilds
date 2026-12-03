@@ -271,19 +271,6 @@ static void limiarSegurar(void) {
   fflush(stdout);
 }
 
-// Diagnostico do OK (NuvioActivity.dispatchKeyEvent): cada descida, repeticao e
-// subida com a duracao medida pelo proprio Android e as flags, para ver quem
-// corta o segurar (controle ou sistema). So log, em ingles.
-JNIEXPORT void JNICALL
-Java_space_nuvio_nativelegacy_NuvioActivity_nativeTeclaOkLog(JNIEnv *env, jobject act, jstring texto) {
-  const char *t;
-  (void)act;
-  if (!texto || !(t = (*env)->GetStringUTFChars(env, texto, NULL))) return;
-  printf("[ok-key] %s\n", t);
-  fflush(stdout);
-  (*env)->ReleaseStringUTFChars(env, texto, t);
-}
-
 void android_iniciar(void) {
   // Mesma pilha para os fios criados pelo SDL (SDL_CreateThread).
   SDL_SetHint(SDL_HINT_THREAD_STACK_SIZE, "8388608");

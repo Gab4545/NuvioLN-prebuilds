@@ -380,6 +380,13 @@ if [ "$1" = "--ipk" ]; then
     mv -f "$IPK" "$NOVO"; IPK="$NOVO"
   fi
 
+  # DONO ROOT: o ares-package novo (@webos-tools/cli) grava o uid de quem
+  # empacotou; no Actions isso e runner (1001). A 2.0.9 assim nao conseguia
+  # abrir art/ nem fonts/ numa C3 com webOS 11 (icones, selos e a Inter
+  # sumiram). O .ipk da 2.0.8 saiu do Mac com tudo em 0/0; este passo deixa
+  # igual e, num pacote ja root, nao muda nada.
+  python3 "$(dirname "$0")/ipk-dono-root.py" "$IPK" || { echo "    ABORTADO: nao consegui deixar o pacote com dono root"; rm -f "$IPK"; exit 1; }
+
   IPK_DEST="$IPK_OUT/$(basename "$IPK")"
 
   # CONFERE o pacote PRONTO, e nao a pasta de onde ele saiu. A lista de

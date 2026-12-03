@@ -67,8 +67,8 @@ static int valorLido(int id, int v) {
 }
 #endif
 
-/* Default render mode by the TV (owner 23/11/2026): Tizen 7+ High auto, 6/6.5
- * Medium auto, 4/5 Low auto; unknown Medium. Only when nothing is saved. */
+/* Default render mode: Optimized on every TV (owner 03/12/2026; until then
+ * it went by the Tizen version). Only when nothing is saved. */
 static int tizenMaior;      /* __atomic: video_tpk.c, once */
 static int escalaSalva;     /* the file had "escala" (under trava) */
 static int escala_padrao(void) {

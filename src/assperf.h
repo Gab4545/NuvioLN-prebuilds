@@ -90,17 +90,13 @@ void assperf_tizen_definir(int maior);
  * clean % up to 100 (owner: 480p renders at 100). */
 #define AP_RES_100_VELHO 0   // only read from old files: High auto
 #define AP_RES_75_VELHO  2   // only read from old files: Medium auto
-#define AP_RES_MEDIO     3
-#define AP_RES_BAIXO     5
+#define AP_RES_MEDIO     3   // only read from old files: now Optimized
+#define AP_RES_BAIXO     5   // only read from old files: now Optimized
 #define AP_RES_CUSTOM_VELHO 6   // only read from old files: the TV's default
 #define AP_RES_ALTO      7   // Optimized
 #define AP_RES_TOTAL     8   // Full: 100 %, no split
 /* Reduces while busy (text / blur split). */
 #define AP_RES_AUTO(v) ((v) == AP_RES_ALTO)
-#define AP_BAIXO_TEXTO 0.50
-#define AP_BAIXO_BLUR  0.40
-#define AP_MEDIO_TEXTO 0.75
-#define AP_MEDIO_BLUR  0.50
 #define AP_ALTO_TEXTO  1.00
 #define AP_ALTO_BLUR   0.50
 #define AP_BLUR_TETO   0.75

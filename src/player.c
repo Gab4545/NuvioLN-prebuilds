@@ -289,6 +289,11 @@ static int    vooAtivo, vooTentativas;
 static double vooAlvo;
 static Uint32 vooDesde, vooLivreEm, vooRetryEm;
 static unsigned vooFalhas, vooGer;
+static double vooLivreMono;   // monoSeg() when the TV stopped seeking (vooLivreEm)
+// Subtitles held at vooAlvo after a seek until the clock has a reading from
+// the new place (posLegenda). Outlives vooAtivo, which ends at the landing.
+static int    legVoo;
+#define LEGVOO_MAX_S 2.0      // at most this long after the TV stopped seeking
 #define VOO_PRAZO_MS   20000u   // the host gives up at 15 s and reconnects
 #define VOO_PERTO_S    3.0      // landed: position within this of the target
 #define VOO_LIVRE_MS   1500u    // or this long after the TV stopped seeking
@@ -516,6 +521,19 @@ static int fontePrincipal(void) {
 static void medirAssistido(void);
 static double posLegenda(void) {
   double v;
+#ifdef NV_TPK
+  /* SEEK IN FLIGHT (owner 02/12/2026, log 21: "the place I land on has the old
+   * libass, then fixes into the new"). The subtitle clock follows video_pos(),
+   * which stays at the OLD place until the TV finishes the seek, and its first
+   * reading from the new place comes after that. Until then: the target, as
+   * the scrub preview showed, never the old place. */
+  if (legVoo && !scrubbing) {
+    if (vooAtivo && (!vooLivreEm || vooRetryEm)) return vooAlvo;      // TV still seeking
+    if (vooLivreEm && relLeg.temAmostra && relLeg.ultAgora < vooLivreMono &&
+        monoSeg() - vooLivreMono < LEGVOO_MAX_S) return vooAlvo;        // no new reading yet
+    legVoo = 0;   // a reading from the new place, or the seek failed / was dropped
+  }
+#endif
   if (!relLeg.temAmostra || scrubbing) return posSeg;
   v = relogio_ler(&relLeg, monoSeg());
 #ifdef NV_TPK
@@ -2130,7 +2148,7 @@ void player_abrir(int indiceCatalogo, const char *url) {
   posVis = 0.0f; posVisV = 0.0f; posVisSolto = 0;
   seekgesto_zerar(&gesto);
 #ifdef NV_TPK
-  vooAtivo = 0; vooRetryEm = 0;
+  vooAtivo = 0; vooRetryEm = 0; legVoo = 0;
 #endif
   encolhe = 1.0f; encolheAlvo = 0.0f; encolheT = 0.0f; encolheEm = 0;
   posplay_fechar();   // titulo novo, painel do anterior nao vale mais
@@ -3515,7 +3533,7 @@ void player_ciclo_evento(Uint32 tipo) {
       if (video_tpk_fundo(fundoAlvoTela)) {
         // A sessao do video e dona do alvo agora: sem seek em voo nem scrub.
         if (scrubbing) { scrubbing = scrubToque = scrubTocava = 0; scrubPassos = 0; scrubInicio = 0.0; }
-        vooAtivo = 0; vooRetryEm = 0;
+        vooAtivo = 0; vooRetryEm = 0; legVoo = 0;
         fundoAlvoTela = -1.0;
         tocando = 0;
       }
@@ -4694,7 +4712,7 @@ static void buscarUsuario(double alvo) {
   creditosauto_destino(&creditosAuto, alvo);
   video_buscar(alvo);
 #ifdef NV_TPK
-  vooAtivo = 1; vooAlvo = alvo; vooDesde = SDL_GetTicks(); vooLivreEm = vooRetryEm = 0;
+  vooAtivo = 1; vooAlvo = alvo; vooDesde = SDL_GetTicks(); vooLivreEm = vooRetryEm = 0; legVoo = 1;
   vooTentativas = 0; vooFalhas = video_busca_falhas(); vooGer = fonteAcaoGeracao;
 #endif
 }
@@ -4747,7 +4765,7 @@ static void vooPasso(Uint32 agora) {
     }
     return;
   }
-  if (!vooLivreEm) vooLivreEm = agora | 1u;
+  if (!vooLivreEm) { vooLivreEm = agora | 1u; vooLivreMono = monoSeg(); }
   p = video_pos();
   if (fabs(p - vooAlvo) < VOO_PERTO_S || vooDecorrido(agora, vooLivreEm) >= VOO_LIVRE_MS) {
     vooAtivo = 0;

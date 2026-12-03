@@ -5651,7 +5651,8 @@ void ajustes_dir(const char *dir) {
       static const int L[3] = { AJ_LEG_LINGUA, AJ_LEG_LINGUA2, AJ_AUD_LINGUA };
       int k, mexeu = 0;
       for (k = 0; k < 3; k++)
-        if (viuLingua[k] && valor[L[k]] > LING_OPC_ORIGINAL) { valor[L[k]] -= 3; mexeu = 1; }
+        // So 31-33 (a janela): 34+ e de idioma novo no fim ("fa", 2.0.9).
+        if (viuLingua[k] && valor[L[k]] > LING_OPC_ORIGINAL && valor[L[k]] <= LING_OPC_ORIGINAL + 3) { valor[L[k]] -= 3; mexeu = 1; }
       if (mexeu)
         printf("[ajustes] idiomas 31+ -> -3 (migracao unica da 2.0.6, #429)\n");
       dados_gravar("idiomas-206.txt", "1\n");

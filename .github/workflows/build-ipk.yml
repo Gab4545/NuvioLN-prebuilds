@@ -157,6 +157,9 @@ jobs:
       - name: Install host test dependencies
         timeout-minutes: 6
         run: bash .github/build/host_deps.sh
+      - name: No SDL 2.0.5 surface calls (webOS 3.x has SDL 2.0.4)
+        timeout-minutes: 1
+        run: bash tests/sdl204_direct_calls.sh
       - name: P7 mapping settings, metadata and session isolation
         timeout-minutes: 6
         env:

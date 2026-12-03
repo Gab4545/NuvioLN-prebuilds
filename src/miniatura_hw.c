@@ -27,6 +27,7 @@ void miniatura_preaquecer_cancelar(void) {}
 #include <time.h>
 #include <utime.h>
 #include <SDL2/SDL.h>
+#include "sdlcompat.h"
 #include <SDL2/SDL_image.h>
 #include <ctype.h>
 #include <jni.h>
@@ -1906,7 +1907,7 @@ static void prepararPixelsDireto(Job *j, long long h, int k, long pts) {
   jlong size = buffer ? (*env)->GetDirectBufferCapacity(env, buffer) : 0;
   SDL_Surface *surface = NULL;
   if (rgba && w > 0 && w <= 640 && hgt > 0 && hgt <= 360 && size >= (jlong)w * hgt * 4) {
-    surface = SDL_CreateRGBSurfaceWithFormat(0, w, hgt, 32, SDL_PIXELFORMAT_ABGR8888);
+    surface = nv_superficie(0, w, hgt, 32, SDL_PIXELFORMAT_ABGR8888);
     if (surface) for (int y = 0; y < hgt; y++) memcpy((unsigned char *)surface->pixels + y * surface->pitch, rgba + y * w * 4, (size_t)w * 4);
   }
   if (buffer) (*env)->DeleteLocalRef(env, buffer);

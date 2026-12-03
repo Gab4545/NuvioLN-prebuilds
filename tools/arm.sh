@@ -385,7 +385,7 @@ if [ "$1" = "--ipk" ]; then
   # abrir art/ nem fonts/ numa C3 com webOS 11 (icones, selos e a Inter
   # sumiram). O .ipk da 2.0.8 saiu do Mac com tudo em 0/0; este passo deixa
   # igual e, num pacote ja root, nao muda nada.
-  python3 "$(dirname "$0")/ipk-dono-root.py" "$IPK" || { echo "    ABORTADO: nao consegui deixar o pacote com dono root"; rm -f "$IPK"; exit 1; }
+  python3 tools/ipk-dono-root.py "$IPK" || { echo "    ABORTADO: nao consegui deixar o pacote com dono root"; rm -f "$IPK"; exit 1; }
 
   IPK_DEST="$IPK_OUT/$(basename "$IPK")"
 

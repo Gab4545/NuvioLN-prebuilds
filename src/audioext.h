@@ -140,6 +140,9 @@ int audioext_sonda_resultado(unsigned ger, AudioExtFaixa *out, int max);
 int audioext_aprender_idiomas(const char *url, const char *const *cods, int n);
 int audioext_idiomas_aprendidos(const char *url, char out[][8], int max);
 unsigned audioext_aprendidos_geracao(void);
+// The URL of the version the player confirmed playing ("" when none): unlike
+// audioext_url(), it does not move to a new pick before that one plays.
+const char *audioext_url_tocando(void);
 int audioext_tem_marca(void);
 const char *audioext_idioma(void);
 // The source with this URL is the marked one (for the sheet's label).

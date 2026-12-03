@@ -553,7 +553,13 @@ int audioext_offset_definir(int ms) {
   return offsetMs;
 }
 unsigned audioext_offset_geracao(void) { return offsetGeracao; }
+// The version whose audio the player confirmed playing: a new pick changes
+// urlMarca at once, while the old donor keeps playing up to 25 s.
+static char urlTocando[NV_MEDIA_URL_MAX];
+const char *audioext_url_tocando(void) { return tocando ? urlTocando : ""; }
 void audioext_tocando_definir(int sim) {
+  if (sim && !tocando) snprintf(urlTocando, sizeof urlTocando, "%s", urlMarca);
+  if (!sim) urlTocando[0] = 0;
   tocando = sim != 0;
   if (tocando) { pendente = 0; carregando = 0; }
 }

@@ -23,6 +23,10 @@ static pthread_mutex_t trava = PTHREAD_MUTEX_INITIALIZER;
 static Fonte fo[2];
 static DoaRendicao arqAudio[DOAW_AUDIO_MAX];
 static int nArqAudio, difOk, difCorte, difVel, difPpm, baseHls;
+// The other version's audio languages (as its header says), for the audio
+// menu's language rows (audioext_aprender_idiomas in faixas.c).
+static char doaLing[DOAW_AUDIO_MAX][16];
+static int nDoaLing;
 static double iniArq, iniDoador;
 static unsigned geracao;
 
@@ -33,7 +37,7 @@ static void fonteLimpar(Fonte *f) {
 void doaw_limpar(void) {
   pthread_mutex_lock(&trava);
   fonteLimpar(&fo[0]); fonteLimpar(&fo[1]);
-  nArqAudio = difOk = 0;
+  nArqAudio = difOk = nDoaLing = 0;
   pthread_mutex_unlock(&trava);
 }
 static int ehTextoLeg(enum AVCodecID id) {
@@ -124,6 +128,12 @@ void doaw_fontes_abertas(void *mainFmt, void *donorFmt, int hls) {
     snprintf(r->codec, sizeof r->codec, "%s", avcodec_get_name(st->codecpar->codec_id));
     snprintf(r->codecFonte, sizeof r->codecFonte, "%s", r->codec);
   }
+  nDoaLing = 0;
+  for (unsigned i = 0; i < d->nb_streams && nDoaLing < DOAW_AUDIO_MAX; i++) {
+    AVDictionaryEntry *l = av_dict_get(d->streams[i]->metadata, "language", NULL, 0);
+    if (d->streams[i]->codecpar->codec_type != AVMEDIA_TYPE_AUDIO || !l || !l->value[0] || !strcmp(l->value, "und")) continue;
+    snprintf(doaLing[nDoaLing++], sizeof doaLing[0], "%s", l->value);
+  }
   iniArq = m->start_time != AV_NOPTS_VALUE ? m->start_time / (double)AV_TIME_BASE : 0;
   iniDoador = d->start_time != AV_NOPTS_VALUE ? d->start_time / (double)AV_TIME_BASE : 0;
   baseHls = hls;
@@ -142,6 +152,13 @@ void doaw_fontes_abertas(void *mainFmt, void *donorFmt, int hls) {
   pthread_mutex_unlock(&trava);
 }
 unsigned doaw_geracao(void) { pthread_mutex_lock(&trava); unsigned g = geracao; pthread_mutex_unlock(&trava); return g; }
+int doaw_doador_linguas(char (*out)[16], int max) {
+  int n = 0;
+  pthread_mutex_lock(&trava);
+  for (; n < nDoaLing && n < max; n++) snprintf(out[n], sizeof out[n], "%s", doaLing[n]);
+  pthread_mutex_unlock(&trava);
+  return n;
+}
 int doaw_ms(double k, double desloc, int *ms) {
   double base;
   int ok;
@@ -236,6 +253,7 @@ void doa_match_definir(const char *o, const char *l, const char *c, int n, int v
 // Elsewhere (host tests of video.c, other platforms): nothing opened, no answer.
 void doaw_fontes_abertas(void *m, void *d, int h) { (void)m; (void)d; (void)h; }
 unsigned doaw_geracao(void) { return 0; }
+int  doaw_doador_linguas(char (*out)[16], int max) { (void)out; (void)max; return 0; }
 void doaw_limpar(void) {}
 int  doaw_ms(double k, double d, int *ms) { (void)k; (void)d; (void)ms; return 0; }
 int  doaw_faixa_si(const char *l, const char *c, int n) { (void)l; (void)c; (void)n; return -1; }

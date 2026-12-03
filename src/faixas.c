@@ -46,6 +46,9 @@
 #include "passo.h"
 #include "dts/doador_tpk.h"
 #include "dts/dts_hls_tpk.h"
+#ifdef NV_WEBOS
+#include "dts/doador_webos.h"
+#endif
 #else
 #endif
 #include "audioextlista.h"
@@ -929,16 +932,26 @@ static void extMontar(int forcar) {
   // The version playing as the donor: its tracks' languages, from its own
   // header (owner 03/12: a Persian version whose label names no language sat
   // under Unknown, and the Persian row it was playing counted 0). Once a
-  // second; audioext_aprender_idiomas bumps the generation only for news.
+  // second; audioext_aprender_idiomas bumps the generation only for news. The
+  // URL confirmed playing, not audioext_url(): a new pick moves that at once
+  // while the old donor still plays.
   { static Uint32 visto;
     Uint32 t = SDL_GetTicks();
-    if (audioext_tocando() && audioext_url()[0] && (!visto || t - visto >= 1000u)) {
-      DoaRendicao r[AUDIOEXT_FAIXAS_MAX];
+    if (audioext_url_tocando()[0] && (!visto || t - visto >= 1000u)) {
       const char *l[AUDIOEXT_FAIXAS_MAX];
-      int nr = doa_rendicoes(r, AUDIOEXT_FAIXAS_MAX), k = 0;
-      visto = t ? t : 1;
+      int k = 0;
+#ifdef NV_WEBOS
+      // LG: the converter opened it (doador_webos.c); no donor server.
+      char d[AUDIOEXT_FAIXAS_MAX][16];
+      int nd = doaw_doador_linguas(d, AUDIOEXT_FAIXAS_MAX);
+      for (int i = 0; i < nd; i++) l[k++] = d[i];
+#else
+      DoaRendicao r[AUDIOEXT_FAIXAS_MAX];
+      int nr = doa_rendicoes(r, AUDIOEXT_FAIXAS_MAX);
       for (int i = 0; i < nr; i++) if (r[i].fonte && r[i].lingua[0]) l[k++] = r[i].lingua;
-      audioext_aprender_idiomas(audioext_url(), l, k);
+#endif
+      visto = t ? t : 1;
+      audioext_aprender_idiomas(audioext_url_tocando(), l, k);
     } }
 #else
   if (exEpN > 0) audioextep_estado();   // takes in the list that came back

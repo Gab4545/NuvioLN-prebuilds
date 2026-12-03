@@ -17,6 +17,8 @@
 void doaw_fontes_abertas(void *mainFmt, void *donorFmt, int hls);
 /* Bumped by each opening the hook saw (0: none yet this session). */
 unsigned doaw_geracao(void);
+/* The other version's audio languages at the last opening (0: none). */
+int  doaw_doador_linguas(char (*out)[16], int max);
 void doaw_limpar(void);
 /* The app's offset (ms, positive = the other audio later) for the match's
  * line file = k * donor + desloc (container times). 0 before an opening. */

@@ -43,6 +43,12 @@
 // At most this many distinct start times kept for lines still on screen when
 // the body is trimmed (despejar). Past it, the oldest wait for the playhead.
 #define MKVASS_NA_TELA_MAX 256
+// A line whose CueDuration ended this long before the playhead is not on
+// screen there: after a seek it is fetched last (owner 02/12/2026, log 21:
+// Fate's opening has ~480 lines a second, and the 3 s before the landing
+// point used up the Ranges while the lines holding the sentence came 3-8 s
+// late). The margin covers a landing slightly before the target.
+#define MKVASS_ACABOU_FOLGA_SEG 0.5
 #define MKVASS_LATERAL_SEG 12.0
 // Teto de Ranges por segundo de relogio. O fio de rede compete com o pipeline
 // pela MESMA conexao/servidor (ver a nota de 320 KB em mkv.c); 8 pedidos
@@ -4393,8 +4399,13 @@ static int naTelaAntes(const Fio *f, int i, double pos) {
          t + segundosDe(f, f->pontos[i].dur) > pos;
 }
 
+// Point i's line ended (by CueDuration) before the playhead `pos`.
+static int acabouAntes(const Fio *f, int i, double t, double pos) {
+  return f->pontos[i].dur && t + segundosDe(f, f->pontos[i].dur) <= pos - MKVASS_ACABOU_FOLGA_SEG;
+}
+
 static int proximoPendente(const Fio *f, double ini, double fim, int *noJanela) {
-  int i, frente = -1, atras = -1, antigo = -1;
+  int i, frente = -1, atras = -1, antigo = -1, acabou = -1;
   double pos = ini + MKVASS_ATRAS_SEG, perto = pos - MKVASS_PERTO_SEG;
   int pausa = f->folgaJan >= 0.0 && f->folgaJan < MKVASS_VARRE_FOLGA_SEG;
   *noJanela = 0;
@@ -4424,6 +4435,12 @@ static int proximoPendente(const Fio *f, double ini, double fim, int *noJanela) 
     if (f->pontos[i].rel < 0 &&
         (pausa || t > pos + MKVASS_VARRE_JANELA_SEG || t < pos - MKVASS_VARRE_ATRAS_SEG)) continue;
     if (t >= ini && t <= fim) {
+      // Already ended at the playhead: in the window the trim drops it anyway;
+      // otherwise it comes after the rest of the track ahead.
+      if (f->pontos[i].rel >= 0 && acabouAntes(f, i, t, pos)) {
+        if (!f->janela && !f->lateral && acabou < 0) acabou = i;
+        continue;
+      }
       if (t >= perto) { *noJanela = 1; return i; }
       if (antigo < 0) antigo = i;  // [ini, perto): depois do que esta na tela
       continue;
@@ -4434,7 +4451,7 @@ static int proximoPendente(const Fio *f, double ini, double fim, int *noJanela) 
     else atras = i;               // o ultimo antes de ini: o mais perto
   }
   if (antigo >= 0) { *noJanela = 1; return antigo; }
-  return frente >= 0 ? frente : atras;
+  return frente >= 0 ? frente : acabou >= 0 ? acabou : atras;
 }
 
 // Fim do grupo que comeca em i: vizinhos do mesmo Cluster a menos de

@@ -101,6 +101,36 @@ int main(void) {
     conferir(k == 302 && noJ, "long index: then 3 s before the playhead, as before");
     f.pontos = p; f.nPontos = 40; }
 
+  // --- Lines that already ended at the landing (owner 02/12/2026, log 21, Fate) ---
+  // Playhead 1305 s. 1302 s and 1303 s lasted 1 s (ended 1303/1304): not on
+  // screen, skipped. 1304 s lasts 3 s (until 1307): on screen, first.
+  for (i = 0; i < 40; i++) { p[i].tempo = (unsigned long)(1290 + i) * 1000UL; p[i].colhido = 0; p[i].dur = 0; }
+  f.janela = 1; f.comDur = 3;
+  p[12].dur = 1000U; p[13].dur = 1000U; p[14].dur = 3000U;
+  k = proximoPendente(&f, 1305.0 - MKVASS_ATRAS_SEG, 1305.0 + 90.0, &noJ);
+  conferir(k == 14 && noJ, "lines that ended before the landing are skipped: the one on screen comes first");
+  // Only 0.3 s before the playhead: inside the margin for a landing a bit early.
+  p[14].dur = 700U;
+  k = proximoPendente(&f, 1305.0 - MKVASS_ATRAS_SEG, 1305.0 + 90.0, &noJ);
+  conferir(k == 14 && noJ, "a line that ended just before the landing is still fetched (margin)");
+  // Window mode: once the rest is fetched, the ended lines are not fetched at all.
+  for (i = 0; i < 40; i++) if (i != 12 && i != 13) p[i].colhido = 1;
+  k = proximoPendente(&f, 1305.0 - MKVASS_ATRAS_SEG, 1305.0 + 90.0, &noJ);
+  conferir(k < 0, "window mode: lines that ended are never fetched");
+  // Whole-track mode: they come last, after the rest of the track ahead.
+  f.janela = 0;
+  p[39].colhido = 0; p[39].tempo = 1500000UL;   // ahead of the window
+  k = proximoPendente(&f, 1305.0 - MKVASS_ATRAS_SEG, 1305.0 + 90.0, &noJ);
+  conferir(k == 39 && !noJ, "whole-track mode: the track ahead comes before lines that ended");
+  p[39].colhido = 1;
+  k = proximoPendente(&f, 1305.0 - MKVASS_ATRAS_SEG, 1305.0 + 90.0, &noJ);
+  conferir(k == 12 && !noJ, "whole-track mode: then the lines that ended");
+  // Back to 1302 s (seek back): they are on screen again and come first.
+  f.janela = 1;
+  k = proximoPendente(&f, 1302.5 - MKVASS_ATRAS_SEG, 1302.5 + 90.0, &noJ);
+  conferir(k == 12 && noJ, "after a seek back the same lines are fetched");
+  for (i = 0; i < 40; i++) p[i].dur = 0;
+
   // The trim (despejar) keeps the line still on screen, and its point stays
   // fetched; the other lines before the cut leave with their points.
   { char a[24], b[24], linha[160], *achou; int fora = 0, ficou = 0;

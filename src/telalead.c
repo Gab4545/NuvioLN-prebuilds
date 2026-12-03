@@ -89,12 +89,17 @@ void telalead_antes_troca(void) {
   ultLeitura = -1.0;
 }
 
+// SDL recreates the surface after the app was hidden, and EGL may hand back
+// the same handle: check the new one again at the next swap.
+void telalead_esquecer(void) { superficie = EGL_NO_SURFACE; }
+
 double telalead_s(void) { return estado > 0 ? nv_telalead_valor(&tela) : 0.0; }
 int telalead_estado(int *amostras) { if (amostras) *amostras = tela.n; return estado; }
 
 #else
 void   telalead_leitura(double agora) { (void)agora; }
 void   telalead_antes_troca(void) {}
+void   telalead_esquecer(void) {}
 double telalead_s(void) { return 0.0; }
 int    telalead_estado(int *amostras) { if (amostras) *amostras = 0; return -1; }
 #endif

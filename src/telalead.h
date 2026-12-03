@@ -75,6 +75,7 @@ static inline double nv_telalead_valor(const NvTelaLead *s) {
 /* telalead.c (Android; elsewhere these do nothing and the look-ahead is 0). */
 void   telalead_leitura(double agora);   // the subtitle clock was read now (monotonic s)
 void   telalead_antes_troca(void);       // right before SDL_GL_SwapWindow, GL context current
+void   telalead_esquecer(void);          // back in front: the surface may be new even with the same handle
 double telalead_s(void);                 // current look-ahead, s
 // For the log: 1 = the TV reports shown times, 0 = not (yet), -1 = it can't.
 int    telalead_estado(int *amostras);

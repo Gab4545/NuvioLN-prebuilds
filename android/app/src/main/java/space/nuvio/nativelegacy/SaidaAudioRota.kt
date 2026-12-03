@@ -63,26 +63,26 @@ object SaidaAudioRota {
                 "encodings=${i.getIntArrayExtra(AudioManager.EXTRA_ENCODINGS)?.joinToString(",")} " +
                 "maxCh=${i.getIntExtra(AudioManager.EXTRA_MAX_CHANNEL_COUNT, -1)}")
         } catch (e: Throwable) { add("hdmi plug: $e") }
-        try {
-            val cr = context.contentResolver
-            add("global encoded_surround_output=${Settings.Global.getString(cr, "encoded_surround_output")} " +
-                "encoded_surround_output_enabled_formats=${Settings.Global.getString(cr, "encoded_surround_output_enabled_formats")} " +
-                "external_surround_sound_enabled=${Settings.Global.getString(cr, "external_surround_sound_enabled")} " +
-                "use_external_surround_sound_flag=${Settings.Global.getString(cr, "use_external_surround_sound_flag")}")
-        } catch (e: Throwable) { add("global: $e") }
+        // One read per key: from Android 12 a hidden key throws SecurityException (targetSdk 31+).
+        val cr = context.contentResolver
+        add("global " + arrayOf("encoded_surround_output", "encoded_surround_output_enabled_formats",
+            "external_surround_sound_enabled", "use_external_surround_sound_flag").joinToString(" ") { k ->
+            "$k=" + try { Settings.Global.getString(cr, k) } catch (e: Throwable) { e.javaClass.simpleName }
+        })
         // Vendor settings that name the digital output (Amlogic "Digital sounds" and kin).
         try {
-            context.contentResolver.query(Settings.Global.CONTENT_URI, arrayOf("name", "value"), null, null, null)?.use { c ->
+            val c = cr.query(Settings.Global.CONTENT_URI, arrayOf("name", "value"), null, null, null)
+            if (c == null) add("global*: no cursor")
+            else c.use {
                 val achados = ArrayList<String>()
                 val nomes = Regex("(?i)audio|sound|surround|hdmi|digital|spdif|passthrough|dolby|dts")
                 while (c.moveToNext()) {
                     val n = c.getString(0) ?: continue
-                    if (nomes.containsMatchIn(n))
-                        achados += "$n=${c.getString(1)}"
+                    if (nomes.containsMatchIn(n)) achados += "$n=${c.getString(1)}"
                 }
-                achados.chunked(8).forEach { add("global* " + it.joinToString(" ")) }
                 if (achados.isEmpty()) add("global*: none")
-            } ?: add("global*: no cursor")
+                achados.chunked(8).forEach { add("global* " + it.joinToString(" ")) }
+            }
         } catch (e: Throwable) { add("global*: $e") }
         // Amlogic: the TV's own EDID audio blocks and the digital output mode, if readable.
         for (f in arrayOf("/sys/class/amhdmitx/amhdmitx0/aud_cap", "/sys/class/amhdmitx/amhdmitx0/disp_cap",

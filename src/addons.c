@@ -3091,9 +3091,15 @@ static void *fioFontes(void *u) {
     c->baldes[meu].achados = achados;
     // O TEMPO DE CADA ADDON NO LOG (#221): sem ele o D1 so dava o total da
     // consulta, e "quem segura" tinha de ser adivinhado pela ordem das linhas.
-    printf("[addons] %s: %d fontes (%u bytes, %u ms)\n",
-           origem->nome, c->baldes[meu].n, (unsigned)strlen(corpo),
-           (unsigned)(SDL_GetTicks() - c->inicio));
+    // CNC Verse (04/12): quantas fontes trouxeram proxyHeaders.request e
+    // quantas o texto da resposta diz ter (um "proxyHeaders" lido a menos e o
+    // parser perdendo cabecalho, nao o addon).
+    { int comCab = 0, noTexto = 0;
+      for (int k = 0; k < n; k++) if (achados && achados[k].cabecalhos[0]) comCab++;
+      for (const char *q = corpo; (q = strstr(q, "\"proxyHeaders\"")) != NULL; q += 14) noTexto++;
+      printf("[addons] %s: %d fontes (%u bytes, %u ms), com cabecalhos %d, proxyHeaders no texto %d\n",
+             origem->nome, c->baldes[meu].n, (unsigned)strlen(corpo),
+             (unsigned)(SDL_GetTicks() - c->inicio), comCab, noTexto); }
     if (n <= 0) streamsSemFonteLog(origem->nome, c->tipo, corpo);
     free(corpo);
   }

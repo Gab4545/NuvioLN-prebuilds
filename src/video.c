@@ -860,7 +860,7 @@ static VideoFaixa dtsLegFaixa;
 static int dtsNativePending;
 static VideoFaixa dtsNativeTarget;
 static char dtsLegUrlAntes[1024];
-static char cabsHttp[512];
+static char cabsHttp[1024];   // add-on headers + the default User-Agent (fontecab.h)
 static int iniciarDts(int stream);
 #ifdef NV_WEBOS_HLS_TEST
 static void hlsBombear(void);
@@ -3997,7 +3997,7 @@ const char *video_cabecalhos(void) { return cabsHttp; }
 // nao o umediaserver. E `luna-send` por ssh nao imprime resposta NENHUMA nesta
 // TV, nem de getSystemTime, entao tambem nao serve de sonda.
 static void montarHttpHeader(char *dst, unsigned tam) {
-  char copia[512], ref[320], ua[320], ck[320];
+  char copia[1024], ref[320], ua[320], ck[320];
   char *l, *ctx = NULL;
   int algum = 0;
   dst[0] = 0; ref[0] = 0; ua[0] = 0; ck[0] = 0;

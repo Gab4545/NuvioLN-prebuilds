@@ -64,6 +64,7 @@
 #include "guia.h"
 #include "livetvdiag.h"
 #include "proxyts.h"
+#include "fontecab.h"
 #include "webosver.h"
 #include "livetv_regras.h"
 #include "livestall.h"
@@ -533,13 +534,36 @@ static void marcarFonteMorta(int indice) {
   else stream_vod_falhou(indice);
 }
 // A fonte que vai para o player e outra candidata: a prova recomeca.
+// CNC Verse (04/12): toda abertura de filme/episodio passa aqui. Os cabecalhos
+// do addon ja estao em video_cabecalhos(); fontecab_player soma o User-Agent
+// padrao do NuvioTV quando a regra vale (nunca em debrid), e o relay entra
+// quando o player desta TV nao consegue mandar algum cabecalho do addon.
+static const char *fonteVODRota(const char *url) {
+  static char cabs[FONTECAB_MAX], relay[NV_MEDIA_URL_MAX + 16];
+  char addon[FONTECAB_MAX];
+  const char *rota = "direto", *tocar = url;
+  if (!url || !strncmp(url, PROXYTS_PREFIXO, strlen(PROXYTS_PREFIXO)) ||
+      !strncmp(url, PROXYTS_RELAY, strlen(PROXYTS_RELAY)) ||
+      (strncmp(url, "http://", 7) && strncmp(url, "https://", 8))) return url;
+  snprintf(addon, sizeof addon, "%s", video_cabecalhos());
+  fontecab_player(url, addon, 0, cabs, sizeof cabs);
+  if (strcmp(addon, cabs)) video_definir_cabecalhos(cabs);
+  if (fontecab_player_nao_manda(cabs) && proxyts_disponivel() && strlen(url) + 8 < sizeof relay) {
+    proxyts_relay_cabecalhos(cabs);
+    snprintf(relay, sizeof relay, "%s%s", PROXYTS_RELAY, url);
+    tocar = relay; rota = "relay";
+  }
+  fontecab_log("filme/serie", url, addon, cabs, rota);
+  return tocar;
+}
+
 static void definirFonteVOD(const char *url) {
   fonteVODRetentou = 0;
   vodRenovou = 0;
   // Publish the new source before sourceInfo can select remembered audio.
   // Waiting until the next frame can still expose the previous episode's group.
   bingeDaFonteAtual();
-  provaZerar(); player_definir_fonte(url);
+  provaZerar(); player_definir_fonte(fonteVODRota(url));
   // The early TorBox lookup at Play (tbabrir.h): the item is known if this
   // file never shows a picture. Nothing for a source that is not TorBox's.
   { const Stream *s = stream_atual() >= 0 ? stream_item(stream_atual()) : NULL;
@@ -1283,20 +1307,31 @@ static void renovarListaDoPlayer(void) {
 // proxy, com os cabecalhos do addon em todo pedido (playlist e segmentos). O
 // proxy redireciona o que ja e TS continuo ou nao e playlist, entao o caminho
 // que ja tocava nao muda. Desligado em Ajustes > Live TV, como no Xtream.
+// Os cabecalhos da fonte de canal em curso, como o player e o proxy os recebem:
+// os do addon mais o User-Agent padrao do NuvioTV quando o canal e de addon
+// (CNC Verse, 04/12). Xtream, Stalker e M3U do usuario ficam como vieram.
+static char canalCabs[FONTECAB_MAX];
+static int canalAddon(void) {
+  const char *id = player_id_canal();
+  return id[0] && !xtream_e_id(id) && !stalker_e_id(id) && !m3u_e_id(id);
+}
+
 static const char *urlCanal(const Stream *s, char *buf, size_t n) {
   const char *id = player_id_canal();
   canalViaProxy = canalDiretoTentado = 0;
   if (s && xtream_url_limitada(s->url)) return s->url;
   if (!s) return "";
+  if (canalAddon()) fontecab_player(s->url, s->cabecalhos, 1, canalCabs, sizeof canalCabs);
+  else snprintf(canalCabs, sizeof canalCabs, "%s", s->cabecalhos);
   // Toda troca de fonte do guia passa aqui, inclusive a do watchdog.
-  video_definir_cabecalhos(s->cabecalhos);
+  video_definir_cabecalhos(canalCabs);
   int salvoProxy = guia_proxy_do_canal(id, -1);
   int usarProxy = salvoProxy < 0 ? ajustes_livetv_proxy() : salvoProxy;
   // A source-specific diagnostic overrides the direct continuous-TS shortcut.
   if (salvoProxy == 1 && proxyts_disponivel() &&
       proxyts_candidata(s->url, s->mp4) &&
       strlen(s->url) + strlen(PROXYTS_PREFIXO) < n) {
-    proxyts_definir_cabecalhos(s->cabecalhos);
+    proxyts_definir_cabecalhos(canalCabs);
     snprintf(buf, n, "%s%s", PROXYTS_PREFIXO, s->url);
     canalViaProxy = 1;
     return buf;
@@ -1309,21 +1344,31 @@ static const char *urlCanal(const Stream *s, char *buf, size_t n) {
   if (!strncmp(s->url, PROXYTS_PREFIXO, strlen(PROXYTS_PREFIXO))) {
     // Xtream: the list already selected the proxy route.
     canalViaProxy = 1;
-    proxyts_definir_cabecalhos(s->cabecalhos);
+    proxyts_definir_cabecalhos(canalCabs);
     return s->url;
   }
   if (id[0] && !xtream_e_id(id) && !stalker_e_id(id) && usarProxy &&
       proxyts_disponivel() && proxyts_candidata(s->url, s->mp4) &&
       strlen(s->url) + strlen(PROXYTS_PREFIXO) < n) {
-    proxyts_definir_cabecalhos(s->cabecalhos);
+    proxyts_definir_cabecalhos(canalCabs);
     snprintf(buf, n, "%s%s", PROXYTS_PREFIXO, s->url);
     canalViaProxy = 1;
     printf("[canal] fonte de addon pelo proxy-ts%s\n",
            s->cabecalhos[0] ? ", com os cabecalhos do addon" : "");
     fflush(stdout);
+    if (canalAddon()) fontecab_log("canal", s->url, s->cabecalhos, canalCabs, "proxy-ts");
     return buf;
   }
   proxyts_definir_cabecalhos("");
+  // O player desta TV nao manda algum cabecalho do addon: relay.
+  if (canalAddon() && fontecab_player_nao_manda(canalCabs) && proxyts_disponivel() &&
+      strlen(s->url) + strlen(PROXYTS_RELAY) < n) {
+    proxyts_relay_cabecalhos(canalCabs);
+    snprintf(buf, n, "%s%s", PROXYTS_RELAY, s->url);
+    fontecab_log("canal", s->url, s->cabecalhos, canalCabs, "relay");
+    return buf;
+  }
+  if (canalAddon()) fontecab_log("canal", s->url, s->cabecalhos, canalCabs, "direto");
   return s->url;
 }
 
@@ -1341,6 +1386,18 @@ static int retentarCanal(void) {
       const char *url = mesma->url;
       if (!strncmp(url, PROXYTS_PREFIXO, strlen(PROXYTS_PREFIXO)))
         url += strlen(PROXYTS_PREFIXO);
+      // CNC Verse (04/12): o direto leva os mesmos cabecalhos (com o
+      // User-Agent padrao); se o player nao manda algum, vai pelo relay.
+      if (canalAddon() && fontecab_player_nao_manda(canalCabs) && proxyts_disponivel()) {
+        static char rel[NV_MEDIA_URL_MAX + 16];
+        if (strlen(url) + strlen(PROXYTS_RELAY) < sizeof rel) {
+          proxyts_relay_cabecalhos(canalCabs);
+          snprintf(rel, sizeof rel, "%s%s", PROXYTS_RELAY, url);
+          printf("[canal] source %d: proxy failed, retrying through the relay\n", canalFonteIdx);
+          player_definir_fonte(rel);
+          return 1;
+        }
+      }
       printf("[canal] source %d: proxy failed, retrying direct\n", canalFonteIdx);
       player_definir_fonte(url);
       return 1;
@@ -1353,8 +1410,8 @@ static int retentarCanal(void) {
     static char url[NV_MEDIA_URL_MAX + 128];
     if (strlen(mesma->url) + strlen(PROXYTS_PREFIXO) >= sizeof url) return 0;
     canalDiretoTentado = canalViaProxy = 1;
-    video_definir_cabecalhos(mesma->cabecalhos);
-    proxyts_definir_cabecalhos(mesma->cabecalhos);
+    video_definir_cabecalhos(canalCabs);
+    proxyts_definir_cabecalhos(canalCabs);
     snprintf(url, sizeof url, "%s%s", PROXYTS_PREFIXO, mesma->url);
     canalFonteDesde = SDL_GetTicks();
     printf("[canal] source %d: buffered without decoder, retrying proxy-ts\n", canalFonteIdx);

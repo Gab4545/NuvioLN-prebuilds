@@ -57,6 +57,57 @@ class H(http.server.BaseHTTPRequestHandler):
         # declarado em behaviorHints.proxyHeaders o CDN responde 403 na
         # playlist E nos segmentos. /addon/r redireciona para a playlist, que
         # aponta os segmentos por caminho RELATIVO ao endereco final.
+        # CNC VERSE (04/12): /ua/ recusa o User-Agent de navegador padrao do app
+        # (403) e aceita "NuvioPlayer/1.0", como alguns CDNs; NuvioTV repete
+        # com esse. /aes/ e /aesiv/ sao o HLS cifrado com AES-128 (sem
+        # cabecalho exigido). /f/ e arquivo com Range, atras dos cabecalhos.
+        if p.startswith('/ua/'):
+            ua = self.headers.get('User-Agent', '')
+            if ua != 'NuvioPlayer/1.0':
+                self.send_response(403); self.end_headers(); self.wfile.write(b'<html>403</html>'); return
+            corpo = open(os.path.join(DIR, 'hls/media.m3u8'), 'rb').read().replace(b'#EXT-X-ENDLIST', b'')
+            if p.endswith('.m3u8'):
+                self.send_response(200); self.send_header('Content-Type', 'application/vnd.apple.mpegurl'); self.end_headers()
+                self.wfile.write(corpo); return
+            if p.startswith('/ua/seg'): return mandar(self, os.path.join(DIR, 'hls', p[len('/ua/'):]), 'video/mp2t')
+        if p.startswith('/aes/') or p.startswith('/aesiv/'):
+            d, nome = p.strip('/').split('/', 1)
+            nome = nome.split('?')[0]
+            vivo = nome.startswith('vivo/')   # /aes/vivo/...: a mesma lista sem ENDLIST
+            if vivo: nome = nome[5:]
+            arq = os.path.join(DIR, d, nome)
+            if not os.path.exists(arq):
+                self.send_response(404); self.end_headers(); return
+            if nome.endswith('.m3u8'):
+                corpo = open(arq, 'rb').read()
+                if vivo: corpo = corpo.replace(b'#EXT-X-ENDLIST', b'')
+                self.send_response(200); self.send_header('Content-Type', 'application/vnd.apple.mpegurl'); self.end_headers()
+                self.wfile.write(corpo); return
+            if nome == 'k.bin':
+                if self.headers.get('Origin', '') not in ('', 'https://addon.example'):
+                    self.send_response(403); self.end_headers(); return
+                corpo = open(arq, 'rb').read()
+                self.send_response(200); self.send_header('Content-Length', str(len(corpo))); self.end_headers()
+                self.wfile.write(corpo); return
+            return mandar(self, arq, 'video/mp2t')
+        if p.startswith('/addon/f/'):
+            if self.headers.get('Origin', '') != 'https://addon.example':
+                self.send_response(403); self.end_headers(); return
+            dados = open(os.path.join(DIR, 'h264.ts'), 'rb').read()
+            r = self.headers.get('Range', '')
+            if r.startswith('bytes='):
+                a, _, z = r[6:].partition('-')
+                a = int(a); z = int(z) if z else len(dados) - 1
+                self.send_response(206)
+                self.send_header('Content-Range', 'bytes %d-%d/%d' % (a, z, len(dados)))
+                self.send_header('Content-Length', str(z - a + 1)); self.end_headers()
+                try: self.wfile.write(dados[a:z + 1])
+                except Exception: pass
+                return
+            self.send_response(200); self.send_header('Content-Length', str(len(dados))); self.end_headers()
+            try: self.wfile.write(dados)
+            except Exception: pass
+            return
         if p.startswith('/addon/'):
             if (self.headers.get('Referer', '') != 'https://addon.example/' or
                 self.headers.get('Origin', '') != 'https://addon.example' or

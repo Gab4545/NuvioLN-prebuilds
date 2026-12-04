@@ -23,7 +23,15 @@ void teste_proxy_cabecalhos(const char *c) { snprintf(proxyCabs, sizeof proxyCab
 int teste_proxy_disponivel(void) { return 1; }
 int teste_proxy_ativo(void) { return proxyAtivo; }
 int guia_proxy_do_canal(const char *id, int padrao) { (void)id; return padrao; }
-const char *teste_id_canal(void) { return "m3u:canaisabertos:0"; }
+static const char *idCanal = "m3u:canaisabertos:0";   // an add-on channel id
+const char *teste_id_canal(void) { return idCanal; }
+// CNC Verse (04/12): an add-on channel without its own User-Agent gets the
+// NuvioTV default one; the add-on's headers stay first and unchanged.
+static int comPadrao(const char *got, const char *addon) {
+  char esperado[FONTECAB_MAX];
+  fontecab_player("https://cdn.example/x.m3u8", addon, 1, esperado, sizeof esperado);
+  return !strcmp(got, esperado) && (fontecab_tem(addon, "User-Agent") || strstr(got, FONTECAB_UA_PADRAO));
+}
 int xtream_e_id(const char *id) { (void)id; return 0; }
 int stalker_e_id(const char *id) { (void)id; return 0; }
 int xtream_url_limitada(const char *u) { (void)u; return 0; }
@@ -43,10 +51,10 @@ int main(void) {
   for (proxyAtivo = 0; proxyAtivo <= 1; proxyAtivo++) {
     for (int k = 0; k < 3; k++) {
       const char *u = urlCanal(&s[k], url, sizeof url);
-      assert(!strcmp(videoCabs, s[k].cabecalhos));
+      assert(comPadrao(videoCabs, s[k].cabecalhos));
       if (proxyAtivo) {
         assert(!strncmp(u, PROXYTS_PREFIXO, strlen(PROXYTS_PREFIXO)));
-        assert(!strcmp(proxyCabs, s[k].cabecalhos));
+        assert(comPadrao(proxyCabs, s[k].cabecalhos));
       } else assert(!strcmp(u, s[k].url));
       if (k == 0) {
         assert(strstr(videoCabs, "Referer: https://cdnembedcanais.xyz/"));
@@ -59,7 +67,7 @@ int main(void) {
   proxyAtivo = 1;
   s[0].tsContinuo = 1;
   assert(!strcmp(urlCanal(&s[0], url, sizeof url), s[0].url));
-  assert(!strcmp(videoCabs, s[0].cabecalhos));
+  assert(!strcmp(videoCabs, s[0].cabecalhos));   // the add-on's own User-Agent: unchanged
   // Native M3U uses its own resolver worker, then arms the same video headers.
   FonteJob *job=calloc(1,sizeof *job);assert(job);
   strcpy(job->id,"nvm3u:0123456789abcdef");job->sessaoPerfil=nv_perfil_sessao_ler();job->renovando=1;
@@ -68,6 +76,8 @@ int main(void) {
   assert(atomic_load(&job->estado)==FJOB_DONE&&job->resultado==0&&!strcmp(job->url,m3uTesteUrl));
   assert(montarCanalStalker(job->id,job->url)==0&&!strcmp(publicada.provedor,"m3u"));
   assert(!strcmp(publicada.cabecalhos,m3uTesteCab));
+  // The user's own M3U keeps its headers exactly (no default User-Agent).
+  idCanal="nvm3u:0123456789abcdef";
   proxyAtivo=0;urlCanal(&publicada,url,sizeof url);assert(!strcmp(videoCabs,m3uTesteCab));free(job);
   free(s);
   puts("PASS: guia -> stream_parse -> headers de cada pedido de video/proxy");

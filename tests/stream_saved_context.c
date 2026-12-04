@@ -4,6 +4,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include "../src/streams.c"
+#include "../src/fontecab.h"
 
 int main(void) {
   Stream saved = {0}, normal = {0};
@@ -24,6 +25,11 @@ int main(void) {
   assert(!stream_fonte_reproducao("https://example.invalid/source?token=two", saved.cabecalhos));
   assert(!stream_fonte_reproducao(saved.url, "Authorization: different"));
   assert(!stream_fonte_reproducao(saved.url, NULL));
+  // CNC Verse (04/12): the player gets the add-on headers plus NuvioTV's
+  // default User-Agent (fontecab.h); it is still the saved source.
+  { char comUa[FONTECAB_MAX];
+    fontecab_player(saved.url, saved.cabecalhos, 0, comUa, sizeof comUa);
+    assert(strstr(comUa, "User-Agent: Mozilla/5.0") && stream_fonte_reproducao(saved.url, comUa) == actual); }
   setenv("NUVIO_SAVED_SOURCE_CONTEXT", "0", 1);
   assert(!stream_fonte_reproducao(saved.url, saved.cabecalhos));
   unsetenv("NUVIO_SAVED_SOURCE_CONTEXT"); // default enabled

@@ -67,6 +67,7 @@ int ajustes_livetv_proxy(void) { return 0; }
 int proxyts_disponivel(void) { return 0; }
 int proxyts_candidata(const char *u, int m) { (void)u; (void)m; return 0; }
 void proxyts_definir_cabecalhos(const char *s) { (void)s; }
+void proxyts_relay_cabecalhos(const char *s) { (void)s; }
 int xtream_e_id(const char *s) { (void)s; return 0; }
 int stalker_e_id(const char *s) { (void)s; return 0; }
 int stalker_resolver(const char *s, char *u, unsigned n) { (void)s; (void)u; (void)n; return 0; }

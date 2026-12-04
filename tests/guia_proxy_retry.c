@@ -14,6 +14,7 @@ int proxyts_candidata(const char *url, int mp4) {
   return !mp4 && !strncmp(url, "https://", 8);
 }
 void proxyts_definir_cabecalhos(const char *c) { (void)c; }
+void proxyts_relay_cabecalhos(const char *c) { (void)c; }
 void video_definir_cabecalhos(const char *c) { (void)c; }
 double video_buffer_fim(void) { return buffer; }
 int video_decoder_anunciou(void) { return decoder; }
@@ -22,6 +23,7 @@ Uint32 SDL_GetTicks(void) { return 20000; }
 void player_definir_fonte(const char *url) { snprintf(loaded, sizeof loaded, "%s", url); loads++; }
 const char *player_id_canal(void) { return "xt:channel"; }
 int xtream_e_id(const char *id) { (void)id; return 1; }
+int m3u_e_id(const char *id) { (void)id; return 0; }
 int stalker_e_id(const char *id) { (void)id; return 0; }
 int xtream_url_limitada(const char *url) { (void)url; return 0; }
 int ajustes_livetv_proxy(void) { return 0; }

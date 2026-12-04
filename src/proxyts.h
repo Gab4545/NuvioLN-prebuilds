@@ -41,6 +41,12 @@ int  proxyts_e_url(const char *url);
 // pedidos de segmento. Vazio/NULL = nenhum. Vale para a proxima proxyts_url;
 // chamar antes de cada fonte, como video_definir_cabecalhos.
 void proxyts_definir_cabecalhos(const char *cabs);
+// RELAY (CNC Verse, 04/12): "nvrelay:<url>" vira, no proxyts_resolver, uma URL
+// local que busca a fonte com TODOS os cabecalhos de proxyts_relay_cabecalhos
+// (os que o player da TV nao manda), HLS reescrito e Range repassado. Filmes,
+// series e canais; so .tpk e LG (no Android e no navegador e a propria URL).
+#define PROXYTS_RELAY "nvrelay:"
+void proxyts_relay_cabecalhos(const char *cabs);
 // 1 quando a sessao em curso so redirecionou o player para a fonte (ela nao
 // era playlist HLS): tocar a mesma fonte direto seria repetir a tentativa.
 int  proxyts_redirecionou(void);

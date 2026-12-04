@@ -7,7 +7,7 @@ int ajustes_livetv_resolucao(void) { return 0; }
 static int falhas;
 #define OK(c, m) do { if (c) printf("ok  %s\n", m); else { printf("FALHOU %s\n", m); falhas++; } } while (0)
 static long baixar(const char *url, int segundos, unsigned char **out, char *cab, size_t ncab) {
-  char cmd[600];
+  char cmd[NV_MEDIA_URL_MAX + 200];
   FILE *f;
   long n = 0;
   unsigned char *b = malloc(64 << 20);
@@ -62,8 +62,15 @@ int main(void) {
   OK(!proxyts_candidata("https://cdn/f.mkv", 0), "candidata: mkv fica fora");
   OK(!proxyts_candidata("https://cdn/hls", 1), "candidata: fonte marcada mp4 fica fora");
   OK(!proxyts_candidata("magnet:?xt=1", 0), "candidata: nao http fica fora");
-  OK(pxLer("#EXTM3U\n#EXT-X-KEY:METHOD=AES-128,URI=\"k\"\n#EXTINF:4,\na.ts\n", "http://h/l.m3u8", &l) && l.cifrado,
-     "playlist cifrada marcada");
+  OK(pxLer("#EXTM3U\n#EXT-X-KEY:METHOD=AES-128,URI=\"k\"\n#EXTINF:4,\na.ts\n", "http://h/l.m3u8", &l) && !l.cifrado &&
+     l.aes && l.nChaves == 1 && !strcmp(l.chave[0], "http://h/k") && l.segChave[0] == 0 && !l.segTemIv[0],
+     "AES-128: chave relativa resolvida, segmento ligado a ela, IV pela sequencia");
+  OK(pxLer("#EXTM3U\n#EXT-X-KEY:METHOD=AES-128,URI=\"https://k/1\",IV=0x000102030405060708090A0B0C0D0E0F\n#EXTINF:4,\na.ts\n"
+           "#EXT-X-KEY:METHOD=NONE\n#EXTINF:4,\nb.ts\n", "http://h/l.m3u8", &l) &&
+     l.segChave[0] == 0 && l.segTemIv[0] && l.segIv[0][15] == 0x0F && l.segIv[0][1] == 0x01 && l.segChave[1] == -1,
+     "AES-128: IV explicito; METHOD=NONE volta ao claro");
+  OK(pxLer("#EXTM3U\n#EXT-X-KEY:METHOD=SAMPLE-AES,URI=\"k\"\n#EXTINF:4,\na.ts\n", "http://h/l.m3u8", &l) && l.cifrado,
+     "SAMPLE-AES continua fora (o app tenta direto)");
   OK(pxLer("#EXTM3U\n#EXT-X-KEY:METHOD=NONE\n#EXTINF:4,\na.ts\n", "http://h/l.m3u8", &l) && !l.cifrado,
      "METHOD=NONE nao e cifrada");
   OK(pxLer("#EXTM3U\n#EXT-X-MAP:URI=\"i.mp4\"\n#EXTINF:4,\na.m4s\n", "http://h/l.m3u8", &l) && l.fmp4,
@@ -90,11 +97,125 @@ int main(void) {
   OK(n > 2000000 && b[0] == 0x47 && pxPid(b) == 0, "com cabecalho: TS pelo PAT, segmentos relativos ao endereco final");
   OK(!proxyts_redirecionou(), "com cabecalho: nao redirecionou");
   free(b);
-  // HLS cifrado: o proxy encerra sem entregar video (o app tenta direto)
+  // AES-128 SEM chave alcancavel (k.bin 404 no /addon/v): encerra sem video
   assert(proxyts_url("http://127.0.0.1:8765/addon/v/cifrado.m3u8", url, sizeof url));
   n = baixar(url, 4, &b, cab, sizeof cab);
-  OK(n < 188 * 10, "cifrado: nenhum segmento entregue");
+  OK(n < 188 * 10, "AES-128 sem chave: nenhum segmento entregue");
   free(b);
+  // AES-128 (CNC Verse): o proxy decifra e entrega TS continuo pelo PAT
+  { const char *casos[2] = { "http://127.0.0.1:8765/aes/vivo/media.m3u8", "http://127.0.0.1:8765/aesiv/vivo/media.m3u8" };
+    for (int c = 0; c < 2; c++) {
+      // o servidor serve /aes/vivo/* como /aes/*, so sem o ENDLIST (ao vivo)
+      proxyts_definir_cabecalhos("User-Agent: " FONTECAB_UA_PADRAO);
+      assert(proxyts_url(casos[c], url, sizeof url));
+      n = baixar(url, 10, &b, cab, sizeof cab);
+      { long i, bons = 0; for (i = 0; i + 188 <= n; i += 188) if (b[i] == 0x47) bons++;
+        if (n <= 2000000 || bons != n / 188) printf("   n=%ld bons=%ld b0=%02x\n", n, bons, n ? b[0] : 0);
+        OK(n > 2000000 && b[0] == 0x47 && pxPid(b) == 0 && bons == n / 188,
+           c ? "AES-128 IV explicito: decifrado, TS pelo PAT, todo pacote alinhado"
+             : "AES-128 IV pela sequencia: decifrado, TS pelo PAT, todo pacote alinhado"); }
+      free(b);
+    } }
+  // 403 ao User-Agent padrao: repete com NuvioPlayer/1.0 (playlist e segmentos)
+  proxyts_definir_cabecalhos("User-Agent: " FONTECAB_UA_PADRAO);
+  assert(proxyts_url("http://127.0.0.1:8765/ua/canal.m3u8", url, sizeof url));
+  n = baixar(url, 6, &b, cab, sizeof cab);
+  OK(n > 2000000 && b[0] == 0x47 && pxPid(b) == 0, "403 ao UA padrao: repetiu com NuvioPlayer/1.0 e tocou");
+  free(b);
+  proxyts_parar();
+
+  // --- fontecab: regra do User-Agent padrao --------------------------------
+  { char d[FONTECAB_MAX];
+    OK(strstr(fontecab_player("https://cdn/x/i.m3u8", "", 0, d, sizeof d), "User-Agent: Mozilla/5.0") != NULL,
+       "fontecab: HLS sem cabecalho ganha o UA padrao");
+    OK(!strcmp(fontecab_player("https://cdn/f.mkv", "", 0, d, sizeof d), ""), "fontecab: arquivo sem cabecalho fica igual");
+    OK(!strcmp(fontecab_player("https://cdn/f.mkv", "Referer: https://a/", 0, d, sizeof d),
+               "Referer: https://a/\nUser-Agent: " FONTECAB_UA_PADRAO), "fontecab: cabecalho do addon sem UA ganha o padrao");
+    OK(!strcmp(fontecab_player("https://cdn/i.m3u8", "User-Agent: Addon/2", 1, d, sizeof d), "User-Agent: Addon/2"),
+       "fontecab: UA do addon nunca muda");
+    OK(!strcmp(fontecab_player("https://x.real-debrid.com/d/i.m3u8", "", 1, d, sizeof d), ""),
+       "fontecab: debrid fica exatamente como estava");
+    OK(!strcmp(fontecab_player("https://tb.torbox.app/f.mkv", "Referer: x", 0, d, sizeof d), "Referer: x"),
+       "fontecab: torbox fica exatamente como estava");
+    OK(strstr(fontecab_player("http://painel/live/1", "", 1, d, sizeof d), FONTECAB_UA_PADRAO) != NULL,
+       "fontecab: canal de addon ganha o UA padrao");
+    snprintf(d, sizeof d, "Referer: r\nUser-Agent: " FONTECAB_UA_PADRAO "\nCookie: c");
+    OK(fontecab_usar_reserva(d, sizeof d) && !strcmp(d, "Referer: r\nUser-Agent: NuvioPlayer/1.0\nCookie: c"),
+       "fontecab: reserva troca so o UA padrao");
+    OK(!fontecab_usar_reserva(d, sizeof d), "fontecab: reserva so uma vez");
+    OK(!fontecab_player_nao_manda("User-Agent: a\nCookie: b\nX-Nuvio-Start: 1"), "fontecab: UA e Cookie o player manda");
+    OK(fontecab_player_nao_manda("User-Agent: a\nOrigin: o"), "fontecab: Origin precisa do relay");
+    OK(!strcmp(fontecab_tipo("https://h/a/b.M3U8?x=1.mp4"), "m3u8") && !strcmp(fontecab_tipo("https://h/v.mkv"), "mkv") &&
+       !strcmp(fontecab_tipo("https://h/play?id=1"), "outro"), "fontecab: tipo pela extensao do caminho"); }
+
+  // --- RELAY: Origin/Referer que o player nao manda --------------------------
+  { const char *cabsAddon = "Referer: https://addon.example/\nOrigin: https://addon.example\nUser-Agent: Teste/1";
+    char relay[NV_MEDIA_URL_MAX], linha[NV_MEDIA_URL_MAX], *seg = NULL;
+    proxyts_relay_cabecalhos(cabsAddon);
+    OK(proxyts_e_url(proxyts_resolver("nvrelay:http://127.0.0.1:8765/aes/media.m3u8", relay, sizeof relay)) &&
+       strstr(relay, "/r/") && !strcmp(relay + strlen(relay) - 11, "/media.m3u8"), "relay: URL local termina no nome .m3u8");
+    proxyts_relay_cabecalhos(cabsAddon);
+    OK(proxyts_e_url(proxyts_resolver("nvrelay:http://127.0.0.1:8765/addon/r", relay, sizeof relay)),
+       "relay: URL local sem extensao para fonte sem extensao");
+    n = baixar(relay, 5, &b, cab, sizeof cab);
+    b[n] = 0;
+    OK(strstr(cab, "200 OK") && strstr(cab, "mpegurl") && !strncmp((char *)b, "#EXTM3U", 7),
+       "relay: playlist (depois do 302) com os cabecalhos do addon");
+    { char *q = strstr((char *)b, "\nhttp://127.0.0.1:"); long fora = 0;
+      for (char *x = (char *)b; (x = strstr(x, "\nseg")) != NULL; x++) fora++;
+      OK(q && !fora, "relay: todo segmento reescrito para o relay");
+      if (q) { size_t k = strcspn(q + 1, "\r\n"); snprintf(linha, sizeof linha, "%.*s", (int)k, q + 1); seg = linha; } }
+    free(b);
+    if (seg) {
+      n = baixar(seg, 5, &b, cab, sizeof cab);
+      OK(strstr(cab, "200 OK") && strstr(cab, "video/mp2t") && n > 1000 && b[0] == 0x47, "relay: segmento TS pelo relay");
+      free(b);
+    }
+    // arquivo com Range (filme): 206 e os bytes certos
+    proxyts_relay_cabecalhos(cabsAddon);
+    proxyts_resolver("nvrelay:http://127.0.0.1:8765/addon/f/filme.ts", relay, sizeof relay);
+    { char cmd[NV_MEDIA_URL_MAX + 200]; FILE *f; long k = 0; unsigned char *x = malloc(4096);
+      snprintf(cmd, sizeof cmd, "curl -s -D '%s/nuvio-proxyts-cab' -H 'Range: bytes=188-1127' --max-time 5 '%s'", nvt_dir(), relay);
+      f = popen(cmd, "r"); if (f) { k = (long)fread(x, 1, 4096, f); pclose(f); }
+      { FILE *c = fopen(nvt("/nuvio-proxyts-cab"), "r"); size_t r = c ? fread(cab, 1, sizeof cab - 1, c) : 0; cab[r] = 0; if (c) fclose(c); }
+      OK(strstr(cab, "206") && strstr(cab, "Content-Range: bytes 188-1127/") && k == 940 && x[0] == 0x47,
+         "relay: Range repassado (206, 940 bytes do ponto pedido)");
+      free(x); }
+    // X-Nuvio-* (recados ao player) ficam no app: a origem responderia 400
+    proxyts_relay_cabecalhos("Origin: https://addon.example\nX-Nuvio-Start: 5000");
+    proxyts_resolver("nvrelay:http://127.0.0.1:8765/addon/f/filme.ts", relay, sizeof relay);
+    n = baixar(relay, 5, &b, cab, sizeof cab); free(b);
+    OK(strstr(cab, "200 OK") && n > 1000, "relay: X-Nuvio-* nao vai a origem");
+    // sem os cabecalhos o mesmo arquivo e 403: o relay repassa o codigo
+    proxyts_relay_cabecalhos("");
+    proxyts_resolver("nvrelay:http://127.0.0.1:8765/addon/f/filme.ts", relay, sizeof relay);
+    n = baixar(relay, 5, &b, cab, sizeof cab); free(b);
+    OK(strstr(cab, "403") != NULL, "relay: 403 da origem volta como 403");
+    // HLS AES-128 pelo relay: a chave tambem passa pelo relay (o player decifra)
+    proxyts_relay_cabecalhos("Origin: https://addon.example");
+    proxyts_resolver("nvrelay:http://127.0.0.1:8765/aes/media.m3u8", relay, sizeof relay);
+    n = baixar(relay, 5, &b, cab, sizeof cab); b[n] = 0;
+    { char *k = strstr((char *)b, "URI=\"http://127.0.0.1:");
+      OK(k && strstr(k, "/k.bin\""), "relay: URI da chave reescrita");
+      if (k) { char ku[NV_MEDIA_URL_MAX]; unsigned char *kb; long kn;
+        snprintf(ku, sizeof ku, "%.*s", (int)strcspn(k + 5, "\""), k + 5);
+        kn = baixar(ku, 5, &kb, cab, sizeof cab);
+        OK(kn == 16 && !memcmp(kb, "0123456789abcdef", 16), "relay: chave de 16 bytes pelo relay");
+        free(kb); } }
+    free(b);
+    // o ffprobe le o HLS cifrado inteiro pelo relay (playlist, chave, segmentos)
+    { char cmd[NV_MEDIA_URL_MAX + 200]; FILE *f; char r[256] = "";
+      proxyts_relay_cabecalhos("Origin: https://addon.example");
+      proxyts_resolver("nvrelay:http://127.0.0.1:8765/aes/media.m3u8", relay, sizeof relay);
+      snprintf(cmd, sizeof cmd, "ffprobe -v error -show_entries stream=codec_name -of csv=p=0 '%s' 2>&1 | sort | tr '\\n' ' '", relay);
+      f = popen(cmd, "r"); if (f) { if (!fgets(r, sizeof r, f)) r[0] = 0; pclose(f); }
+      OK(strstr(r, "h264") && strstr(r, "aac"), "relay: ffprobe le o HLS AES-128 (h264 + aac)"); }
+    // id velho: 404
+    { char velho[NV_MEDIA_URL_MAX]; snprintf(velho, sizeof velho, "%s", relay);
+      for (int i = 0; i < 5; i++) proxyts_resolver("nvrelay:http://127.0.0.1:8765/aes/media.m3u8", relay, sizeof relay);
+      n = baixar(velho, 3, &b, cab, sizeof cab); free(b);
+      OK(strstr(cab, "404") != NULL, "relay: id de 5 aberturas atras da 404"); }
+  }
   proxyts_parar();
   if (falhas) return 1;
   printf("proxyts: tudo ok\n");

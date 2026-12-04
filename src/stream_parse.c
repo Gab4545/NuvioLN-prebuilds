@@ -951,12 +951,21 @@ static void lerProxyHeaders(const char *bh, const char *fim, char *dst, unsigned
     while (f < fim && *f && *f != '"') f++;
     if (f >= fim || *f != '"') break;
     k = (unsigned)(f - q);
-    if (k >= sizeof valor) k = sizeof valor - 1;
+    if (k >= sizeof valor) {
+      // CNC Verse (04/12): um Cookie cortado nao autentica; o log diz.
+      printf("[stream-parse] cabecalho %s com %u bytes: cortado em %u\n", nome, k,
+             (unsigned)sizeof valor - 1);
+      k = sizeof valor - 1;
+    }
     memcpy(valor, q, k); valor[k] = 0;
     q = f + 1;
     if (nome[0] && valor[0]) {
       int esc = snprintf(dst + u, tam - u, "%s%s: %s", u ? "\n" : "", nome, valor);
-      if (esc < 0 || (unsigned)esc >= tam - u) { dst[u] = 0; break; }
+      if (esc < 0 || (unsigned)esc >= tam - u) {
+        printf("[stream-parse] cabecalhos do addon passam de %u bytes: %s e os seguintes ficaram de fora\n",
+               tam - 1, nome);
+        dst[u] = 0; break;
+      }
       u += (unsigned)esc;
     }
     while (q < fim && (*q == ' ' || *q == '\t' || *q == '\n' || *q == '\r')) q++;

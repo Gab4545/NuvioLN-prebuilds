@@ -17,6 +17,7 @@ int proxyts_candidata(const char *url, int mp4) {
 
 #if defined(__EMSCRIPTEN__) || defined(NV_ANDROID)
 void proxyts_definir_cabecalhos(const char *c) { (void)c; }
+void proxyts_relay_cabecalhos(const char *c) { (void)c; }
 int  proxyts_redirecionou(void) { return 0; }
 int  proxyts_disponivel(void) { return 0; }
 int  proxyts_url(const char *f, char *s, size_t n) { (void)f; (void)s; (void)n; return 0; }
@@ -24,12 +25,14 @@ void proxyts_parar(void) {}
 int  proxyts_e_url(const char *u) { (void)u; return 0; }
 const char *proxyts_resolver(const char *url, char *buf, size_t n) {
   (void)buf; (void)n;
-  return url && !strncmp(url, PROXYTS_PREFIXO, 8) ? url + 8 : url;
+  return url && (!strncmp(url, PROXYTS_PREFIXO, 8) || !strncmp(url, PROXYTS_RELAY, 8)) ? url + 8 : url;
 }
 #else
 
 #include "rede.h"
 #include "livetv_regras.h"
+#include "fontecab.h"
+#include "aes128.h"
 // Keep the network proxy independent of SDL headers.
 extern int ajustes_livetv_resolucao(void);
 #include <arpa/inet.h>
@@ -62,7 +65,7 @@ static pthread_mutex_t trava = PTHREAD_MUTEX_INITIALIZER;
 static int sockOuvir = -1, porta;
 static char fonteAtual[NV_MEDIA_URL_MAX];
 // Cabecalhos do addon: os pendentes (proxima sessao) e os da sessao em curso.
-static char cabsPendentes[512], cabsAtual[512];
+static char cabsPendentes[FONTECAB_MAX], cabsAtual[FONTECAB_MAX];
 static atomic_uint sessaoAtual, sessaoRedirecionada;
 // O download do segmento em curso, para a troca de canal cortar na hora (a
 // conta de 1 tela recusaria o canal novo com o velho ainda baixando).
@@ -80,14 +83,22 @@ typedef struct {
   // diferente de NONE) e segmento fMP4 (EXT-X-MAP). Os dois chegariam ao uMS
   // como lixo; o certo e encerrar e deixar o app tentar a fonte direto.
   int  cifrado, fmp4;
+  // AES-128 (CNC Verse JioTV+, 04/12): o proxy decifra. chave[segChave[i]]
+  // e a URI da chave do segmento i (-1 = segmento em claro); IV do tag, ou o
+  // numero de sequencia quando o tag nao traz IV.
+  int  aes, nChaves;
+  char chave[4][1024];
+  signed char segChave[PX_SEG_MAX];
+  unsigned char segIv[PX_SEG_MAX][16], segTemIv[PX_SEG_MAX];
 } PxLista;
 
 // "Nome: valor" por linha -> vetor terminado em NULL para rede.h (ate 7).
+// As linhas X-Nuvio-* sao recados do app ao player, nunca vao ao servidor.
 static const char *const *pxVetor(char *copia, const char **v) {
   char *l, *ctx = NULL;
   int k = 0;
-  for (l = strtok_r(copia, "\n", &ctx); l && k < 7; l = strtok_r(NULL, "\n", &ctx))
-    if (*l) v[k++] = l;
+  for (l = strtok_r(copia, "\n", &ctx); l && k < 11; l = strtok_r(NULL, "\n", &ctx))
+    if (*l && strncasecmp(l, "X-Nuvio-", 8)) v[k++] = l;
   v[k] = NULL;
   return k ? v : NULL;
 }
@@ -104,6 +115,38 @@ static void pxJuntar(const char *base, const char *rel, char *dst, size_t n) {
   snprintf(dst, n, "%.*s/%s", (int)barra, base, rel);
 }
 
+// Valor de um atributo de tag HLS (NOME=valor ou NOME="valor"). 1 se achou.
+static int pxAtributo(const char *linha, const char *nome, char *d, size_t n) {
+  size_t k = strlen(nome);
+  const char *p = linha;
+  while ((p = strstr(p, nome)) != NULL) {
+    if ((p == linha || p[-1] == ':' || p[-1] == ',') && p[k] == '=') {
+      const char *v = p + k + 1, *f;
+      if (*v == '"') { v++; f = strchr(v, '"'); if (!f) f = v + strlen(v); }
+      else f = v + strcspn(v, ",");
+      snprintf(d, n, "%.*s", (int)(f - v), v);
+      return 1;
+    }
+    p += k;
+  }
+  return 0;
+}
+
+static int pxHex16(const char *s, unsigned char d[16]) {
+  size_t k;
+  if (!strncasecmp(s, "0x", 2)) s += 2;
+  k = strlen(s);
+  if (!k || k > 32) return 0;
+  memset(d, 0, 16);
+  for (size_t i = 0; i < k; i++) {
+    int c = s[k - 1 - i], v = c >= '0' && c <= '9' ? c - '0' : c >= 'a' && c <= 'f' ? c - 'a' + 10 :
+                              c >= 'A' && c <= 'F' ? c - 'A' + 10 : -1;
+    if (v < 0) return 0;
+    d[15 - i / 2] |= (unsigned char)(i % 2 ? v << 4 : v);
+  }
+  return 1;
+}
+
 // Parse a media/master playlist. Automatic uses the highest variant; an
 // explicit resolution uses the nearest height. Re-read settings on each open.
 static int pxLer(const char *texto, const char *base, PxLista *l) {
@@ -111,6 +154,8 @@ static int pxLer(const char *texto, const char *base, PxLista *l) {
   int proximaEhVariante = 0, altura = 0, melhorAltura = -1;
   int alvo = nv_res_opcao_altura(ajustes_livetv_resolucao()), melhorDif = 1 << 30;
   long banda = 0, melhorBanda = -1;
+  int chaveAtual = -1, temIv = 0;
+  unsigned char iv[16] = {0};
   memset(l, 0, sizeof *l);
   l->alvo = 6;
   if (!texto || strncmp(texto, "#EXTM3U", 7)) return 0;
@@ -121,7 +166,23 @@ static int pxLer(const char *texto, const char *base, PxLista *l) {
     if (!strncmp(linha, "#EXT-X-TARGETDURATION:", 22)) l->alvo = atoi(linha + 22);
     else if (!strncmp(linha, "#EXT-X-MEDIA-SEQUENCE:", 22)) l->seq0 = atol(linha + 22);
     else if (!strncmp(linha, "#EXT-X-ENDLIST", 14)) l->fim = 1;
-    else if (!strncmp(linha, "#EXT-X-KEY:", 11) && !strstr(linha, "METHOD=NONE")) l->cifrado = 1;
+    else if (!strncmp(linha, "#EXT-X-KEY:", 11)) {
+      char metodo[24] = "", uri[1024] = "", ivTxt[48] = "";
+      pxAtributo(linha + 11, "METHOD", metodo, sizeof metodo);
+      chaveAtual = -1; temIv = 0;
+      if (!strcmp(metodo, "NONE")) {}
+      else if (!strcmp(metodo, "AES-128") && pxAtributo(linha + 11, "URI", uri, sizeof uri) && uri[0] &&
+               strncmp(uri, "skd:", 4) && strncmp(uri, "data:", 5)) {
+        char abs[1024];
+        int k;
+        pxJuntar(base, uri, abs, sizeof abs);
+        for (k = 0; k < l->nChaves && strcmp(l->chave[k], abs); k++) {}
+        if (k == l->nChaves && k < 4) snprintf(l->chave[l->nChaves++], sizeof l->chave[0], "%s", abs);
+        if (k < 4) { chaveAtual = k; l->aes = 1; }
+        else l->cifrado = 1;
+        if (pxAtributo(linha + 11, "IV", ivTxt, sizeof ivTxt)) temIv = pxHex16(ivTxt, iv);
+      } else l->cifrado = 1;   // SAMPLE-AES e outros: o proxy nao decifra
+    }
     else if (!strncmp(linha, "#EXT-X-MAP:", 11)) l->fmp4 = 1;
     else if (!strncmp(linha, "#EXT-X-STREAM-INF", 17)) {
       const char *r = strstr(linha, "RESOLUTION="), *b = strstr(linha, "BANDWIDTH=");
@@ -141,6 +202,9 @@ static int pxLer(const char *texto, const char *base, PxLista *l) {
         proximaEhVariante = 0;
       } else if (!l->mestre && l->n < PX_SEG_MAX) {
         pxJuntar(base, linha, l->uri[l->n], sizeof l->uri[0]);
+        l->segChave[l->n] = (signed char)chaveAtual;
+        l->segTemIv[l->n] = (unsigned char)temIv;
+        memcpy(l->segIv[l->n], iv, 16);
         l->n++;
       }
     }
@@ -229,7 +293,7 @@ struct PxFluxo {
   PxConexao *clientes;
   time_t semLeitorDesde;
   char lista[4096];
-  char cabs[512];                   // os do addon, para playlist e segmentos
+  char cabs[FONTECAB_MAX];          // os do addon, para playlist e segmentos
   PxConexao produtor;
 };
 static PxFluxo *fluxoAtual;
@@ -277,6 +341,33 @@ static void pxDormir(const PxConexao *c, int ms) {
   while (ms > 0 && pxViva(c)) { usleep(100 * 1000); ms -= 100; }
 }
 
+// GET com os cabecalhos do addon. Um 403/428 com o User-Agent padrao (posto
+// pelo app, fontecab.h) repete UMA vez com "NuvioPlayer/1.0", como o NuvioTV,
+// e a troca fica em `cabs` para o resto da sessao.
+static char *pxBaixarCab(const char *url, int segundos, char *cabs, size_t ncabs, long maxBytes,
+                         volatile int *cancelado, long *n, RedeMedida *md) {
+  int volta;
+  for (volta = 0; volta < 2; volta++) {
+    char copia[FONTECAB_MAX];
+    const char *v[12];
+    RedeControle ctl;
+    char *b;
+    memset(md, 0, sizeof *md);
+    ctl.max_bytes = maxBytes; ctl.cancelado = cancelado;
+    snprintf(copia, sizeof copia, "%s", cabs ? cabs : "");
+    *n = 0;
+    b = rede_baixar_bin_medido_controle(url, segundos, pxVetor(copia, v), &ctl, n, md);
+    if ((md->status == 403 || md->status == 428) && !volta && cabs && fontecab_usar_reserva(cabs, ncabs)) {
+      printf("[proxy-ts] HTTP %d com o User-Agent padrao: repetindo com %s\n", md->status, FONTECAB_UA_RESERVA);
+      fflush(stdout);
+      free(b);
+      continue;
+    }
+    return b;
+  }
+  return NULL;
+}
+
 // A playlist (de midia) ao vivo, com a variante resolvida. `final` recebe o
 // endereco depois dos redirecionamentos — e a base dos segmentos.
 //
@@ -284,7 +375,7 @@ static void pxDormir(const PxConexao *c, int ms) {
 // controle, que os aceita mas nao diz o endereco final: a base dos segmentos
 // e o endereco pedido. O redirecionamento da FONTE ja foi resolvido uma vez em
 // pxAtender (rede_url_final_cab), e e esse endereco que chega aqui.
-static int pxPlaylist(const char *url, const char *cabs, PxLista *l, char *final, size_t nf) {
+static int pxPlaylist(const char *url, char *cabs, size_t ncabs, PxLista *l, char *final, size_t nf) {
   char atual[NV_MEDIA_URL_MAX];
   int volta;
   snprintf(atual, sizeof atual, "%s", url);
@@ -295,14 +386,8 @@ static int pxPlaylist(const char *url, const char *cabs, PxLista *l, char *final
     char *b;
     fin[0] = 0;
     if (cabs && *cabs) {
-      char copia[512];
-      const char *v[8];
       RedeMedida md;
-      RedeControle ctl;
-      memset(&md, 0, sizeof md);
-      ctl.max_bytes = 1048576; ctl.cancelado = NULL;
-      snprintf(copia, sizeof copia, "%s", cabs);
-      b = rede_baixar_bin_medido_controle(atual, 8, pxVetor(copia, v), &ctl, &n, &md);
+      b = pxBaixarCab(atual, 8, cabs, ncabs, 1048576, NULL, &n, &md);
       if (b && (md.status < 200 || md.status >= 300)) { free(b); b = NULL; }
     } else
       b = rede_baixar_trecho_st(atual, 8, 0, 1048575, &n, &st, &er, fin, sizeof fin);
@@ -366,19 +451,48 @@ static int pxEntregar(PxConexao *c, const void *b, size_t n) {
   return 1;
 }
 
-static void pxHls(PxConexao *c, const char *urlLista, const char *cabs) {
+// A chave AES-128 (16 bytes) de `uri`, buscada uma vez por sessao.
+typedef struct { char uri[1024]; unsigned char k[16]; } PxChave;
+static const unsigned char *pxChave(PxConexao *c, const char *uri, char *cabs, size_t ncabs,
+                                    PxChave *cache, int *nCache) {
+  long n = 0;
+  RedeMedida md;
+  unsigned char *b;
+  const char *h = strstr(uri, "://");
+  for (int i = 0; i < *nCache; i++) if (!strcmp(cache[i].uri, uri)) return cache[i].k;
+  b = (unsigned char *)pxBaixarCab(uri, 8, cabs, ncabs, 4096, &c->cancelar, &n, &md);
+  h = h ? h + 3 : uri;
+  if (!b || n != 16 || md.status < 200 || md.status >= 300) {
+    printf("[proxy-ts] HLS AES-128: chave de %.*s falhou (HTTP %d, %ld B)\n",
+           (int)strcspn(h, "/?#:@"), h, md.status, n);
+    fflush(stdout);
+    free(b);
+    return NULL;
+  }
+  if (*nCache == 4) { memmove(cache, cache + 1, 3 * sizeof *cache); (*nCache)--; }
+  snprintf(cache[*nCache].uri, sizeof cache[0].uri, "%s", uri);
+  memcpy(cache[*nCache].k, b, 16);
+  free(b);
+  printf("[proxy-ts] HLS AES-128: chave de %.*s OK (16 B)\n", (int)strcspn(h, "/?#:@"), h);
+  fflush(stdout);
+  return cache[(*nCache)++].k;
+}
+
+static void pxHls(PxConexao *c, const char *urlLista, const char *cabsAddon) {
   PxLista *lp = malloc(sizeof *lp);
+  PxChave *chaves = calloc(4, sizeof *chaves);
   PxTabelas tab;
-  char base[NV_MEDIA_URL_MAX];
-  long ultimo = -1, segs = 0, bytes = 0;
-  int falhas = 0;
+  char base[NV_MEDIA_URL_MAX], cabs[FONTECAB_MAX];
+  long ultimo = -1, segs = 0, bytes = 0, decifrados = 0;
+  int falhas = 0, nChaves = 0;
   time_t desdeNovo = time(NULL), t0 = time(NULL);
   memset(&tab, 0, sizeof tab);
-  if (!lp) return;
+  snprintf(cabs, sizeof cabs, "%s", cabsAddon ? cabsAddon : "");
+  if (!lp || !chaves) { free(lp); free(chaves); return; }
 #define l (*lp)
   while (pxViva(c)) {
     int i, novos = 0;
-    if (!pxPlaylist(urlLista, cabs, &l, base, sizeof base)) {
+    if (!pxPlaylist(urlLista, cabs, sizeof cabs, &l, base, sizeof base)) {
       if (++falhas >= PX_FALHAS_MAX) { printf("[proxy-ts] playlist falhou %d vezes: fim\n", falhas); break; }
       pxDormir(c, 1000);
       continue;
@@ -386,7 +500,7 @@ static void pxHls(PxConexao *c, const char *urlLista, const char *cabs) {
     falhas = 0;
     if (l.cifrado || l.fmp4) {
       printf("[proxy-ts] HLS %s: o proxy nao converte, fim (o app tenta a fonte direto)\n",
-             l.cifrado ? "cifrado (EXT-X-KEY)" : "fMP4 (EXT-X-MAP)");
+             l.cifrado ? "cifrado por metodo sem suporte (SAMPLE-AES ou outro)" : "fMP4 (EXT-X-MAP)");
       fflush(stdout);
       break;
     }
@@ -404,21 +518,31 @@ static void pxHls(PxConexao *c, const char *urlLista, const char *cabs) {
     for (i = 0; i < l.n && pxViva(c); i++) {
       long seq = l.seq0 + i, n = 0, ini;
       RedeMedida md;
-      RedeControle ctl;
       unsigned char *b;
       if (seq <= ultimo) continue;
-      memset(&md, 0, sizeof md);
-      ctl.max_bytes = PX_SEG_TETO;
-      ctl.cancelado = &c->cancelar;
       pthread_mutex_lock(&trava); cancelarEmCurso = &c->cancelar; pthread_mutex_unlock(&trava);
-      { char copia[512];
-        const char *v[8];
-        snprintf(copia, sizeof copia, "%s", cabs ? cabs : "");
-        b = (unsigned char *)rede_baixar_bin_medido_controle(l.uri[i], 15, pxVetor(copia, v), &ctl,
-                                                             &n, &md); }
+      b = (unsigned char *)pxBaixarCab(l.uri[i], 15, cabs, sizeof cabs, PX_SEG_TETO, &c->cancelar, &n, &md);
       pthread_mutex_lock(&trava); if (cancelarEmCurso == &c->cancelar) cancelarEmCurso = NULL; pthread_mutex_unlock(&trava);
       if (!pxViva(c)) { free(b); break; }
       ultimo = seq;
+      // AES-128: decifra no lugar (CBC), tira o PKCS#7 e segue como TS.
+      if (b && n >= 16 && l.segChave[i] >= 0) {
+        const unsigned char *k = pxChave(c, l.chave[(int)l.segChave[i]], cabs, sizeof cabs, chaves, &nChaves);
+        unsigned char iv[16];
+        Aes128 aes;
+        if (!k) { free(b); printf("[proxy-ts] HLS AES-128 sem chave: fim (o app tenta a fonte direto)\n"); fflush(stdout); break; }
+        if (l.segTemIv[i]) memcpy(iv, l.segIv[i], 16);
+        else { memset(iv, 0, 16); for (int j = 0; j < 8; j++) iv[15 - j] = (unsigned char)((unsigned long long)seq >> (8 * j)); }
+        aes128_chave(&aes, k);
+        n -= n % 16;
+        aes128_cbc_decifrar(&aes, iv, b, (size_t)n);
+        n = (long)aes128_sem_pkcs7(b, (size_t)n);
+        if (++decifrados == 1) {
+          printf("[proxy-ts] HLS AES-128: primeiro segmento decifrado (%ld KB, %s)\n", n / 1024,
+                 n > 0 && b[0] == 0x47 ? "abre com 0x47" : "nao abre com 0x47");
+          fflush(stdout);
+        }
+      }
       if (!b || n < 188 || (ini = pxInicio(b, n)) < 0) {
         printf("[proxy-ts] segmento %ld sem TS (HTTP %d, %ld B): pulado\n", seq, md.status, n);
         fflush(stdout);
@@ -458,6 +582,7 @@ static void pxHls(PxConexao *c, const char *urlLista, const char *cabs) {
 fim:
 #undef l
   free(lp);
+  free(chaves);
   printf("[proxy-ts] sessao %u encerrada: %ld segmento(s), %ld KB em %ld s\n", c->sessao, segs,
          bytes / 1024, (long)(time(NULL) - t0));
   fflush(stdout);
@@ -578,9 +703,296 @@ static void pxServirFluxo(PxConexao *c) {
   free(b);
 }
 
+// --- RELAY (CNC Verse, 04/12) ------------------------------------------------
+// O player da Samsung so manda User-Agent e Cookie; o da LG, Referer,
+// User-Agent e Cookie. Fonte de addon que exige outro cabecalho (Origin, ...)
+// toca pelo relay: o player pede http://127.0.0.1:P/r/<id>/<url em base64>/<nome>
+// e o relay busca a fonte com TODOS os cabecalhos do addon, Range repassado.
+// Playlist HLS volta reescrita: variantes, segmentos, EXT-X-KEY e EXT-X-MAP
+// apontam de novo para o relay. O player continua decifrando, buscando e
+// trocando de qualidade sozinho; so a rede passa pelo app. Sem estado alem dos
+// cabecalhos de cada id (as 4 ultimas aberturas).
+#define PX_RELAY_IDS 4
+#define PX_RELAY_LISTA_TETO (4L << 20)
+static struct { unsigned id; char cabs[FONTECAB_MAX]; } relays[PX_RELAY_IDS];
+static unsigned relayUltimo, relaySal;
+static char relayPendentes[FONTECAB_MAX];
+
+static const char pxB64c[] = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
+static int pxB64(const char *s, char *d, size_t n) {
+  size_t k = strlen(s), o = 0;
+  for (size_t i = 0; i < k; i += 3) {
+    unsigned v = (unsigned char)s[i] << 16 | (i + 1 < k ? (unsigned char)s[i + 1] << 8 : 0) |
+                 (i + 2 < k ? (unsigned char)s[i + 2] : 0);
+    int m = i + 2 < k ? 4 : i + 1 < k ? 3 : 2;
+    if (o + (size_t)m + 1 > n) return 0;
+    for (int j = 0; j < m; j++) d[o++] = pxB64c[(v >> (18 - 6 * j)) & 63];
+  }
+  d[o] = 0;
+  return 1;
+}
+static int pxDeB64(const char *s, size_t k, char *d, size_t n) {
+  size_t o = 0;
+  unsigned v = 0;
+  int bits = 0;
+  for (size_t i = 0; i < k; i++) {
+    const char *p = memchr(pxB64c, s[i], 64);
+    if (!p) return 0;
+    v = v << 6 | (unsigned)(p - pxB64c); bits += 6;
+    if (bits >= 8) {
+      bits -= 8;
+      if (o + 1 >= n) return 0;
+      d[o++] = (char)((v >> bits) & 0xFF);
+    }
+  }
+  d[o] = 0;
+  return o > 0;
+}
+
+// O nome no fim do caminho local: o do arquivo de origem (o player olha a
+// extensao), so com caracteres seguros; playlist sempre termina em .m3u8.
+static void pxRelayNome(const char *url, int lista, char *d, size_t n) {
+  const char *q = url + strcspn(url, "?#"), *b = q;
+  size_t o = 0;
+  while (b > url && b[-1] != '/') b--;
+  if (b > url + 8 && b < q) {
+    for (const char *p = b; p < q && o + 6 < n && o < 64; p++) {
+      char c = *p;
+      d[o++] = (char)((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') ||
+                      c == '.' || c == '-' || c == '_' ? c : '_');
+    }
+  }
+  if (!o) d[o++] = lista ? 'm' : 's';
+  d[o] = 0;
+  if (lista && (o < 5 || strcmp(d + o - 5, ".m3u8"))) snprintf(d + o, n - o, ".m3u8");
+}
+
+static int pxRelayUrl(unsigned id, const char *abs, int lista, char *d, size_t n) {
+  char b64[NV_MEDIA_URL_MAX * 2], nome[80];
+  if (!pxB64(abs, b64, sizeof b64)) return 0;
+  pxRelayNome(abs, lista, nome, sizeof nome);
+  return snprintf(d, n, "http://127.0.0.1:%d/r/%u/%s/%s", porta, id, b64, nome) < (int)n;
+}
+
+typedef struct { char *p; size_t n, cap; int erro; } PxTexto;
+static void pxPor(PxTexto *t, const char *s, size_t k) {
+  if (t->erro) return;
+  if (t->n + k + 1 > t->cap) {
+    size_t cap = (t->n + k + 1) * 2;
+    char *p = realloc(t->p, cap);
+    if (!p) { t->erro = 1; return; }
+    t->p = p; t->cap = cap;
+  }
+  memcpy(t->p + t->n, s, k); t->n += k; t->p[t->n] = 0;
+}
+
+// Reescreve a playlist `txt` (base = endereco final dela) para o relay `id`.
+static char *pxRelayReescrever(unsigned id, const char *txt, size_t tam, const char *base, size_t *saida) {
+  PxTexto o = {0};
+  const char *p = txt, *fim = txt + tam;
+  int variante = 0;
+  char *abs = malloc(NV_MEDIA_URL_MAX), *loc = malloc(NV_MEDIA_URL_MAX * 2 + 256), *linha = malloc(8192);
+  if (!abs || !loc || !linha) { free(abs); free(loc); free(linha); return NULL; }
+  while (p < fim) {
+    size_t k = 0;
+    const char *e = p;
+    while (e < fim && *e != '\n' && *e != '\r') e++;
+    k = (size_t)(e - p);
+    if (k >= 8192) k = 8191;
+    memcpy(linha, p, k); linha[k] = 0;
+    if (linha[0] && linha[0] != '#') {
+      pxJuntar(base, linha, abs, NV_MEDIA_URL_MAX);
+      if (pxRelayUrl(id, abs, variante || !strcmp(fontecab_tipo(abs), "m3u8"), loc, NV_MEDIA_URL_MAX * 2 + 256))
+        pxPor(&o, loc, strlen(loc));
+      else pxPor(&o, abs, strlen(abs));
+      variante = 0;
+    } else {
+      char *u = linha[0] == '#' ? strstr(linha, "URI=\"") : NULL;
+      if (!strncmp(linha, "#EXT-X-STREAM-INF", 17)) variante = 1;
+      if (u && strncmp(u + 5, "skd:", 4) && strncmp(u + 5, "data:", 5)) {
+        char *f = strchr(u + 5, '"');
+        int lista = !strncmp(linha, "#EXT-X-MEDIA", 12) || !strncmp(linha, "#EXT-X-I-FRAME-STREAM-INF", 25);
+        if (f) {
+          char rel[4096];
+          snprintf(rel, sizeof rel, "%.*s", (int)(f - (u + 5)), u + 5);
+          pxJuntar(base, rel, abs, NV_MEDIA_URL_MAX);
+          pxPor(&o, linha, (size_t)(u + 5 - linha));
+          if (pxRelayUrl(id, abs, lista, loc, NV_MEDIA_URL_MAX * 2 + 256)) pxPor(&o, loc, strlen(loc));
+          else pxPor(&o, abs, strlen(abs));
+          pxPor(&o, f, strlen(f));
+        } else pxPor(&o, linha, strlen(linha));
+      } else pxPor(&o, linha, strlen(linha));
+    }
+    pxPor(&o, "\n", 1);
+    p = e;
+    if (p < fim && *p == '\r') p++;
+    if (p < fim && *p == '\n') p++;
+  }
+  free(abs); free(loc); free(linha);
+  if (o.erro) { free(o.p); return NULL; }
+  *saida = o.n;
+  return o.p;
+}
+
+static const char *pxRelayTipo(const char *nome) {
+  const char *t = fontecab_tipo(nome);
+  if (!strcmp(t, "ts")) return "video/mp2t";
+  if (!strcmp(t, "mp4")) return "video/mp4";
+  if (!strcmp(t, "mkv")) return "video/x-matroska";
+  if (strstr(nome, ".m4s") || strstr(nome, ".m4v") || strstr(nome, ".mp4")) return "video/mp4";
+  if (strstr(nome, ".aac")) return "audio/aac";
+  return "application/octet-stream";
+}
+
+typedef struct {
+  int s, decidido, lista, enviouCabecalho, range;
+  int64_t ini, fim, enviados, total;
+  const char *tipo;
+  PxTexto corpo;
+} PxRelay;
+
+static int pxRelayCabecalho(PxRelay *r) {
+  char h[512];
+  int64_t total = __atomic_load_n(&r->total, __ATOMIC_RELAXED);
+  if (r->range && total > 0) {
+    int64_t ate = r->fim >= 0 && r->fim < total ? r->fim : total - 1;
+    snprintf(h, sizeof h, "HTTP/1.1 206 Partial Content\r\nContent-Type: %s\r\nAccept-Ranges: bytes\r\n"
+             "Content-Range: bytes %lld-%lld/%lld\r\nContent-Length: %lld\r\nConnection: close\r\n\r\n",
+             r->tipo, (long long)r->ini, (long long)ate, (long long)total, (long long)(ate - r->ini + 1));
+  } else if (total > 0 && !r->ini)
+    snprintf(h, sizeof h, "HTTP/1.1 200 OK\r\nContent-Type: %s\r\nAccept-Ranges: bytes\r\n"
+             "Content-Length: %lld\r\nConnection: close\r\n\r\n", r->tipo, (long long)total);
+  else
+    snprintf(h, sizeof h, "HTTP/1.1 200 OK\r\nContent-Type: %s\r\nConnection: close\r\n\r\n", r->tipo);
+  r->enviouCabecalho = 1;
+  return pxEnviar(r->s, h, strlen(h));
+}
+
+static int pxRelayPassar(PxRelay *r, const char *d, size_t n) {
+  if (r->fim >= 0) {
+    int64_t falta = r->fim - r->ini + 1 - r->enviados;
+    if (falta <= 0) return 0;
+    if ((int64_t)n > falta) n = (size_t)falta;
+  }
+  if (!pxEnviar(r->s, d, n)) return 0;
+  r->enviados += (int64_t)n;
+  return r->fim < 0 || r->enviados < r->fim - r->ini + 1;
+}
+
+static int pxRelaySink(void *u, const char *d, size_t n) {
+  PxRelay *r = u;
+  if (!r->decidido) {
+    pxPor(&r->corpo, d, n);
+    if (r->corpo.erro) return 0;
+    if (r->corpo.n < 7) return 1;
+    r->decidido = 1;
+    r->lista = !r->ini && !memcmp(r->corpo.p, "#EXTM3U", 7);
+    if (r->lista) return 1;
+    if (!pxRelayCabecalho(r)) return 0;
+    { int seguir = pxRelayPassar(r, r->corpo.p, r->corpo.n);
+      r->corpo.n = 0;
+      return seguir; }
+  }
+  if (r->lista) {
+    pxPor(&r->corpo, d, n);
+    return !r->corpo.erro && (long)r->corpo.n <= PX_RELAY_LISTA_TETO;
+  }
+  return pxRelayPassar(r, d, n);
+}
+
+static void pxRelayAtender(PxConexao *c, const char *req) {
+  char cabs[FONTECAB_MAX], fonte[NV_MEDIA_URL_MAX], final[8192], h[256];
+  const char *p = req + 7, *b, *n;
+  unsigned id = (unsigned)strtoul(p, (char **)&b, 10);
+  int slot = -1, volta, ret = -1, st = 0;
+  PxRelay r;
+  memset(&r, 0, sizeof r);
+  r.s = c->s; r.fim = -1; r.total = -1;
+  if (*b == '/') b++;
+  n = strchr(b, '/');
+  pthread_mutex_lock(&trava);
+  for (int i = 0; i < PX_RELAY_IDS; i++) if (relays[i].id && relays[i].id == id) slot = i;
+  if (slot >= 0) snprintf(cabs, sizeof cabs, "%s", relays[slot].cabs);
+  pthread_mutex_unlock(&trava);
+  if (slot < 0 || !n || !pxDeB64(b, (size_t)(n - b), fonte, sizeof fonte) ||
+      (strncmp(fonte, "http://", 7) && strncmp(fonte, "https://", 8))) {
+    static const char nao[] = "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+    pxEnviar(c->s, nao, sizeof nao - 1);
+    printf("[relay] pedido recusado (id %u %s)\n", id, slot < 0 ? "antigo" : "invalido");
+    fflush(stdout);
+    return;
+  }
+  { char nome[96];
+    size_t k = strcspn(n + 1, " ?\r\n");
+    snprintf(nome, sizeof nome, "%.*s", (int)(k < 95 ? k : 95), n + 1);
+    r.tipo = pxRelayTipo(nome); }
+  for (const char *q = req; (q = strchr(q, '\n')) != NULL; ) {
+    q++;
+    if (!strncasecmp(q, "Range:", 6)) {
+      long long a = 0, z = -1;
+      const char *v = q + 6;
+      while (*v == ' ') v++;
+      if (!strncmp(v, "bytes=", 6) && sscanf(v + 6, "%lld-%lld", &a, &z) >= 1 && a >= 0) {
+        r.range = 1; r.ini = a; r.fim = z >= a ? z : -1;
+      }
+      break;
+    }
+  }
+  { struct timeval tv = { 120, 0 };
+    setsockopt(c->s, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof tv); }
+  for (volta = 0; volta < 2; volta++) {
+    int64_t bytes = 0;
+    int cruz = 0;
+    final[0] = 0;
+    ret = rede_fluxo64(fonte, cabs, r.ini, pxRelaySink, &r, &r.total, &st, NULL, final, &cruz, 20000, &bytes);
+    if (ret < 0 && !r.enviouCabecalho && !r.decidido && (st == 403 || st == 428) && !volta &&
+        fontecab_usar_reserva(cabs, sizeof cabs)) {
+      pthread_mutex_lock(&trava);
+      if (relays[slot].id == id) snprintf(relays[slot].cabs, sizeof relays[slot].cabs, "%s", cabs);
+      pthread_mutex_unlock(&trava);
+      printf("[relay] HTTP %d com o User-Agent padrao: repetindo com %s\n", st, FONTECAB_UA_RESERVA);
+      fflush(stdout);
+      continue;
+    }
+    break;
+  }
+  // Corpo menor que 7 bytes, ou que acabou antes de decidir.
+  if (!r.decidido && r.corpo.n && ret >= 0) {
+    r.decidido = 1;
+    if (pxRelayCabecalho(&r)) pxRelayPassar(&r, r.corpo.p, r.corpo.n);
+  } else if (r.lista && ret >= 0) {
+    size_t tam = 0;
+    char *nova = pxRelayReescrever(id, r.corpo.p, r.corpo.n, final[0] ? final : fonte, &tam);
+    if (nova) {
+      snprintf(h, sizeof h, "HTTP/1.1 200 OK\r\nContent-Type: application/vnd.apple.mpegurl\r\n"
+               "Content-Length: %lu\r\nCache-Control: no-cache\r\nConnection: close\r\n\r\n", (unsigned long)tam);
+      if (pxEnviar(c->s, h, strlen(h))) pxEnviar(c->s, nova, tam);
+      free(nova);
+    } else ret = -1;
+  }
+  if (!r.enviouCabecalho && !(r.lista && ret >= 0)) {
+    int cod = st >= 400 && st < 600 ? st : 502;
+    snprintf(h, sizeof h, "HTTP/1.1 %d Relay\r\nContent-Length: 0\r\nConnection: close\r\n\r\n", cod);
+    pxEnviar(c->s, h, strlen(h));
+  }
+  // Seis linhas por id (playlist, chave, primeiros arquivos) e toda falha.
+  { static unsigned ultimoId, contados;
+    int chave = !strcmp(r.tipo, "application/octet-stream") && r.total >= 0 && r.total <= 64;
+    if (ultimoId != id) { ultimoId = id; contados = 0; }
+    // Playlist ao vivo: o player a pede a cada poucos segundos; 6 linhas por id.
+    if (ret < 0 || contados++ < 6) {
+      const char *hh = strstr(fonte, "://");
+      hh = hh ? hh + 3 : fonte;
+      printf("[relay] %u: %s %.*s HTTP %d%s%s\n", id, r.lista ? "playlist" : chave ? "chave" : "arquivo",
+             (int)strcspn(hh, "/?#:@"), hh, st, r.range ? " (Range)" : "", ret < 0 ? " FALHOU" : "");
+      fflush(stdout);
+    } }
+  free(r.corpo.p);
+}
+
 static void *pxAtender(void *u) {
   PxConexao *c = u;
-  char req[4096], cab[512], cabs[512];
+  char req[16384], cab[512], cabs[FONTECAB_MAX];
   ssize_t r, tot = 0;
   unsigned s = 0;
   const char *q;
@@ -592,6 +1004,7 @@ static void *pxAtender(void *u) {
     if (strstr(req, "\r\n\r\n") || strstr(req, "\n\n")) break;
   }
   req[tot > 0 ? tot : 0] = 0;
+  if (!strncmp(req, "GET /r/", 7)) { pxRelayAtender(c, req); goto sair; }
   q = strstr(req, "?s=");
   if (q) s = (unsigned)strtoul(q + 3, NULL, 10);
   pthread_mutex_lock(&trava);
@@ -635,14 +1048,10 @@ static void *pxAtender(void *u) {
       // Com os cabecalhos do addon (#283): sem eles o CDN recusa, e a sonda
       // concluiria "nao e playlist" e mandaria o uMS direto — que e o caminho
       // que nao toca. O endereco final sai de um pedido a parte, de 64 bytes.
-      char copia[512];
-      const char *v[8];
+      char copia[FONTECAB_MAX];
+      const char *v[12];
       RedeMedida md;
-      RedeControle ctl;
-      memset(&md, 0, sizeof md);
-      ctl.max_bytes = 65536; ctl.cancelado = NULL;
-      snprintf(copia, sizeof copia, "%s", cabs);
-      b = rede_baixar_bin_medido_controle(c->fonte, 8, pxVetor(copia, v), &ctl, &n, &md);
+      b = pxBaixarCab(c->fonte, 8, cabs, sizeof cabs, 65536, NULL, &n, &md);
       st = md.status;
       if (b && n >= 7 && !strncmp(b, "#EXTM3U", 7) && st >= 200 && st < 300) {
         snprintf(copia, sizeof copia, "%s", cabs);
@@ -723,7 +1132,7 @@ static int pxSubir(void) {
   a.sin_family = AF_INET;
   a.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
   a.sin_port = 0;   // porta livre
-  if (bind(sockOuvir, (struct sockaddr *)&a, sizeof a) < 0 || listen(sockOuvir, 8) < 0 ||
+  if (bind(sockOuvir, (struct sockaddr *)&a, sizeof a) < 0 || listen(sockOuvir, 32) < 0 ||
       getsockname(sockOuvir, (struct sockaddr *)&a, &al) < 0) {
     close(sockOuvir); sockOuvir = -1; return 0;
   }
@@ -741,6 +1150,52 @@ void proxyts_definir_cabecalhos(const char *cabs) {
   pthread_mutex_lock(&trava);
   snprintf(cabsPendentes, sizeof cabsPendentes, "%s", cabs ? cabs : "");
   pthread_mutex_unlock(&trava);
+}
+
+void proxyts_relay_cabecalhos(const char *cabs) {
+  pthread_mutex_lock(&trava);
+  snprintf(relayPendentes, sizeof relayPendentes, "%s", cabs ? cabs : "");
+  pthread_mutex_unlock(&trava);
+}
+
+// "nvrelay:<url>" -> http://127.0.0.1:P/r/<id>/... com os cabecalhos pendentes.
+static int pxRelayAbrir(const char *fonte, char *saida, size_t n) {
+  unsigned id;
+  int ok;
+  pthread_mutex_lock(&trava);
+  if (!pxSubir()) { pthread_mutex_unlock(&trava); return 0; }
+  // Id nao adivinhavel (revisao 04/12): o relay busca QUALQUER URL com os
+  // cabecalhos do addon, entao outro app da TV nao pode acertar um id vivo.
+  // Os 2 bits baixos seguem a vaga (id % PX_RELAY_IDS), o resto e sorteado.
+  if (!relaySal) {
+    FILE *f = fopen("/dev/urandom", "rb");
+    if (!f || fread(&relaySal, sizeof relaySal, 1, f) != 1) relaySal = 0;
+    if (f) fclose(f);
+    relaySal ^= (unsigned)time(NULL) ^ (unsigned)getpid() << 16 ^ (unsigned)(uintptr_t)&id;
+    relaySal |= 1u;
+  }
+  relaySal ^= relaySal << 13; relaySal ^= relaySal >> 17; relaySal ^= relaySal << 5;
+  relayUltimo++;
+  id = (relaySal & ~(unsigned)(PX_RELAY_IDS - 1)) | (relayUltimo % PX_RELAY_IDS);
+  if (!id) id = PX_RELAY_IDS;
+  relays[id % PX_RELAY_IDS].id = id;
+  // X-Nuvio-* sao recados do app ao player, nunca vao a origem.
+  { char *d = relays[id % PX_RELAY_IDS].cabs;
+    size_t u = 0;
+    const char *p = relayPendentes;
+    while (*p) {
+      size_t k = strcspn(p, "\n");
+      if (k && strncasecmp(p, "X-Nuvio-", 8) && u + k + 2 < sizeof relays[0].cabs) {
+        if (u) d[u++] = '\n';
+        memcpy(d + u, p, k); u += k;
+      }
+      p += k; if (*p) p++;
+    }
+    d[u] = 0; }
+  ok = pxRelayUrl(id, fonte, !strcmp(fontecab_tipo(fonte), "m3u8"), saida, n);
+  pthread_mutex_unlock(&trava);
+  if (ok) { printf("[relay] %u: aberto (%s)\n", id, fontecab_tipo(fonte)); fflush(stdout); }
+  return ok;
 }
 
 int proxyts_redirecionou(void) {
@@ -774,12 +1229,18 @@ void proxyts_parar(void) {
 }
 
 int proxyts_e_url(const char *url) {
-  return url && !strncmp(url, "http://127.0.0.1:", 17) && strstr(url, "/live.ts?s=");
+  return url && !strncmp(url, "http://127.0.0.1:", 17) &&
+         (strstr(url, "/live.ts?s=") || (strchr(url + 17, '/') && !strncmp(strchr(url + 17, '/'), "/r/", 3)));
 }
 
 const char *proxyts_resolver(const char *url, char *buf, size_t n) {
   if (url && !strncmp(url, PROXYTS_PREFIXO, 8)) {
     if (proxyts_url(url + 8, buf, n)) return buf;
+    return url + 8;
+  }
+  if (url && !strncmp(url, PROXYTS_RELAY, 8)) {
+    if (atomic_load(&sessaoAtual) && fonteAtual[0]) proxyts_parar();
+    if (pxRelayAbrir(url + 8, buf, n)) return buf;
     return url + 8;
   }
   if (atomic_load(&sessaoAtual) && fonteAtual[0]) proxyts_parar();

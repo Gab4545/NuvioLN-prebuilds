@@ -2255,6 +2255,11 @@ static void capacidadesDoManifesto(int i, const char *corpo) {
   __atomic_store_n(&addon[i].sondado, 1, __ATOMIC_RELEASE);
   printf("[addons] %s: catalogo=%d stream=%d legenda=%d meta=%d\n",
          addon[i].nome, cat, str, leg, met);
+  // Live TV reports (Tizen 5.5, 03/12/2026): which channel catalogs and which
+  // stream types/prefixes the manifest declares. Types and counts only.
+  printf("[addons] %s: canais=%d tipo_canal=%s stream_tipos=%s stream_prefixos=%d\n",
+         addon[i].nome, addon[i].nCanal, addon[i].tipoCatalogo[0] ? addon[i].tipoCatalogo : "-",
+         addon[i].streamTipos[0] ? addon[i].streamTipos : "-", addon[i].nStreamPref);
   fflush(stdout);
 }
 
@@ -2890,6 +2895,28 @@ static int idsExtrasJuntar(IdsExtras *x, Stream **l, int *n) {
   return novos;
 }
 
+// A 200 whose "streams" array has entries but no usable source (Live TV
+// reports, 03/12/2026): which link fields those entries carried. Field names
+// and counts only, never values (they can carry tokens).
+static void streamsSemFonteLog(const char *nome, const char *tipo, const char *corpo) {
+  const char *p = corpo ? js_array(corpo, NULL, "streams") : NULL;
+  int total = 0, url = 0, ext = 0, yt = 0, hash = 0, cab = 0;
+  while (p && (*p == '{' || *p == '[')) {
+    const char *f = js_fim(p);
+    if (!f) break;
+    total++;
+    url += js_tem(p, f, "url");
+    ext += js_tem(p, f, "externalUrl");
+    yt += js_tem(p, f, "ytId");
+    hash += js_tem(p, f, "infoHash");
+    cab += js_tem(p, f, "proxyHeaders");
+    p = js_prox(f);
+  }
+  if (total > 0)
+    printf("[addons] %s: %d stream(s) for type %s, none usable (url %d, externalUrl %d, ytId %d, "
+           "infoHash %d, proxyHeaders %d)\n", nome, total, tipo, url, ext, yt, hash, cab);
+}
+
 static void *fioFontes(void *u) {
   Consulta *c = u;
   for (;;) {
@@ -3064,9 +3091,16 @@ static void *fioFontes(void *u) {
     c->baldes[meu].achados = achados;
     // O TEMPO DE CADA ADDON NO LOG (#221): sem ele o D1 so dava o total da
     // consulta, e "quem segura" tinha de ser adivinhado pela ordem das linhas.
-    printf("[addons] %s: %d fontes (%u bytes, %u ms)\n",
-           origem->nome, c->baldes[meu].n, (unsigned)strlen(corpo),
-           (unsigned)(SDL_GetTicks() - c->inicio));
+    // CNC Verse (04/12): quantas fontes trouxeram proxyHeaders.request e
+    // quantas o texto da resposta diz ter (um "proxyHeaders" lido a menos e o
+    // parser perdendo cabecalho, nao o addon).
+    { int comCab = 0, noTexto = 0;
+      for (int k = 0; k < n; k++) if (achados && achados[k].cabecalhos[0]) comCab++;
+      for (const char *q = corpo; (q = strstr(q, "\"proxyHeaders\"")) != NULL; q += 14) noTexto++;
+      printf("[addons] %s: %d fontes (%u bytes, %u ms), com cabecalhos %d, proxyHeaders no texto %d\n",
+             origem->nome, c->baldes[meu].n, (unsigned)strlen(corpo),
+             (unsigned)(SDL_GetTicks() - c->inicio), comCab, noTexto); }
+    if (n <= 0) streamsSemFonteLog(origem->nome, c->tipo, corpo);
     free(corpo);
   }
   return NULL;

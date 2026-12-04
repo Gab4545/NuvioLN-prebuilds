@@ -2295,7 +2295,7 @@ void player_abrir(int indiceCatalogo, const char *url) {
   armarTituloGuardado();
   cacheboost_backend_buffer(cacheboost_buffer_mb(ajustes_buffer_preset(), memlog_livre_mb()));
   loadEm = SDL_GetTicks();
-  { char px[96];
+  { static char px[NV_MEDIA_URL_MAX];   // relay URLs carry the source in base64
     if (url && *url) { memlog_evento("load"); memQuadroPendente = 1; }
     comVideo = (url && *url && video_tocar(proxyts_resolver(url, px, sizeof px))); }
   zerarAssistido();
@@ -2501,7 +2501,7 @@ static void tocarFonteInterno(const char *url) {
   { const Stream *hs = !ehCanal() && stream_atual() >= 0 ? stream_item(stream_atual()) : NULL;
     tbburn_hdr_fonte(hs && (badges_fonte_hdr_marca(hs->badges) >= 0 || hs->dolbyVision)); }
 #endif
-  { char px[96];
+  { static char px[NV_MEDIA_URL_MAX];   // relay URLs carry the source in base64
 #if defined(NV_ANDROID) || defined(NV_NATIVE_SEEK_TEST)
     // Resolve the saved source position before opening. Android applies it
     // in Media3; the webOS test passes it into initial DTS preparation. An

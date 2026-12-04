@@ -79,6 +79,7 @@ void dts_remux_set_tap(DtsRemuxTap fn, void *op, int stream) { (void)fn; (void)o
 void dts_remux_set_tap2(DtsRemuxTap fn, void *op, int stream, int stream2) { (void)fn; (void)op; (void)stream; (void)stream2; }
 size_t dts_remux_queued_bytes(void) { return 0; }
 int dts_remux_queue_budget_mib(void) { return 0; }
+void dts_remux_grade_teste(int marcas, const double *depois_s, int n) { (void)marcas; (void)depois_s; (void)n; }
 #else
 
 #include <math.h>

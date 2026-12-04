@@ -79,7 +79,6 @@ void dts_remux_set_tap(DtsRemuxTap fn, void *op, int stream) { (void)fn; (void)o
 void dts_remux_set_tap2(DtsRemuxTap fn, void *op, int stream, int stream2) { (void)fn; (void)op; (void)stream; (void)stream2; }
 size_t dts_remux_queued_bytes(void) { return 0; }
 int dts_remux_queue_budget_mib(void) { return 0; }
-void dts_remux_grade_teste(int marcas, const double *depois_s, int n) { (void)marcas; (void)depois_s; (void)n; }
 #else
 
 #include <math.h>
@@ -243,7 +242,7 @@ struct DtsRemuxGen {
   /* muxer kept across consecutive segments (continuity counters run on) */
   AVFormatContext *oc; AVStream *ov, *oa;
   int hevcFix;                      /* this muxer is MPEG-TS and the video is HEVC with hvcC */
-  /* fMP4 HLS (owner 04/12/2026 test, as the LG converter): fragments of one
+  /* fMP4 HLS (owner 04/12/2026, as the LG converter): fragments of one
    * segment staged in RAM; a fresh muxer's init boxes are dropped from media
    * segments (the player has init.mp4). */
   int mp4Hls, dropHeader, hlsHeaderPending;
@@ -439,35 +438,12 @@ static int floorIdx(const int64_t *t, int n, int64_t v) {
 /* Thumbnail keyframes start a segment, with a short piece cut before each one
  * so a seek fetches ~1 s ahead of the picture, not ~2 s (dts_grade.h; owner
  * 28/11/2026, log 10: resume ~1.3 s vs 2.0-2.5 s). */
-/* SEGMENT TEST (owner 04/12/2026, S95C 4K remux lag): the server sets the
- * grid before each probe (dts_hls_tpk.c testeAplicar). Defaults = the grid
- * before this test: landings, the short piece before each, nothing after. */
-static atomic_int gradeMarcas = 1, gradeNDepois = 0;
-static double gradeDepois[4];
-void dts_remux_grade_teste(int marcas, const double *depois_s, int n) {
-  if (n < 0) n = 0;
-  if (n > 4) n = 4;
-  for (int i = 0; i < n; i++) gradeDepois[i] = depois_s[i];
-  atomic_store(&gradeNDepois, n);
-  atomic_store(&gradeMarcas, marcas ? 1 : 0);
-}
 static unsigned char *gradeCortes(const DtsRemux *r, double tb) {
-  if (!atomic_load(&gradeMarcas)) {
-    printf("[seg-test] grid: no cuts at the 10 s seek landings (plain segments)\n");
-    fflush(stdout);
-    return NULL;
-  }
   unsigned char *c = r->nkf > 0 ? calloc((size_t)r->nkf, 1) : NULL;
   if (c) {
     dts_grade_cortes(r->kf, r->nkf, tb, c);
     int k = dts_grade_antes(r->kf, r->nkf, tb, 0.5, c);
     printf("[dts-tpk] short piece before each thumbnail: %d more cuts\n", k);
-    int nd = atomic_load(&gradeNDepois);
-    if (nd > 0) {
-      int d = dts_grade_depois(r->kf, r->nkf, tb, gradeDepois, nd, c);
-      printf("[seg-test] grid: %d more cuts after each landing (at +%.0f%s%.0f s)\n", d, gradeDepois[0],
-             nd > 1 ? ", +" : "", nd > 1 ? gradeDepois[1] : 0.0);
-    }
     fflush(stdout);
   }
   return c;
@@ -499,16 +475,10 @@ static void buildSegments(DtsRemux *r, double target) {
     /* Segment 0 takes every audio frame before the second boundary. */
     r->segB48[k] = k ? llround(r->segTs[k] * tb * 48000.0) : UNSET;
   }
-  int faixa[5] = {0};   /* [seg-test] under 1.5, 1.5-2.5, 2.5-4.5, 4.5-7, 7+ s */
   for (int k = 0; k < r->nseg; k++) {
     double d = dts_remux_segment_duration(r, k);
     if (d > r->info.max_segment_s) r->info.max_segment_s = d;
-    faixa[d < 1.5 ? 0 : d < 2.5 ? 1 : d < 4.5 ? 2 : d < 7.0 ? 3 : 4]++;
   }
-  printf("[seg-test] grid: %d segments for %.0f s (target %.1f s, longest %.2f s); under 1.5 s %d, 1.5-2.5 %d, "
-         "2.5-4.5 %d, 4.5-7 %d, 7+ %d\n", r->nseg, r->endS, target, r->info.max_segment_s,
-         faixa[0], faixa[1], faixa[2], faixa[3], faixa[4]);
-  fflush(stdout);
 }
 
 DtsRemux *dts_remux_new(volatile int *cancel) {

@@ -250,13 +250,13 @@ fi
 
 cp "$work/t1.log" "$work/t3.log" "$work/t4.log" "$work/t5.log" "$work/t6.log" "${DTS_TPK_LOGS:-$work}/" 2>/dev/null || true
 if [ "$fail" != 0 ]; then echo "--- t1.log"; grep '\[dts-tpk\]' "$work/t1.log" | tail -30; echo "--- t3.log"; tail -20 "$work/t3.log"; echo "--- t4.log"; grep -v '^\[dts-tpk\] #' "$work/t4.log" | tail -20; fi
-# 11. The segment test's fMP4: init + every segment join into the whole 30 s
+# 11. fMP4 (the default): init + every segment join into the whole 30 s
 # (video and audio, timeline from 10 s), a lone segment after the init decodes
 # at its own time (a seek), and ffmpeg's HLS demuxer reads the playlist.
 mkdir -p "$work/t13"
 "$work/test" "$port" fmp4 "$work/t13" > "$work/t13.log" 2>&1 || fail=1
 grep -E '^(ok|FAIL)' "$work/t13.log"
-grep -E '^\[seg-test\]' "$work/t13.log"
+grep -E '^\[dts-tpk\] (sessao [0-9]*: fMP4|fMP4 init)' "$work/t13.log" || true
 cat "$work/t13/init.mp4" "$work"/t13/s*.m4s > "$work/t13/all.mp4" 2>/dev/null || true
 check "fmp4: init + all segments carry video and audio ($(tipos "$work/t13/all.mp4"))" "tipos '$work/t13/all.mp4' | grep -q audio && tipos '$work/t13/all.mp4' | grep -q video"
 fdur=$(dur "$work/t13/all.mp4" 2>/dev/null || echo 0)

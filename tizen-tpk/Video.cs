@@ -689,7 +689,7 @@ namespace NuvioTpk
                     {
                         try
                         {
-                            // "pre" or "pre,re" (segment test 04/12/2026: rebuffer was always 0)
+                            // "pre" or "pre,re" (owner 04/12/2026: rebuffer 3 s; it was always 0)
                             var pr = valor.Split(',');
                             int ms = int.Parse(pr[0].Trim()), reMs = pr.Length > 1 ? int.Parse(pr[1].Trim()) : 0;
                             int rc = player_set_streaming_buffering_time(p.Handle, ms, reMs), pre = -1, re = -1;

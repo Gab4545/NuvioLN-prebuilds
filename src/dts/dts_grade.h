@@ -59,35 +59,4 @@ static inline int dts_grade_antes(const int64_t *kf, int n, double tb, double an
   }
   return marcados;
 }
-
-/* GROWING PIECES AFTER EACH THUMBNAIL (owner 04/12/2026, S95C 4K remux test):
- * after every keyframe marked 1 (a seek landing), also cut at the first
- * keyframe at least depois_s[i] past it, so a landing fetches a short piece
- * first and the rest of the 10 s stretch comes in fewer, longer pieces
- * (e.g. {1, 4}: 1 s, 3 s, then the rest up to the short piece before the next
- * landing). A cut is skipped when it would reach the next landing or sit
- * within 0.5 s of a cut already there. Run after dts_grade_cortes and
- * dts_grade_antes; marks 3; returns how many it marked. */
-static inline int dts_grade_depois(const int64_t *kf, int n, double tb, const double *depois_s, int nd,
-                                   unsigned char *c) {
-  int marcados = 0;
-  if (!kf || n < 2 || !c || tb <= 0.0 || !depois_s || nd < 1) return 0;
-  int64_t folga = (int64_t)llround(0.5 / tb);
-  for (int e = 0; e < n; e++) {
-    if (c[e] != 1) continue;
-    int prox = e + 1;                             /* the next landing (or the end) */
-    while (prox < n && c[prox] != 1) prox++;
-    for (int q = 0; q < nd; q++) {
-      int64_t alvo = kf[e] + (int64_t)llround(depois_s[q] / tb);
-      int k = dts_grade_piso(kf, n, alvo - 1) + 1;  /* first keyframe >= alvo */
-      if (k <= e || k >= prox || c[k]) continue;
-      int perto = 0;
-      for (int j = k - 1; j > e && kf[k] - kf[j] < folga && !perto; j--) if (c[j]) perto = 1;
-      for (int j = k + 1; j <= prox && j < n && kf[j] - kf[k] < folga && !perto; j++) if (c[j]) perto = 1;
-      if (perto) continue;
-      c[k] = 3; marcados++;
-    }
-  }
-  return marcados;
-}
 #endif

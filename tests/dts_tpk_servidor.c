@@ -832,14 +832,13 @@ static void testeFaixa(int origem) {
 }
 
 #ifndef SEM_TESTE_SEG
-// The segment test's fMP4 (1-3-5 grid): EXT-X-MAP + .m4s in the playlist, an
+// fMP4 (the default, owner 04/12/2026): EXT-X-MAP + .m4s in the playlist, an
 // init segment, media segments that join it, and a player reading the HLS.
 static void testeFmp4(int origem, const char *dir) {
   int porta, n = 0;
   char pref[64], c[700], nome[32], arq[32];
   Resp r;
-  dts_tpk_teste_set(0, 1);
-  dts_tpk_teste_set(3, 0);
+  dts_tpk_teste_mpegts(0);
   CONFERE(abrirHls(origem, "fx.mkv", 0, &porta, pref, sizeof pref), "fmp4: session opens");
   snprintf(c, sizeof c, "%sv.m3u8", pref);
   CONFERE(!pedir(porta, c, NULL, &r) && r.status == 200 && r.corpo && strstr((char *)r.corpo, "#EXT-X-VERSION:7\n") &&
@@ -848,7 +847,7 @@ static void testeFmp4(int origem, const char *dir) {
   if (!r.status || !r.corpo || !salvar(dir, "v.m3u8", &r)) CONFERE(0, "fmp4: playlist saved");
   for (char *q = r.corpo ? (char *)r.corpo : ""; (q = strstr(q, ".m4s\n")); q++) n++;
   free(r.corpo);
-  CONFERE(n >= 7, "fmp4: %d segments for 30 s (landings at 0, 10, 20 s, cuts after each)", n);
+  CONFERE(n >= 7, "fmp4: %d segments for 30 s (2 s grid)", n);
   CONFERE(salvarPedido(porta, pref, "init.mp4", dir, "init.mp4"), "fmp4: init.mp4 200");
   for (int k = 0; k < n; k++) {
     snprintf(nome, sizeof nome, "seg%d.m4s", k);
@@ -860,8 +859,7 @@ static void testeFmp4(int origem, const char *dir) {
   CONFERE(system(c) == 0, "fmp4: a player reads the HLS");
   dts_tpk_fechar();
   sleep(1);
-  dts_tpk_teste_set(0, 0);
-  dts_tpk_teste_set(3, 1);
+  dts_tpk_teste_mpegts(1);
 }
 #endif
 
@@ -872,10 +870,9 @@ int main(int argc, char **argv) {
   const char *t = argv[2];
   CONFERE(dts_tpk_disponivel(), "converter available in this build");
 #ifndef SEM_TESTE_SEG
-  // The segment test's cells (1-3-5 grid, fMP4) are not what these modes check:
-  // they run on the grid and container shipped before it (2 s, MPEG-TS).
-  dts_tpk_teste_set(0, 0);
-  dts_tpk_teste_set(3, 1);
+  // These modes check the MPEG-TS segments (the fallback when the fMP4 init
+  // cannot be made); the fmp4 mode checks the default.
+  dts_tpk_teste_mpegts(1);
 #endif
   if (!strcmp(t, "padrao")) testeHls(origem, argv[3]);
   else if (!strcmp(t, "cancelar")) testeCancelar(origem);

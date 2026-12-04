@@ -887,12 +887,12 @@ void nv_tpk_video_evento(int tipo, int a, int b) {
     case EV_TAMANHO: largura = a; altura = b; break;
     case EV_BUFFER:
       bufPct = a < 0 ? 0 : a > 100 ? 100 : a;
-      // [seg-test] (04/12/2026): every rebuffer of the converted stream, with
-      // how far the server had sent and how long the player waited.
+      // Every stall of the converted stream (owner 04/12/2026), with how far
+      // the server had sent and how long the player waited.
       if (cv.ativo && tocando && a < 100 && !bufferando)
-        printf("[seg-test] player buffering at %.1f s (served until %.1f s)\n", video_pos(), dts_tpk_servido_ate());
+        printf("[dts-tpk] player buffering at %.1f s (served until %.1f s)\n", video_pos(), dts_tpk_servido_ate());
       else if (cv.ativo && a >= 100 && bufferando && bufferDesde)
-        printf("[seg-test] player buffering ended after %u ms\n", (unsigned)(SDL_GetTicks() - bufferDesde));
+        printf("[dts-tpk] player buffering ended after %u ms\n", (unsigned)(SDL_GetTicks() - bufferDesde));
       if (a < 100 && !bufferando) { bufferando = 1; bufferDesde = SDL_GetTicks(); }
       else if (a >= 100) bufferando = 0;
       break;
@@ -4025,33 +4025,8 @@ static int retVigiar(void) {
 // player.c: 1 = a reabertura comecou (tela pausada), 2 = desistiu (fechar).
 int video_tpk_retomada_evento(void) { return atomic_exchange(&retEvento, 0); }
 
-// SEGMENT TEST (owner 04/12/2026, debug build): every 10 s while the
-// converter plays, how far ahead of the playhead the server has sent video,
-// how far the playhead moved, and how long the player sat idle between a
-// segment's end and its next request (dts_tpk_janela).
-static void segTesteLinha(void) {
-  static Uint32 ultimo; static double posAnt = -1;
-  Uint32 agora = SDL_GetTicks();
-  if (!cv.ativo || !pronto) { ultimo = 0; posAnt = -1; return; }
-  if (ultimo && agora - ultimo < 10000) return;
-  double pos = video_pos(), dt = ultimo ? (agora - ultimo) / 1000.0 : 0;
-  DtsTpkJanela j;
-  if (!dts_tpk_janela(&j)) return;
-  if (ultimo && posAnt >= 0) {
-    double andou = pos - posAnt;
-    printf("[seg-test] %.0fs: pos %.1f (moved %.1f s = %.2fx), served until %.1f, lead %.1f s; %u seg %.1f s of video "
-           "%.0f MB (%.0f Mbit/s); player idle between requests avg %u ms, max %u ms%s\n",
-           dt, pos, andou, dt > 0 ? andou / dt : 0, j.servidoAte, j.servidoAte >= 0 ? j.servidoAte - pos : -1, j.segs,
-           j.midiaS, j.mb, j.midiaS > 0 ? j.mb * 8.388608 / j.midiaS : 0, j.ocioMedMs, j.ocioMaxMs,
-           bufferando ? ", BUFFERING" : "");
-    fflush(stdout);
-  }
-  ultimo = agora; posAnt = pos;
-}
-
 void video_bombear(void) {
   NV_PASSO("video_bombear");
-  segTesteLinha();
   // EOS wins over late polling errors and pending network retries.
   if (terminou) {
     if (retomando) {

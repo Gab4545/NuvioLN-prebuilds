@@ -3,8 +3,10 @@
 #ifndef NV_AES128_H
 #define NV_AES128_H
 #include <stddef.h>
+#include <stdint.h>
 
-typedef struct { unsigned char rk[176]; } Aes128;
+// Chaves de rodada da cifra inversa (44 palavras), prontas para decifrar.
+typedef struct { uint32_t dk[44]; } Aes128;
 
 void aes128_chave(Aes128 *a, const unsigned char chave[16]);
 // Um bloco de 16 bytes, no lugar.

@@ -1,9 +1,16 @@
-// AES-128 decifrar + CBC. Ver aes128.h. Tabelas calculadas na primeira chamada.
+// AES-128 decifrar + CBC. Ver aes128.h.
+//
+// Por tabelas (Td0..Td3 + S-box inversa, 4,25 KB calculados uma vez): a versao
+// byte a byte decifrava ~5 MB/s num x86 rapido, abaixo de um canal 1080p numa
+// TV ARM fraca (Tizen 5.5). Esta e a forma "T-table" do FIPS-197 (cifra
+// inversa equivalente), a mesma do rijndael-alg-fst.
 #include "aes128.h"
+#include <pthread.h>
 #include <string.h>
 
 static unsigned char sbox[256], inv[256];
-static int prontas;
+static uint32_t td[4][256];
+static pthread_once_t prontas = PTHREAD_ONCE_INIT;
 
 static unsigned char xtime(unsigned char x) { return (unsigned char)((x << 1) ^ ((x & 0x80) ? 0x1b : 0)); }
 static unsigned char mul(unsigned char a, unsigned char b) {
@@ -15,7 +22,6 @@ static unsigned char mul(unsigned char a, unsigned char b) {
 static void tabelas(void) {
   // S-box pela definicao: inverso multiplicativo em GF(2^8) + afim.
   unsigned char p = 1, q = 1;
-  if (prontas) return;
   do {
     unsigned char x;
     p = (unsigned char)(p ^ (p << 1) ^ ((p & 0x80) ? 0x1b : 0));
@@ -26,46 +32,68 @@ static void tabelas(void) {
   } while (p != 1);
   sbox[0] = 0x63;
   for (int i = 0; i < 256; i++) inv[sbox[i]] = (unsigned char)i;
-  prontas = 1;
+  // Td0[x] = InvMixColumns da coluna (InvSubBytes(x), 0, 0, 0); Td1..3 sao rotacoes.
+  for (int i = 0; i < 256; i++) {
+    unsigned char s = inv[i];
+    uint32_t w = (uint32_t)mul(s, 14) << 24 | (uint32_t)mul(s, 9) << 16 | (uint32_t)mul(s, 13) << 8 | mul(s, 11);
+    for (int k = 0; k < 4; k++) { td[k][i] = w; w = w >> 8 | w << 24; }
+  }
+}
+
+static uint32_t ler32(const unsigned char *b) {
+  return (uint32_t)b[0] << 24 | (uint32_t)b[1] << 16 | (uint32_t)b[2] << 8 | b[3];
+}
+static void por32(unsigned char *b, uint32_t w) {
+  b[0] = (unsigned char)(w >> 24); b[1] = (unsigned char)(w >> 16); b[2] = (unsigned char)(w >> 8); b[3] = (unsigned char)w;
 }
 
 void aes128_chave(Aes128 *a, const unsigned char chave[16]) {
-  unsigned char rcon = 1;
-  tabelas();
-  memcpy(a->rk, chave, 16);
+  unsigned char rcon = 1, rk[176];
+  pthread_once(&prontas, tabelas);
+  memcpy(rk, chave, 16);
   for (int i = 16; i < 176; i += 4) {
     unsigned char t[4];
-    memcpy(t, a->rk + i - 4, 4);
+    memcpy(t, rk + i - 4, 4);
     if (i % 16 == 0) {
       unsigned char u = t[0];
       t[0] = (unsigned char)(sbox[t[1]] ^ rcon); t[1] = sbox[t[2]]; t[2] = sbox[t[3]]; t[3] = sbox[u];
       rcon = xtime(rcon);
     }
-    for (int k = 0; k < 4; k++) a->rk[i + k] = (unsigned char)(a->rk[i - 16 + k] ^ t[k]);
+    for (int k = 0; k < 4; k++) rk[i + k] = (unsigned char)(rk[i - 16 + k] ^ t[k]);
   }
+  // Chaves da cifra inversa equivalente: rodadas em ordem inversa, e
+  // InvMixColumns nas rodadas 1..9 (Td[sbox[x]] = InvMixColumns de x).
+  for (int r = 0; r <= 10; r++)
+    for (int c = 0; c < 4; c++) {
+      uint32_t w = ler32(rk + (10 - r) * 16 + c * 4);
+      if (r && r < 10)
+        w = td[0][sbox[w >> 24]] ^ td[1][sbox[(w >> 16) & 0xff]] ^ td[2][sbox[(w >> 8) & 0xff]] ^
+            td[3][sbox[w & 0xff]];
+      a->dk[r * 4 + c] = w;
+    }
 }
 
-static void somaChave(unsigned char *b, const unsigned char *k) { for (int i = 0; i < 16; i++) b[i] ^= k[i]; }
-
 void aes128_decifrar_bloco(const Aes128 *a, unsigned char b[16]) {
-  unsigned char t[16];
-  somaChave(b, a->rk + 160);
-  for (int r = 9; r >= 0; r--) {
-    // InvShiftRows + InvSubBytes (estado em colunas: b[c*4 + linha]).
-    for (int c = 0; c < 4; c++)
-      for (int l = 0; l < 4; l++) t[((c + l) % 4) * 4 + l] = inv[b[c * 4 + l]];
-    memcpy(b, t, 16);
-    somaChave(b, a->rk + r * 16);
-    if (r) {
-      for (int c = 0; c < 4; c++) {
-        unsigned char *s = b + c * 4, a0 = s[0], a1 = s[1], a2 = s[2], a3 = s[3];
-        s[0] = (unsigned char)(mul(a0, 14) ^ mul(a1, 11) ^ mul(a2, 13) ^ mul(a3, 9));
-        s[1] = (unsigned char)(mul(a0, 9) ^ mul(a1, 14) ^ mul(a2, 11) ^ mul(a3, 13));
-        s[2] = (unsigned char)(mul(a0, 13) ^ mul(a1, 9) ^ mul(a2, 14) ^ mul(a3, 11));
-        s[3] = (unsigned char)(mul(a0, 11) ^ mul(a1, 13) ^ mul(a2, 9) ^ mul(a3, 14));
-      }
-    }
+  const uint32_t *k = a->dk;
+  uint32_t s0 = ler32(b) ^ k[0], s1 = ler32(b + 4) ^ k[1], s2 = ler32(b + 8) ^ k[2], s3 = ler32(b + 12) ^ k[3];
+  uint32_t t0, t1, t2, t3;
+  for (int r = 1; r < 10; r++) {
+    k += 4;
+    t0 = td[0][s0 >> 24] ^ td[1][(s3 >> 16) & 0xff] ^ td[2][(s2 >> 8) & 0xff] ^ td[3][s1 & 0xff] ^ k[0];
+    t1 = td[0][s1 >> 24] ^ td[1][(s0 >> 16) & 0xff] ^ td[2][(s3 >> 8) & 0xff] ^ td[3][s2 & 0xff] ^ k[1];
+    t2 = td[0][s2 >> 24] ^ td[1][(s1 >> 16) & 0xff] ^ td[2][(s0 >> 8) & 0xff] ^ td[3][s3 & 0xff] ^ k[2];
+    t3 = td[0][s3 >> 24] ^ td[1][(s2 >> 16) & 0xff] ^ td[2][(s1 >> 8) & 0xff] ^ td[3][s0 & 0xff] ^ k[3];
+    s0 = t0; s1 = t1; s2 = t2; s3 = t3;
   }
+  k += 4;
+#define FIM(a0, a1, a2, a3, kk) \
+  ((uint32_t)inv[(a0) >> 24] << 24 ^ (uint32_t)inv[((a1) >> 16) & 0xff] << 16 ^ \
+   (uint32_t)inv[((a2) >> 8) & 0xff] << 8 ^ (uint32_t)inv[(a3) & 0xff] ^ (kk))
+  por32(b, FIM(s0, s3, s2, s1, k[0]));
+  por32(b + 4, FIM(s1, s0, s3, s2, k[1]));
+  por32(b + 8, FIM(s2, s1, s0, s3, k[2]));
+  por32(b + 12, FIM(s3, s2, s1, s0, k[3]));
+#undef FIM
 }
 
 void aes128_cbc_decifrar(const Aes128 *a, const unsigned char iv[16], unsigned char *d, size_t n) {

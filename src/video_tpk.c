@@ -887,6 +887,12 @@ void nv_tpk_video_evento(int tipo, int a, int b) {
     case EV_TAMANHO: largura = a; altura = b; break;
     case EV_BUFFER:
       bufPct = a < 0 ? 0 : a > 100 ? 100 : a;
+      // Every stall of the converted stream (owner 04/12/2026), with how far
+      // the server had sent and how long the player waited.
+      if (cv.ativo && tocando && a < 100 && !bufferando)
+        printf("[dts-tpk] player buffering at %.1f s (served until %.1f s)\n", video_pos(), dts_tpk_servido_ate());
+      else if (cv.ativo && a >= 100 && bufferando && bufferDesde)
+        printf("[dts-tpk] player buffering ended after %u ms\n", (unsigned)(SDL_GetTicks() - bufferDesde));
       if (a < 100 && !bufferando) { bufferando = 1; bufferDesde = SDL_GetTicks(); }
       else if (a >= 100) bufferando = 0;
       break;
@@ -1994,7 +2000,7 @@ static void abrirSessao(void) {
     // The prebuffer goes as a pseudo header that the host turns into
     // player_set_streaming_buffering_time (never sent).
     { char pre[48] = ""; int ms = dts_tpk_prebuffer_ms();
-      if (ms > 0) snprintf(pre, sizeof pre, "X-Nuvio-Prebuffer: %d", ms);
+      if (ms > 0) snprintf(pre, sizeof pre, "X-Nuvio-Prebuffer: %d,%d", ms, dts_tpk_rebuffer_ms());
       hostAbrir(cv.url, pre); }
   } else {
     char u[256];

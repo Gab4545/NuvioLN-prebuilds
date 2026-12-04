@@ -74,6 +74,13 @@ const char *dts_tpk_caminho(void);       /* decoder path, e.g. "DTS core only" *
 /* Player prebuffer (ms) for the converted stream: video_tpk.c hands it to the
  * host as the pseudo header X-Nuvio-Prebuffer (player_set_streaming_buffering_time). */
 int dts_tpk_prebuffer_ms(void);
+/* Player rebuffer (ms) after a stall, sent with the prebuffer ("pre,re"). */
+int  dts_tpk_rebuffer_ms(void);
+/* End (s) of the last video segment served in full, -1 none (the buffering log). */
+double dts_tpk_servido_ate(void);
+/* Host tests only: 1 = the next sessions serve MPEG-TS segments (the fallback
+ * when the fMP4 init cannot be made), 0 = fMP4 (default). */
+void dts_tpk_teste_mpegts(int on);
 /* 1 when the session FAILED because HLS needs a keyframe index the source
  * lacks (MKV without Cues): the continuous TS can still play it. */
 int  dts_tpk_sem_indice(void);

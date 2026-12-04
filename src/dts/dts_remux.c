@@ -242,6 +242,11 @@ struct DtsRemuxGen {
   /* muxer kept across consecutive segments (continuity counters run on) */
   AVFormatContext *oc; AVStream *ov, *oa;
   int hevcFix;                      /* this muxer is MPEG-TS and the video is HEVC with hvcC */
+  /* fMP4 HLS (owner 04/12/2026, as the LG converter): fragments of one
+   * segment staged in RAM; a fresh muxer's init boxes are dropped from media
+   * segments (the player has init.mp4). */
+  int mp4Hls, dropHeader, hlsHeaderPending;
+  size_t fragmentBytes;
   DtsRemuxWrite w; void *wop; int wfail; int64_t bytes;
   /* rolling log, every 30 s of media */
   double logMedia, logCpu, logAudio, logWall, logProc, logBlocked, mediaTotal;
@@ -821,13 +826,13 @@ double dts_remux_gen_start_s(const DtsRemuxGen *g) { return g ? g->progStartS : 
 static int sinkWrite(void *o, const uint8_t *b, int n) {
   DtsRemuxGen *g = o;
   if (g->wfail) return AVERROR(EPIPE);
-  if (!g->w) return n;
+  if (!g->w || g->dropHeader) return n;
   if (g->w(g->wop, b, n) < 0) { g->wfail = 1; return AVERROR(EPIPE); }
   g->bytes += n;
   return n;
 }
 
-static int openMux(DtsRemuxGen *g, const char *fmt, char *err, size_t errn) {
+static int openMux(DtsRemuxGen *g, const char *fmt, int seg, char *err, size_t errn) {
   DtsRemux *r = g->src;
   AVDictionary *o = NULL;
   unsigned char *buf;
@@ -840,6 +845,8 @@ static int openMux(DtsRemuxGen *g, const char *fmt, char *err, size_t errn) {
   if (!g->ov || (g->A && !g->oa)) { fail(err, errn, "Out of memory", 0); return -1; }
   avcodec_parameters_copy(g->ov->codecpar, r->vpar);
   g->ov->codecpar->codec_tag = 0;
+  /* fMP4: hvc1, the parameter sets in the sample entry (what HLS asks for). */
+  if (g->mp4Hls && g->ov->codecpar->codec_id == AV_CODEC_ID_HEVC) g->ov->codecpar->codec_tag = MKTAG('h','v','c','1');
   /* Only HDR10 static metadata goes along. No Dolby Vision configuration: the
    * S95C has no Dolby Vision, and the base layer plays as HDR10 like today. */
   av_packet_side_data_free(&g->ov->codecpar->coded_side_data, &g->ov->codecpar->nb_coded_side_data);
@@ -862,7 +869,12 @@ static int openMux(DtsRemuxGen *g, const char *fmt, char *err, size_t errn) {
   g->oc->avoid_negative_ts = AVFMT_AVOID_NEG_TS_DISABLED;
   g->oc->output_ts_offset = (int64_t)TS_OFFSET_S * AV_TIME_BASE;
   g->hevcFix = !strcmp(fmt, "mpegts") && r->hvccBN > 0;
-  if (!strcmp(fmt, "mp4")) av_dict_set(&o, "movflags", "frag_keyframe+empty_moov+default_base_moof+delay_moov", 0);
+  if (g->mp4Hls) {
+    g->hlsHeaderPending = 1;
+    av_dict_set(&o, "movflags", "frag_custom+empty_moov+default_base_moof+delay_moov+frag_discont+skip_trailer", 0);
+    av_dict_set(&o, "use_editlist", "0", 0);
+    av_dict_set_int(&o, "fragment_index", seg + 1, 0);
+  } else if (!strcmp(fmt, "mp4")) av_dict_set(&o, "movflags", "frag_keyframe+empty_moov+default_base_moof+delay_moov", 0);
   rr = avformat_write_header(g->oc, &o);
   av_dict_free(&o);
   if (rr < 0) { fail(err, errn, g->wfail ? "Client closed" : "Muxer header", rr); return -1; }
@@ -1137,8 +1149,37 @@ static int videoPacket(DtsRemuxGen *g, AVPacket *p, char *err, size_t errn) {
   return 0;
 }
 
+static int flushHlsFragment(DtsRemuxGen *g, int initOnly) {
+  int ret = av_interleaved_write_frame(g->oc, NULL);
+  if (ret >= 0 && g->hlsHeaderPending) {
+    /* delay_moov needs the first audio packet to build dac3. Flush just the
+     * initialization boxes before sending media from a fresh muxer. */
+    ret = av_write_frame(g->oc, NULL);
+    avio_flush(g->oc->pb);
+    g->hlsHeaderPending = g->dropHeader = 0;
+  }
+  if (ret >= 0 && !initOnly && g->fragmentBytes)
+    ret = av_write_frame(g->oc, NULL);
+  avio_flush(g->oc->pb);
+  g->fragmentBytes = 0;
+  return g->wfail ? AVERROR(EPIPE) : ret;
+}
+
 static int writePkt(DtsRemuxGen *g, AVPacket *p, AVRational tb, AVStream *os, DtsRemuxStats *st, int video) {
   int rr;
+  if (g->mp4Hls) {
+    /* movenc stages each fragment in RAM: 8 MiB fragments inside one HLS
+     * segment (the LG converter's numbers: the source keeps its paced reads,
+     * the staging RAM stays small). */
+    size_t incoming = (size_t)p->size;
+    if (g->fragmentBytes && g->fragmentBytes + incoming > (8u << 20) &&
+        (!g->hlsHeaderPending || (((st && st->audio_pkts) || !g->oa) && st && st->video_pkts))) {
+      rr = flushHlsFragment(g, 0);
+      if (rr < 0) { av_packet_free(&p); return rr; }
+    }
+    g->fragmentBytes += incoming;
+    if (g->fragmentBytes > (48u << 20)) { av_packet_free(&p); return AVERROR(ENOMEM); }
+  }
   av_packet_rescale_ts(p, tb, os->time_base);
   if (!video && g->src->audio_offset_ms) {
     int64_t shift = av_rescale_q(g->src->audio_offset_ms, (AVRational){1, 1000}, os->time_base);
@@ -1358,6 +1399,7 @@ int dts_remux_gen_run(DtsRemuxGen *g, int seg, double startS, const char *fmt,
   DtsRemux *r;
   DtsRemuxStats local;
   int target, rr = 0, fresh;
+  int initOnly = fmt && !strcmp(fmt, "hls-init");
   double c0, w0;
   DtsEngineMetrics m0, m1;
   if (err && errn) err[0] = 0;
@@ -1371,6 +1413,9 @@ int dts_remux_gen_run(DtsRemuxGen *g, int seg, double startS, const char *fmt,
   dts_engine_metrics(g->eng, &m0);
   if (g->logWall <= 0) rollingLog(g, 0);   /* starts the 30 s window */
   g->w = w; g->wop = opaque; g->wfail = 0; g->bytes = 0;
+  g->mp4Hls = seg >= 0 && fmt && (initOnly || !strcmp(fmt, "mp4"));
+  g->fragmentBytes = 0;
+  g->dropHeader = 0;
   /* A previous interrupt is over: this run reads again. Cleared BEFORE *stop
    * is read, so an interrupt racing with the start is never lost (the caller
    * sets *stop first, then interrupts). */
@@ -1379,12 +1424,13 @@ int dts_remux_gen_run(DtsRemuxGen *g, int seg, double startS, const char *fmt,
   if (stop && *stop) { rr = -2; goto out; }
   if (seg >= 0) {
     if (seg >= r->nseg) { fail(err, errn, "No such segment", 0); rr = -1; goto out; }
-    fresh = g->nextSeg != seg || !g->oc;
+    fresh = initOnly || g->nextSeg != seg || !g->oc;
+    g->dropHeader = g->mp4Hls && fresh && !initOnly;
     st->fresh = fresh;
     g->prog = 0; target = seg;
     if (fresh && freshStart(g, r->segTs[seg], r->segB48[seg], err, errn) < 0) { rr = -1; goto out; }
-    if (fresh) { if (openMux(g, "mpegts", err, errn) < 0) { rr = g->wfail ? -2 : -1; goto out; } }
-    else av_opt_set(g->oc->priv_data, "mpegts_flags", "resend_headers", 0);  /* PAT/PMT open the segment */
+    if (fresh) { if (openMux(g, g->mp4Hls ? "mp4" : "mpegts", seg, err, errn) < 0) { rr = g->wfail ? -2 : -1; goto out; } }
+    else if (!g->mp4Hls) av_opt_set(g->oc->priv_data, "mpegts_flags", "resend_headers", 0);  /* PAT/PMT open the segment */
   } else {
     int64_t want = av_rescale_q((int64_t)llround(startS * 1000.0), (AVRational){1, 1000}, r->vtb);
     int k = r->nkf > 0 ? floorIdx(r->kf, r->nkf, want) : -1;
@@ -1401,12 +1447,13 @@ int dts_remux_gen_run(DtsRemuxGen *g, int seg, double startS, const char *fmt,
     if (g->progStartS < 0) g->progStartS = 0;
     if (pastIdx && startS > 1) locateCluster(g, want);   /* MKV without Cues: by bytes, not by reading on */
     if (freshStart(g, kf, g->progB48, err, errn) < 0) { rr = -1; goto out; }
-    if (openMux(g, fmt && *fmt ? fmt : "mpegts", err, errn) < 0) { rr = g->wfail ? -2 : -1; goto out; }
+    if (openMux(g, fmt && *fmt ? fmt : "mpegts", -1, err, errn) < 0) { rr = g->wfail ? -2 : -1; goto out; }
   }
   for (;;) {
     if ((stop && *stop) || (r->extCancel && *r->extCancel)) { fail(err, errn, "Stopped", 0); rr = -2; break; }
     if ((rr = emitVideo(g, target, st, err, errn)) < 0) break;
     if ((rr = emitAudio(g, target, st, err, errn)) < 0) break;
+    if (initOnly && st->video_pkts && (st->audio_pkts || !g->oa)) break;
     rollingLog(g, 0);
     int vDone = (g->vq.n > 0 && g->vq.v[0].seg > target) || (g->demuxEof && g->vq.n == 0);
     int aDone = (g->aq.n > 0 && g->aq.v[0].seg > target) || (g->encEof && g->aq.n == 0);
@@ -1432,7 +1479,16 @@ int dts_remux_gen_run(DtsRemuxGen *g, int seg, double startS, const char *fmt,
     if (r->as < 0) tapDiscard(g->ic, r->vs, r->as);
     if (rr < 0) break;
   }
-  if (rr >= 0) {
+  if (rr >= 0 && g->mp4Hls) {
+    if (fresh && (!st->video_pkts || (g->oa && !st->audio_pkts))) {
+      fail(err, errn, "Incomplete fMP4 initialization (video or audio missing)", 0);
+      rr = -1;
+    } else {
+      rr = flushHlsFragment(g, initOnly);
+      if (g->wfail) { fail(err, errn, "Client closed", 0); rr = -2; }
+      else if (rr < 0) fail(err, errn, "Muxer flush", rr);
+    }
+  } else if (rr >= 0) {
     /* End of segment: interleaving queue and the TS muxer's PES buffers out. */
     av_interleaved_write_frame(g->oc, NULL);
     av_write_frame(g->oc, NULL);
@@ -1445,10 +1501,10 @@ out:
    * error: no 500 for a client that is gone, no error in the summary. */
   if (rr == -1 && ((stop && *stop) || atomic_load(&g->interrupted) || (r->extCancel && *r->extCancel))) rr = -2;
   if (rr == -2) fail(err, errn, "Stopped", 0);
-  if (rr >= 0 && !g->prog && seg + 1 < r->nseg && !g->demuxEof) {
+  if (rr >= 0 && !initOnly && !g->prog && seg + 1 < r->nseg && !g->demuxEof) {
     g->nextSeg = seg + 1;           /* continuation: muxer and queues stay */
   } else {
-    closeMux(g, rr >= 0);
+    closeMux(g, rr >= 0 && !initOnly);
     g->nextSeg = -1;
   }
   st->bytes_out = g->bytes;

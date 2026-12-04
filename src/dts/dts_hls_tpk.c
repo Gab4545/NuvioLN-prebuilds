@@ -67,6 +67,17 @@ int dts_tpk_e_url(const char *u) { (void)u; return 0; }
 // prebuffer seek in about 2 s on a fast source; 6 s segments took 10-21 s.
 #define SEG_ALVO_S       2.0           /* HLS: keyframes grouped to >= 2 s */
 #define PREBUFFER_MS     1000          /* player prebuffer before it starts */
+
+// Rebuffer (owner 04/12/2026, S95C 4K remux): after a stall the player waits
+// for 3 s of video before it plays again, so a slow connection does not
+// stop-start (the host sent 0 before). Segments are fMP4 (init.mp4 + .m4s, as
+// the LG converter): in MPEG-TS the player took a ~100 Mbit/s 4K stream
+// slower than realtime after a few minutes; fMP4 held 1.00x (logs 1-5,
+// fb31921f). MPEG-TS stays only as the fallback when the init cannot be made.
+#define REBUFFER_MS      3000
+static atomic_int forcarTs;            /* host tests only: dts_tpk_teste_mpegts */
+void dts_tpk_teste_mpegts(int on) { atomic_store(&forcarTs, on ? 1 : 0); }
+int dts_tpk_rebuffer_ms(void) { return REBUFFER_MS; }
 #define ESPERA_SONDA_MS  30000
 #define ESPERA_GERADOR_MS 30000
 #define GERADORES        2             /* each one is one more connection to the source */
@@ -361,6 +372,9 @@ typedef struct Sessao {
   unsigned nPedidos, nSegs, nContinuou, nBuscou, nErros;
   int64_t bytes;
   uint64_t criadaMs, prontaMs, primeiroPedidoMs;
+  double servidoAte;              // end (s) of the last video segment served in full, -1 none
+  int mp4;                        // fMP4 segments (init.mp4 + segN.m4s), 0 = MPEG-TS; fixed at open
+  unsigned char *initMp4; size_t initLen;   // fMP4: the init segment, made by the probe
   char agente[96];
   // memory line
   long rssIni, rssPico, livreIni, livreMin;   // kB; -1 unknown
@@ -376,7 +390,7 @@ static int sockLo = -1, portaLo;
 static void sessaoDestruir(Sessao *s) {
   for (int i = 0; i < GERADORES; i++) dts_remux_gen_free(s->ger[i].g);
   dts_remux_close(s->rx);
-  free(s->url); free(s->cabs);
+  free(s->url); free(s->cabs); free(s->initMp4);
   pthread_cond_destroy(&s->c); pthread_mutex_destroy(&s->m);
   free(s);
 }
@@ -409,6 +423,15 @@ static void sessaoResumo(Sessao *s) {
   fflush(stdout);
 }
 
+#define INIT_MP4_MAX 65536
+static int saveInit(void *opaque, const unsigned char *data, int len) {
+  Sessao *s = opaque;
+  if ((size_t)len > INIT_MP4_MAX - s->initLen) return -1;
+  memcpy(s->initMp4 + s->initLen, data, (size_t)len);
+  s->initLen += (size_t)len;
+  return len;
+}
+
 static void *fioSonda(void *u) {
   Sessao *s = u;
   char err[160] = "";
@@ -426,6 +449,26 @@ static void *fioSonda(void *u) {
   }
   if (!rx && !err[0]) snprintf(err, sizeof err, "Out of memory");
   const DtsRemuxInfo *in = rx ? dts_remux_info(rx) : NULL;
+  // fMP4: the init segment (ftyp + moov) made once here, from segment 0; its
+  // generator then serves segments like any other (as the LG converter does).
+  DtsRemuxGen *initGen = NULL;
+  if (rx && s->mp4 && !s->cancelar && in->n_segments > 0 && in->index_complete) {
+    uint64_t i0 = agoraMs();
+    s->initMp4 = malloc(INIT_MP4_MAX);
+    initGen = s->initMp4 ? dts_remux_gen_new(rx, err, sizeof err) : NULL;
+    int ok = initGen && dts_remux_gen_run(initGen, 0, 0, "hls-init", saveInit, s, &s->cancelar, NULL, err,
+                                          sizeof err) == 0 && s->initLen > 0;
+    printf("[dts-tpk] fMP4 init: %s, %zu B in %u ms%s%s\n", ok ? "made" : "FAILED, this title goes in MPEG-TS",
+           s->initLen, (unsigned)(agoraMs() - i0), ok ? "" : ": ", ok ? "" : err);
+    fflush(stdout);
+    if (!ok && !s->cancelar) {   // e.g. no audio in segment 0: the same session, in MPEG-TS
+      dts_remux_gen_free(initGen); initGen = NULL;
+      pthread_mutex_lock(&s->m);
+      s->mp4 = 0; free(s->initMp4); s->initMp4 = NULL; s->initLen = 0;
+      pthread_mutex_unlock(&s->m);
+      err[0] = 0;
+    }
+  }
   pthread_mutex_lock(&s->m);
   s->rxSonda = NULL;
   if (s->cancelar) { if (rx) dts_remux_close(rx); rx = NULL; s->estado = DTSTPK_FALHOU; snprintf(s->erro, sizeof s->erro, "cancelled"); }
@@ -437,11 +480,13 @@ static void *fioSonda(void *u) {
     snprintf(s->erro, sizeof s->erro, "no keyframe index to the end (no Cues): HLS impossible");
   } else {
     s->rx = rx; s->estado = DTSTPK_PRONTO; s->duracao = in->duration_s;
+    if (initGen) { s->ger[0].g = initGen; initGen = NULL; }
     snprintf(s->caminho, sizeof s->caminho, "%s", in->decoder_path);
   }
   s->prontaMs = agoraMs();
   pthread_cond_broadcast(&s->c);
   pthread_mutex_unlock(&s->m);
+  if (initGen) dts_remux_gen_free(initGen);   // the session did not keep it (cancelled)
   if (rx) {
     char fpsTxt[24] = "?";
     if (in->fps > 0) { long f = lround(in->fps * 1000.0); snprintf(fpsTxt, sizeof fpsTxt, "%ld.%03ld", f / 1000, f % 1000); }
@@ -657,6 +702,7 @@ static int servirFluxo(int sock, Sessao *s, const Pedido *pd, unsigned nr, int s
   pthread_mutex_lock(&s->m);
   s->bytes += enviados;
   if (seg >= 0 && ok) { s->nSegs++; if (!st.fresh) s->nContinuou++; else s->nBuscou++; }
+  if (seg >= 0 && ok) s->servidoAte = st.last_pts_s;
   if (!ok && rr != -2) s->nErros++;
   pthread_mutex_unlock(&s->m);
   uint64_t fim = agoraMs();
@@ -681,12 +727,13 @@ static void playlist(Sessao *s, char *b, size_t n) {
   int k, alvo = (int)ceil(in->max_segment_s);
   size_t p = 0;
   if (alvo < 1) alvo = 1;
-  p += (size_t)snprintf(b + p, n - p, "#EXTM3U\n#EXT-X-VERSION:3\n#EXT-X-TARGETDURATION:%d\n#EXT-X-MEDIA-SEQUENCE:0\n"
-                        "#EXT-X-PLAYLIST-TYPE:VOD\n#EXT-X-INDEPENDENT-SEGMENTS\n", alvo);
+  p += (size_t)snprintf(b + p, n - p, "#EXTM3U\n#EXT-X-VERSION:%d\n#EXT-X-TARGETDURATION:%d\n#EXT-X-MEDIA-SEQUENCE:0\n"
+                        "#EXT-X-PLAYLIST-TYPE:VOD\n#EXT-X-INDEPENDENT-SEGMENTS\n", s->mp4 ? 7 : 3, alvo);
+  if (s->mp4) p += (size_t)snprintf(b + p, n - p, "#EXT-X-MAP:URI=\"init.mp4\"\n");
   for (k = 0; k < in->n_segments && p < n - 64; k++) {
     // Milissegundos inteiros: o LC_NUMERIC da TV nunca vira virgula aqui.
     long ms = lround(dts_remux_segment_duration(s->rx, k) * 1000.0);
-    p += (size_t)snprintf(b + p, n - p, "#EXTINF:%ld.%03ld,\nseg%d.ts\n", ms / 1000, ms % 1000, k);
+    p += (size_t)snprintf(b + p, n - p, "#EXTINF:%ld.%03ld,\nseg%d.%s\n", ms / 1000, ms % 1000, k, s->mp4 ? "m4s" : "ts");
   }
   snprintf(b + p, n - p, "#EXT-X-ENDLIST\n");
 }
@@ -772,7 +819,17 @@ static int atenderPedido(int sock, const Pedido *pd, int manter) {
       printf("[dts-tpk] #%u <- 404 segmento %d fora da playlist\n", nr, k);
       fflush(stdout);
       r = manter;
-    } else r = servirFluxo(sock, s, pd, nr, k, 0, "mpegts", "video/mp2t", manter);
+    } else r = servirFluxo(sock, s, pd, nr, k, 0, s->mp4 ? "mp4" : "mpegts", s->mp4 ? "video/mp4" : "video/mp2t", manter);
+  } else if (s->mp4 && !strcmp(resto, "init.mp4")) {
+    char cab[256];
+    snprintf(cab, sizeof cab, "HTTP/1.1 200 OK\r\nContent-Type: video/mp4\r\n"
+             "Content-Length: %zu\r\nCache-Control: no-cache\r\nConnection: %s\r\n\r\n",
+             s->initLen, manter ? "keep-alive" : "close");
+    int sent = enviarTudo(sock, cab, strlen(cab), &s->cancelar, NULL) &&
+               (pd->head || enviarTudo(sock, s->initMp4, s->initLen, &s->cancelar, NULL));
+    printf("[dts-tpk] #%u <- 200 init.mp4 (%zu B)\n", nr, s->initLen);
+    fflush(stdout);
+    r = sent && manter;
   } else if (!strcmp(resto, "prog.ts")) {
     const char *q = strstr(pd->query, "t=");
     double t = q ? atof(q + 2) : 0.0;
@@ -1051,7 +1108,11 @@ int dts_tpk_abrir(const char *url, const char *headers, int track, int stereo, i
   s->id = ++contador;
   gerarToken(s->token, 8);
   s->url = strdup(url); s->cabs = strdup(headers ? headers : "");
-  s->track = track; s->stereo = stereo; s->modo = modo;
+  s->track = track; s->stereo = stereo; s->modo = modo; s->servidoAte = -1;
+  // fMP4 on every host, NuvioTpk40 (Tizen 4-5.5) too (owner 04/12/2026; Samsung
+  // lists HLS fMP4 from 2020 models: a 2018-19 TV that cannot play it is the
+  // first thing to check in its log).
+  s->mp4 = modo == DTSTPK_HLS && !atomic_load(&forcarTs);
   // Tizen 4/5: one generator, as stremio-origin/tizen runs one conversion at a
   // time. A request for another segment stops the running one and reuses its
   // reader (one source connection, one decoder), instead of a second seek
@@ -1072,7 +1133,9 @@ int dts_tpk_abrir(const char *url, const char *headers, int track, int stereo, i
   pthread_detach(t);
   urlDe(s, inicio, out, n);
   id = s->id;   // s may go once G is released (a close from another thread)
+  int mp4 = s->mp4;
   pthread_mutex_unlock(&G);
+  printf("[dts-tpk] sessao %u: %s, prebuffer %d ms, rebuffer %d ms\n", id, mp4 ? "fMP4" : "MPEG-TS", PREBUFFER_MS, REBUFFER_MS);
   if (track == DTS_REMUX_NO_AUDIO)
     printf("[dts-tpk] sessao %u: %s em 127.0.0.1, VIDEO ONLY (the audio comes from the donor server), %d generator(s); player opens %s\n",
            id, MODO_NOME[modo], GERADORES_SO_VIDEO, strstr(out, ".m3u8") ? "the HLS playlist" : "the progressive stream");
@@ -1121,6 +1184,7 @@ const char *dts_tpk_erro(void) {
   return b;
 }
 int dts_tpk_sem_indice(void) { LER_ATUAL(int, semIndice, 0) }
+double dts_tpk_servido_ate(void) { LER_ATUAL(double, servidoAte, -1.0) }
 const char *dts_tpk_caminho(void) {
   static char b[40];
   b[0] = 0;

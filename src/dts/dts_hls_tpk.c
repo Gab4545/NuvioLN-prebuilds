@@ -73,7 +73,8 @@ int dts_tpk_e_url(const char *u) { (void)u; return 0; }
 // stop-start (the host sent 0 before). Segments are fMP4 (init.mp4 + .m4s, as
 // the LG converter): in MPEG-TS the player took a ~100 Mbit/s 4K stream
 // slower than realtime after a few minutes; fMP4 held 1.00x (logs 1-5,
-// fb31921f). MPEG-TS stays only as the fallback when the init cannot be made.
+// fb31921f). MPEG-TS stays on NuvioTpk40 (Tizen 4-5.5) and as the fallback
+// when the init cannot be made.
 #define REBUFFER_MS      3000
 static atomic_int forcarTs;            /* host tests only: dts_tpk_teste_mpegts */
 void dts_tpk_teste_mpegts(int on) { atomic_store(&forcarTs, on ? 1 : 0); }
@@ -1109,10 +1110,11 @@ int dts_tpk_abrir(const char *url, const char *headers, int track, int stereo, i
   gerarToken(s->token, 8);
   s->url = strdup(url); s->cabs = strdup(headers ? headers : "");
   s->track = track; s->stereo = stereo; s->modo = modo; s->servidoAte = -1;
-  // fMP4 on every host, NuvioTpk40 (Tizen 4-5.5) too (owner 04/12/2026; Samsung
-  // lists HLS fMP4 from 2020 models: a 2018-19 TV that cannot play it is the
-  // first thing to check in its log).
-  s->mp4 = modo == DTSTPK_HLS && !atomic_load(&forcarTs);
+  // fMP4 only on the Tizen 6+ hosts. NuvioTpk40 (Tizen 4-5.5) stays on
+  // MPEG-TS: a Q80R on Tizen 5.0 refused the fMP4 playlist (0xfe6c0023
+  // NotSupportedFile), with or without a donor (tester logs 04/12/2026), as
+  // Samsung lists HLS fMP4 only from 2020 models.
+  s->mp4 = modo == DTSTPK_HLS && !tpk45_ativo() && !atomic_load(&forcarTs);
   // Tizen 4/5: one generator, as stremio-origin/tizen runs one conversion at a
   // time. A request for another segment stops the running one and reuses its
   // reader (one source connection, one decoder), instead of a second seek

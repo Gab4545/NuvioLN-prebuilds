@@ -39,6 +39,19 @@ int rede_url_final_cab(const char *url, int segundos, const char *const *cab,
   if (dst && tam) dst[0] = 0;
   return 0;
 }
+// The relay (nvrelay:, CNC Verse) is not exercised here; tests/proxyts.sh covers it.
+int rede_fluxo64(const char *url, const char *headers, int64_t start,
+                 int (*sink)(void *opaque, const char *data, size_t n), void *opaque,
+                 int64_t *total, int *status, volatile int *cancelled,
+                 char *final, int *cross, long stall_ms, int64_t *bytes) {
+  (void)url; (void)headers; (void)start; (void)sink; (void)opaque; (void)cancelled; (void)stall_ms;
+  if (total) *total = -1;
+  if (status) *status = 0;
+  if (final) final[0] = 0;
+  if (cross) *cross = 0;
+  if (bytes) *bytes = 0;
+  return -1;
+}
 char *rede_baixar_bin_medido_controle(const char *url, int segundos,
     const char *const *cab, const RedeControle *ctl, long *n, RedeMedida *md) {
   unsigned char *b;

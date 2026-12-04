@@ -93,6 +93,9 @@ class H(http.server.BaseHTTPRequestHandler):
         if p.startswith('/addon/f/'):
             if self.headers.get('Origin', '') != 'https://addon.example':
                 self.send_response(403); self.end_headers(); return
+            # X-Nuvio-* sao recados do app ao player: nunca chegam a origem.
+            if any(k.lower().startswith('x-nuvio-') for k in self.headers.keys()):
+                self.send_response(400); self.end_headers(); return
             dados = open(os.path.join(DIR, 'h264.ts'), 'rb').read()
             r = self.headers.get('Range', '')
             if r.startswith('bytes='):

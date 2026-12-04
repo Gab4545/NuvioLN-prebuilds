@@ -715,7 +715,7 @@ static void pxServirFluxo(PxConexao *c) {
 #define PX_RELAY_IDS 4
 #define PX_RELAY_LISTA_TETO (4L << 20)
 static struct { unsigned id; char cabs[FONTECAB_MAX]; } relays[PX_RELAY_IDS];
-static unsigned relayUltimo;
+static unsigned relayUltimo, relaySal;
 static char relayPendentes[FONTECAB_MAX];
 
 static const char pxB64c[] = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
@@ -975,11 +975,12 @@ static void pxRelayAtender(PxConexao *c, const char *req) {
     snprintf(h, sizeof h, "HTTP/1.1 %d Relay\r\nContent-Length: 0\r\nConnection: close\r\n\r\n", cod);
     pxEnviar(c->s, h, strlen(h));
   }
-  // Uma linha por playlist, por chave e pelos 3 primeiros arquivos de cada id.
+  // Seis linhas por id (playlist, chave, primeiros arquivos) e toda falha.
   { static unsigned ultimoId, contados;
     int chave = !strcmp(r.tipo, "application/octet-stream") && r.total >= 0 && r.total <= 64;
     if (ultimoId != id) { ultimoId = id; contados = 0; }
-    if (r.lista || chave || ret < 0 || contados++ < 3) {
+    // Playlist ao vivo: o player a pede a cada poucos segundos; 6 linhas por id.
+    if (ret < 0 || contados++ < 6) {
       const char *hh = strstr(fonte, "://");
       hh = hh ? hh + 3 : fonte;
       printf("[relay] %u: %s %.*s HTTP %d%s%s\n", id, r.lista ? "playlist" : chave ? "chave" : "arquivo",
@@ -1163,9 +1164,34 @@ static int pxRelayAbrir(const char *fonte, char *saida, size_t n) {
   int ok;
   pthread_mutex_lock(&trava);
   if (!pxSubir()) { pthread_mutex_unlock(&trava); return 0; }
-  id = ++relayUltimo ? relayUltimo : ++relayUltimo;
+  // Id nao adivinhavel (revisao 04/12): o relay busca QUALQUER URL com os
+  // cabecalhos do addon, entao outro app da TV nao pode acertar um id vivo.
+  // Os 2 bits baixos seguem a vaga (id % PX_RELAY_IDS), o resto e sorteado.
+  if (!relaySal) {
+    FILE *f = fopen("/dev/urandom", "rb");
+    if (!f || fread(&relaySal, sizeof relaySal, 1, f) != 1) relaySal = 0;
+    if (f) fclose(f);
+    relaySal ^= (unsigned)time(NULL) ^ (unsigned)getpid() << 16 ^ (unsigned)(uintptr_t)&id;
+    relaySal |= 1u;
+  }
+  relaySal ^= relaySal << 13; relaySal ^= relaySal >> 17; relaySal ^= relaySal << 5;
+  relayUltimo++;
+  id = (relaySal & ~(unsigned)(PX_RELAY_IDS - 1)) | (relayUltimo % PX_RELAY_IDS);
+  if (!id) id = PX_RELAY_IDS;
   relays[id % PX_RELAY_IDS].id = id;
-  snprintf(relays[id % PX_RELAY_IDS].cabs, sizeof relays[0].cabs, "%s", relayPendentes);
+  // X-Nuvio-* sao recados do app ao player, nunca vao a origem.
+  { char *d = relays[id % PX_RELAY_IDS].cabs;
+    size_t u = 0;
+    const char *p = relayPendentes;
+    while (*p) {
+      size_t k = strcspn(p, "\n");
+      if (k && strncasecmp(p, "X-Nuvio-", 8) && u + k + 2 < sizeof relays[0].cabs) {
+        if (u) d[u++] = '\n';
+        memcpy(d + u, p, k); u += k;
+      }
+      p += k; if (*p) p++;
+    }
+    d[u] = 0; }
   ok = pxRelayUrl(id, fonte, !strcmp(fontecab_tipo(fonte), "m3u8"), saida, n);
   pthread_mutex_unlock(&trava);
   if (ok) { printf("[relay] %u: aberto (%s)\n", id, fontecab_tipo(fonte)); fflush(stdout); }

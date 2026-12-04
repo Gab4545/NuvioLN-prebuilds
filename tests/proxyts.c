@@ -181,6 +181,11 @@ int main(void) {
       OK(strstr(cab, "206") && strstr(cab, "Content-Range: bytes 188-1127/") && k == 940 && x[0] == 0x47,
          "relay: Range repassado (206, 940 bytes do ponto pedido)");
       free(x); }
+    // X-Nuvio-* (recados ao player) ficam no app: a origem responderia 400
+    proxyts_relay_cabecalhos("Origin: https://addon.example\nX-Nuvio-Start: 5000");
+    proxyts_resolver("nvrelay:http://127.0.0.1:8765/addon/f/filme.ts", relay, sizeof relay);
+    n = baixar(relay, 5, &b, cab, sizeof cab); free(b);
+    OK(strstr(cab, "200 OK") && n > 1000, "relay: X-Nuvio-* nao vai a origem");
     // sem os cabecalhos o mesmo arquivo e 403: o relay repassa o codigo
     proxyts_relay_cabecalhos("");
     proxyts_resolver("nvrelay:http://127.0.0.1:8765/addon/f/filme.ts", relay, sizeof relay);

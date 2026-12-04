@@ -83,6 +83,10 @@ int dts_remux_queue_budget_mib(void);
 /* Device offset, snapshotted by each new source. Positive delays audio only. */
 void dts_remux_set_audio_offset_ms(int ms);
 
+/* Segment test (.tpk, owner 04/12/2026): the grid of the next probe.
+ * marcas 0 = no cuts at the 10 s seek landings; depois_s = cuts after each
+ * landing (dts_grade_depois), n 0..4. Default: marcas 1, n 0. */
+void dts_remux_grade_teste(int marcas, const double *depois_s, int n);
 /* Opens the source and reads its keyframe index (one seek: Matroska parses
  * Cues lazily). audio_ordinal: which audio track to convert, counted among the
  * file's audio tracks in container order from 0 (FFmpeg does not expose the

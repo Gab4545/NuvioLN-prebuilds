@@ -235,7 +235,7 @@ if git cat-file -e f4c5f25:src/dts/doador_tpk.c 2>/dev/null; then
   mkdir -p "$work/old/tests"
   git archive f4c5f25 src | tar -x -C "$work/old"
   cp tests/dts_tpk_servidor.c "$work/old/tests/"
-  ${CC:-gcc} -O1 -g -w -DNV_TPK -DNV_DTS_FFMPEG -DDOA_CLIP_S=20 -DSEM_MAPA -I"$ROOT/include" -I"$work/old/src" \
+  ${CC:-gcc} -O1 -g -w -DNV_TPK -DNV_DTS_FFMPEG -DDOA_CLIP_S=20 -DSEM_MAPA -DSEM_TESTE_SEG -I"$ROOT/include" -I"$work/old/src" \
     "$work/old/tests/dts_tpk_servidor.c" "$work/old/src/dts/dts_hls_tpk.c" "$work/old/src/dts/dts_remux.c" "$work/old/src/dts/doador_tpk.c" \
     "$work/old/src/dts/dts_engine.c" "$work/old/src/rede.c" "$work/old/src/redeurl.c" \
     "$ROOT/lib/libavformat.a" "$ROOT/lib/libavcodec.a" "$ROOT/lib/libswresample.a" "$ROOT/lib/libavutil.a" \
@@ -250,5 +250,26 @@ fi
 
 cp "$work/t1.log" "$work/t3.log" "$work/t4.log" "$work/t5.log" "$work/t6.log" "${DTS_TPK_LOGS:-$work}/" 2>/dev/null || true
 if [ "$fail" != 0 ]; then echo "--- t1.log"; grep '\[dts-tpk\]' "$work/t1.log" | tail -30; echo "--- t3.log"; tail -20 "$work/t3.log"; echo "--- t4.log"; grep -v '^\[dts-tpk\] #' "$work/t4.log" | tail -20; fi
+# 11. The segment test's fMP4: init + every segment join into the whole 30 s
+# (video and audio, timeline from 10 s), a lone segment after the init decodes
+# at its own time (a seek), and ffmpeg's HLS demuxer reads the playlist.
+mkdir -p "$work/t13"
+"$work/test" "$port" fmp4 "$work/t13" > "$work/t13.log" 2>&1 || fail=1
+grep -E '^(ok|FAIL)' "$work/t13.log"
+grep -E '^\[seg-test\]' "$work/t13.log"
+cat "$work/t13/init.mp4" "$work"/t13/s*.m4s > "$work/t13/all.mp4" 2>/dev/null || true
+check "fmp4: init + all segments carry video and audio ($(tipos "$work/t13/all.mp4"))" "tipos '$work/t13/all.mp4' | grep -q audio && tipos '$work/t13/all.mp4' | grep -q video"
+fdur=$(dur "$work/t13/all.mp4" 2>/dev/null || echo 0)
+fv0=$(vini "$work/t13/all.mp4")
+check "fmp4: init + all segments last about 30 s (to $fdur from $fv0)" "awk 'BEGIN{d=$fdur-$fv0; exit !(d>29.5 && d<30.6)}'"
+check "fmp4: timeline from source time + 10 s ($fv0)" "awk 'BEGIN{exit !($fv0>9.99 && $fv0<10.11)}'"
+last=$(ls "$work"/t13/s*.m4s 2>/dev/null | tail -1)
+cat "$work/t13/init.mp4" "$last" > "$work/t13/one.mp4" 2>/dev/null || true
+fv1=$(vini "$work/t13/one.mp4")
+check "fmp4: the last segment alone after the init starts near its own time ($fv1)" "awk 'BEGIN{exit !($fv1>30 && $fv1<40)}'"
+check "fmp4: it decodes without errors" "[ -z \"\$(ffmpeg -v error -i '$work/t13/one.mp4' -f null - 2>&1)\" ]"
+pdur=$(dur "$work/t13/play.mkv" 2>/dev/null || echo 0)
+check "fmp4: the player's copy lasts about 30 s ($pdur)" "awk 'BEGIN{exit !($pdur>29.5 && $pdur<30.6)}'"
+
 [ "$fail" = 0 ] && echo "dts_tpk_servidor: ok"
 exit "$fail"

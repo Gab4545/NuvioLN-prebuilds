@@ -67,6 +67,58 @@ int dts_tpk_e_url(const char *u) { (void)u; return 0; }
 // prebuffer seek in about 2 s on a fast source; 6 s segments took 10-21 s.
 #define SEG_ALVO_S       2.0           /* HLS: keyframes grouped to >= 2 s */
 #define PREBUFFER_MS     1000          /* player prebuffer before it starts */
+
+// SEGMENT TEST (owner 04/12/2026, debug build). S95C, 4K HEVC remux at ~100
+// Mbit/s: about 3 min after every open the player took the converter's
+// segments slower than it played them, donor or not, while each one went out
+// in under 1 s. Chosen in Subtitles > Style (English test cells), read at each
+// open. Seek landings are every 10 s (seekencaixe.h); a landing fetches the
+// short piece before it and the first piece after it, so short pieces there
+// keep seeks fast and longer ones in between mean fewer requests per second
+// of video. Prebuffer/rebuffer go to player_set_streaming_buffering_time
+// (the host sent rebuffer 0 until now).
+typedef struct { const char *nome; double alvo; int marcas, nd; double depois[2]; } GradeTeste;
+static const GradeTeste GRADES[] = {
+  { "2 s (before this test)", 2.0, 1, 0, { 0, 0 } },
+  { "1-3-5 (best guess)", 30.0, 1, 2, { 1.0, 4.0 } },
+  { "1-2-6", 30.0, 1, 2, { 1.0, 3.0 } },
+  { "1-8", 30.0, 1, 1, { 1.0, 0 } },
+  { "4 s even", 4.0, 1, 0, { 0, 0 } },
+  { "6 s plain (slow seeks)", 6.0, 0, 0, { 0, 0 } },
+};
+#define N_GRADES ((int)(sizeof GRADES / sizeof *GRADES))
+static const int PRE_MS[] = { 1000, 2000, 3000, 5000 };
+static const char *const PRE_NOME[] = { "1 s (before this test)", "2 s", "3 s", "5 s" };
+static const int RE_MS[] = { 0, 1000, 3000, 5000 };
+static const char *const RE_NOME[] = { "0 (before this test)", "1 s", "3 s (best guess)", "5 s" };
+#define N_PRE 4
+#define N_RE 4
+// Container (owner 04/12/2026): fMP4 (init.mp4 + .m4s, as the LG converter)
+// or MPEG-TS; a toggle in case an audio format does not play in fMP4.
+static const char *const CONT_NOME[] = { "fMP4", "MPEG-TS (before this test)" };
+#define N_CONT 2
+static atomic_int testeEscolha[4] = { 1, 0, 2, 0 };   // grid, prebuffer, rebuffer, container: the best guess
+int dts_tpk_teste_n(int q) { return q == 0 ? N_GRADES : q == 1 ? N_PRE : q == 2 ? N_RE : q == 3 ? N_CONT : 0; }
+int dts_tpk_teste_get(int q) { return q >= 0 && q < 4 ? atomic_load(&testeEscolha[q]) : 0; }
+void dts_tpk_teste_set(int q, int v) {
+  int n = dts_tpk_teste_n(q);
+  if (n < 1) return;
+  v = ((v % n) + n) % n;
+  atomic_store(&testeEscolha[q], v);
+  printf("[seg-test] %s -> %s (from the next title opened)\n",
+         q == 0 ? "segments" : q == 1 ? "prebuffer" : q == 2 ? "rebuffer" : "container",
+         dts_tpk_teste_nome(q, v));
+  fflush(stdout);
+}
+const char *dts_tpk_teste_nome(int q, int v) {
+  if (q == 0 && v >= 0 && v < N_GRADES) return GRADES[v].nome;
+  if (q == 1 && v >= 0 && v < N_PRE) return PRE_NOME[v];
+  if (q == 2 && v >= 0 && v < N_RE) return RE_NOME[v];
+  if (q == 3 && v >= 0 && v < N_CONT) return CONT_NOME[v];
+  return "?";
+}
+int dts_tpk_rebuffer_ms(void) { return RE_MS[dts_tpk_teste_get(2)]; }
+static const GradeTeste *gradeAtual(void) { return &GRADES[dts_tpk_teste_get(0)]; }
 #define ESPERA_SONDA_MS  30000
 #define ESPERA_GERADOR_MS 30000
 #define GERADORES        2             /* each one is one more connection to the source */
@@ -361,6 +413,13 @@ typedef struct Sessao {
   unsigned nPedidos, nSegs, nContinuou, nBuscou, nErros;
   int64_t bytes;
   uint64_t criadaMs, prontaMs, primeiroPedidoMs;
+  // [seg-test] the last video segment served in full, and a 10 s window
+  double servidoAte;              // its end (s), -1 none
+  unsigned jSegs; int64_t jBytes; double jMidia;
+  uint64_t ultimoFimMs;           // when the last segment response ended
+  int mp4;                        // fMP4 segments (init.mp4 + segN.m4s), 0 = MPEG-TS; fixed at open
+  unsigned char *initMp4; size_t initLen;   // fMP4: the init segment, made by the probe
+  unsigned jOcioMax, jOcioSoma, jOcioN;   // ms from a response's end to the next segment request
   char agente[96];
   // memory line
   long rssIni, rssPico, livreIni, livreMin;   // kB; -1 unknown
@@ -376,7 +435,7 @@ static int sockLo = -1, portaLo;
 static void sessaoDestruir(Sessao *s) {
   for (int i = 0; i < GERADORES; i++) dts_remux_gen_free(s->ger[i].g);
   dts_remux_close(s->rx);
-  free(s->url); free(s->cabs);
+  free(s->url); free(s->cabs); free(s->initMp4);
   pthread_cond_destroy(&s->c); pthread_mutex_destroy(&s->m);
   free(s);
 }
@@ -409,6 +468,15 @@ static void sessaoResumo(Sessao *s) {
   fflush(stdout);
 }
 
+#define INIT_MP4_MAX 65536
+static int saveInit(void *opaque, const unsigned char *data, int len) {
+  Sessao *s = opaque;
+  if ((size_t)len > INIT_MP4_MAX - s->initLen) return -1;
+  memcpy(s->initMp4 + s->initLen, data, (size_t)len);
+  s->initLen += (size_t)len;
+  return len;
+}
+
 static void *fioSonda(void *u) {
   Sessao *s = u;
   char err[160] = "";
@@ -419,13 +487,38 @@ static void *fioSonda(void *u) {
   s->rxSonda = rx;
   if (rx && s->cancelar) dts_remux_cancel(rx);
   pthread_mutex_unlock(&s->m);
-  if (rx && dts_remux_probe(rx, s->url, s->cabs, s->track, s->stereo, SEG_ALVO_S, err, sizeof err) < 0) {
+  const GradeTeste *gt = gradeAtual();
+  dts_remux_grade_teste(gt->marcas, gt->depois, gt->nd);
+  printf("[seg-test] open: segments %s, prebuffer %d ms, rebuffer %d ms, container %s\n", gt->nome,
+         dts_tpk_prebuffer_ms(), dts_tpk_rebuffer_ms(), s->mp4 ? "fMP4" : "MPEG-TS");
+  fflush(stdout);
+  if (rx && dts_remux_probe(rx, s->url, s->cabs, s->track, s->stereo, gt->alvo, err, sizeof err) < 0) {
     pthread_mutex_lock(&s->m); s->rxSonda = NULL; pthread_mutex_unlock(&s->m);
     dts_remux_close(rx);
     rx = NULL;
   }
   if (!rx && !err[0]) snprintf(err, sizeof err, "Out of memory");
   const DtsRemuxInfo *in = rx ? dts_remux_info(rx) : NULL;
+  // fMP4: the init segment (ftyp + moov) made once here, from segment 0; its
+  // generator then serves segments like any other (as the LG converter does).
+  DtsRemuxGen *initGen = NULL;
+  if (rx && s->mp4 && !s->cancelar && in->n_segments > 0 && in->index_complete) {
+    uint64_t i0 = agoraMs();
+    s->initMp4 = malloc(INIT_MP4_MAX);
+    initGen = s->initMp4 ? dts_remux_gen_new(rx, err, sizeof err) : NULL;
+    int ok = initGen && dts_remux_gen_run(initGen, 0, 0, "hls-init", saveInit, s, &s->cancelar, NULL, err,
+                                          sizeof err) == 0 && s->initLen > 0;
+    printf("[seg-test] fMP4 init: %s, %zu B in %u ms%s%s\n", ok ? "made" : "FAILED, this title goes in MPEG-TS",
+           s->initLen, (unsigned)(agoraMs() - i0), ok ? "" : ": ", ok ? "" : err);
+    fflush(stdout);
+    if (!ok && !s->cancelar) {   // e.g. no audio in segment 0: the same session, in MPEG-TS
+      dts_remux_gen_free(initGen); initGen = NULL;
+      pthread_mutex_lock(&s->m);
+      s->mp4 = 0; free(s->initMp4); s->initMp4 = NULL; s->initLen = 0;
+      pthread_mutex_unlock(&s->m);
+      err[0] = 0;
+    }
+  }
   pthread_mutex_lock(&s->m);
   s->rxSonda = NULL;
   if (s->cancelar) { if (rx) dts_remux_close(rx); rx = NULL; s->estado = DTSTPK_FALHOU; snprintf(s->erro, sizeof s->erro, "cancelled"); }
@@ -437,11 +530,13 @@ static void *fioSonda(void *u) {
     snprintf(s->erro, sizeof s->erro, "no keyframe index to the end (no Cues): HLS impossible");
   } else {
     s->rx = rx; s->estado = DTSTPK_PRONTO; s->duracao = in->duration_s;
+    if (initGen) { s->ger[0].g = initGen; initGen = NULL; }
     snprintf(s->caminho, sizeof s->caminho, "%s", in->decoder_path);
   }
   s->prontaMs = agoraMs();
   pthread_cond_broadcast(&s->c);
   pthread_mutex_unlock(&s->m);
+  if (initGen) dts_remux_gen_free(initGen);   // the session did not keep it (cancelled)
   if (rx) {
     char fpsTxt[24] = "?";
     if (in->fps > 0) { long f = lround(in->fps * 1000.0); snprintf(fpsTxt, sizeof fpsTxt, "%ld.%03ld", f / 1000, f % 1000); }
@@ -657,9 +752,19 @@ static int servirFluxo(int sock, Sessao *s, const Pedido *pd, unsigned nr, int s
   pthread_mutex_lock(&s->m);
   s->bytes += enviados;
   if (seg >= 0 && ok) { s->nSegs++; if (!st.fresh) s->nContinuou++; else s->nBuscou++; }
+  if (seg >= 0 && ok) {
+    s->servidoAte = st.last_pts_s;
+    s->jSegs++; s->jBytes += enviados; s->jMidia += dts_remux_segment_duration(s->rx, seg);
+    if (s->ultimoFimMs && t0 > s->ultimoFimMs) {
+      unsigned oc = (unsigned)(t0 - s->ultimoFimMs);
+      if (oc > s->jOcioMax) s->jOcioMax = oc;
+      s->jOcioSoma += oc; s->jOcioN++;
+    }
+  }
   if (!ok && rr != -2) s->nErros++;
   pthread_mutex_unlock(&s->m);
   uint64_t fim = agoraMs();
+  if (seg >= 0 && ok) { pthread_mutex_lock(&s->m); s->ultimoFimMs = fim; pthread_mutex_unlock(&s->m); }
   char stTxt[8];                           // "-": nada saiu (o player fechou antes)
   if (status) snprintf(stTxt, sizeof stTxt, "%d", status); else snprintf(stTxt, sizeof stTxt, "-");
   if (seg >= 0)
@@ -681,12 +786,13 @@ static void playlist(Sessao *s, char *b, size_t n) {
   int k, alvo = (int)ceil(in->max_segment_s);
   size_t p = 0;
   if (alvo < 1) alvo = 1;
-  p += (size_t)snprintf(b + p, n - p, "#EXTM3U\n#EXT-X-VERSION:3\n#EXT-X-TARGETDURATION:%d\n#EXT-X-MEDIA-SEQUENCE:0\n"
-                        "#EXT-X-PLAYLIST-TYPE:VOD\n#EXT-X-INDEPENDENT-SEGMENTS\n", alvo);
+  p += (size_t)snprintf(b + p, n - p, "#EXTM3U\n#EXT-X-VERSION:%d\n#EXT-X-TARGETDURATION:%d\n#EXT-X-MEDIA-SEQUENCE:0\n"
+                        "#EXT-X-PLAYLIST-TYPE:VOD\n#EXT-X-INDEPENDENT-SEGMENTS\n", s->mp4 ? 7 : 3, alvo);
+  if (s->mp4) p += (size_t)snprintf(b + p, n - p, "#EXT-X-MAP:URI=\"init.mp4\"\n");
   for (k = 0; k < in->n_segments && p < n - 64; k++) {
     // Milissegundos inteiros: o LC_NUMERIC da TV nunca vira virgula aqui.
     long ms = lround(dts_remux_segment_duration(s->rx, k) * 1000.0);
-    p += (size_t)snprintf(b + p, n - p, "#EXTINF:%ld.%03ld,\nseg%d.ts\n", ms / 1000, ms % 1000, k);
+    p += (size_t)snprintf(b + p, n - p, "#EXTINF:%ld.%03ld,\nseg%d.%s\n", ms / 1000, ms % 1000, k, s->mp4 ? "m4s" : "ts");
   }
   snprintf(b + p, n - p, "#EXT-X-ENDLIST\n");
 }
@@ -772,7 +878,17 @@ static int atenderPedido(int sock, const Pedido *pd, int manter) {
       printf("[dts-tpk] #%u <- 404 segmento %d fora da playlist\n", nr, k);
       fflush(stdout);
       r = manter;
-    } else r = servirFluxo(sock, s, pd, nr, k, 0, "mpegts", "video/mp2t", manter);
+    } else r = servirFluxo(sock, s, pd, nr, k, 0, s->mp4 ? "mp4" : "mpegts", s->mp4 ? "video/mp4" : "video/mp2t", manter);
+  } else if (s->mp4 && !strcmp(resto, "init.mp4")) {
+    char cab[256];
+    snprintf(cab, sizeof cab, "HTTP/1.1 200 OK\r\nContent-Type: video/mp4\r\n"
+             "Content-Length: %zu\r\nCache-Control: no-cache\r\nConnection: %s\r\n\r\n",
+             s->initLen, manter ? "keep-alive" : "close");
+    int sent = enviarTudo(sock, cab, strlen(cab), &s->cancelar, NULL) &&
+               (pd->head || enviarTudo(sock, s->initMp4, s->initLen, &s->cancelar, NULL));
+    printf("[dts-tpk] #%u <- 200 init.mp4 (%zu B)\n", nr, s->initLen);
+    fflush(stdout);
+    r = sent && manter;
   } else if (!strcmp(resto, "prog.ts")) {
     const char *q = strstr(pd->query, "t=");
     double t = q ? atof(q + 2) : 0.0;
@@ -1051,7 +1167,8 @@ int dts_tpk_abrir(const char *url, const char *headers, int track, int stereo, i
   s->id = ++contador;
   gerarToken(s->token, 8);
   s->url = strdup(url); s->cabs = strdup(headers ? headers : "");
-  s->track = track; s->stereo = stereo; s->modo = modo;
+  s->track = track; s->stereo = stereo; s->modo = modo; s->servidoAte = -1;
+  s->mp4 = modo == DTSTPK_HLS && dts_tpk_teste_get(3) == 0;
   // Tizen 4/5: one generator, as stremio-origin/tizen runs one conversion at a
   // time. A request for another segment stops the running one and reuses its
   // reader (one source connection, one decoder), instead of a second seek
@@ -1079,12 +1196,12 @@ int dts_tpk_abrir(const char *url, const char *headers, int track, int stereo, i
   else
   printf("[dts-tpk] sessao %u: %s em 127.0.0.1, audio %d do arquivo, saida %s; player abre %s; segmentos de %.0f s\n",
          id, MODO_NOME[modo], track, stereo ? "AC3 2.0" : "AC3",
-         strstr(out, ".m3u8") ? "a playlist HLS" : "o fluxo progressivo", SEG_ALVO_S);
+         strstr(out, ".m3u8") ? "a playlist HLS" : "o fluxo progressivo", gradeAtual()->alvo);
   fflush(stdout);
   return 1;
 }
 
-int dts_tpk_prebuffer_ms(void) { return PREBUFFER_MS; }
+int dts_tpk_prebuffer_ms(void) { (void)PREBUFFER_MS; return PRE_MS[dts_tpk_teste_get(1)]; }
 
 int dts_tpk_url_em(double t, char *out, size_t n) {
   int ok = 0;
@@ -1121,6 +1238,25 @@ const char *dts_tpk_erro(void) {
   return b;
 }
 int dts_tpk_sem_indice(void) { LER_ATUAL(int, semIndice, 0) }
+double dts_tpk_servido_ate(void) { LER_ATUAL(double, servidoAte, -1.0) }
+int dts_tpk_janela(DtsTpkJanela *o) {
+  int tem = 0;
+  if (!o) return 0;
+  memset(o, 0, sizeof *o);
+  o->servidoAte = -1;
+  pthread_mutex_lock(&G);
+  if (atual) {
+    Sessao *s = atual;
+    pthread_mutex_lock(&s->m);
+    o->servidoAte = s->servidoAte; o->segs = s->jSegs; o->mb = s->jBytes / 1048576.0; o->midiaS = s->jMidia;
+    o->ocioMaxMs = s->jOcioMax; o->ocioMedMs = s->jOcioN ? s->jOcioSoma / s->jOcioN : 0;
+    s->jSegs = 0; s->jBytes = 0; s->jMidia = 0; s->jOcioMax = s->jOcioSoma = s->jOcioN = 0;
+    pthread_mutex_unlock(&s->m);
+    tem = 1;
+  }
+  pthread_mutex_unlock(&G);
+  return tem;
+}
 const char *dts_tpk_caminho(void) {
   static char b[40];
   b[0] = 0;

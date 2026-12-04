@@ -831,12 +831,52 @@ static void testeFaixa(int origem) {
   sleep(1);
 }
 
+#ifndef SEM_TESTE_SEG
+// The segment test's fMP4 (1-3-5 grid): EXT-X-MAP + .m4s in the playlist, an
+// init segment, media segments that join it, and a player reading the HLS.
+static void testeFmp4(int origem, const char *dir) {
+  int porta, n = 0;
+  char pref[64], c[700], nome[32], arq[32];
+  Resp r;
+  dts_tpk_teste_set(0, 1);
+  dts_tpk_teste_set(3, 0);
+  CONFERE(abrirHls(origem, "fx.mkv", 0, &porta, pref, sizeof pref), "fmp4: session opens");
+  snprintf(c, sizeof c, "%sv.m3u8", pref);
+  CONFERE(!pedir(porta, c, NULL, &r) && r.status == 200 && r.corpo && strstr((char *)r.corpo, "#EXT-X-VERSION:7\n") &&
+          strstr((char *)r.corpo, "#EXT-X-MAP:URI=\"init.mp4\"\n") && strstr((char *)r.corpo, "\nseg0.m4s\n") &&
+          !strstr((char *)r.corpo, ".ts\n"), "fmp4: media playlist with the init map and .m4s segments");
+  if (!r.status || !r.corpo || !salvar(dir, "v.m3u8", &r)) CONFERE(0, "fmp4: playlist saved");
+  for (char *q = r.corpo ? (char *)r.corpo : ""; (q = strstr(q, ".m4s\n")); q++) n++;
+  free(r.corpo);
+  CONFERE(n >= 7, "fmp4: %d segments for 30 s (landings at 0, 10, 20 s, cuts after each)", n);
+  CONFERE(salvarPedido(porta, pref, "init.mp4", dir, "init.mp4"), "fmp4: init.mp4 200");
+  for (int k = 0; k < n; k++) {
+    snprintf(nome, sizeof nome, "seg%d.m4s", k);
+    snprintf(arq, sizeof arq, "s%03d.m4s", k);
+    if (!salvarPedido(porta, pref, nome, dir, arq)) { CONFERE(0, "fmp4: %s 200", nome); break; }
+  }
+  // A player on the playlist (ffmpeg's HLS demuxer: the map, then every segment).
+  snprintf(c, sizeof c, "timeout 120 ffmpeg -v error -y -i 'http://127.0.0.1:%d%sv.m3u8' -map 0 -c copy '%s/play.mkv'", porta, pref, dir);
+  CONFERE(system(c) == 0, "fmp4: a player reads the HLS");
+  dts_tpk_fechar();
+  sleep(1);
+  dts_tpk_teste_set(0, 0);
+  dts_tpk_teste_set(3, 1);
+}
+#endif
+
 int main(int argc, char **argv) {
   if (argc == 5 && !strcmp(argv[1], "adiantar")) return adiantar(argv[2], argv[3], atof(argv[4])) ? 1 : 0;
   if (argc < 4) { fprintf(stderr, "usage: %s <origin port> <test> <dir>\n", argv[0]); return 2; }
   int origem = atoi(argv[1]);
   const char *t = argv[2];
   CONFERE(dts_tpk_disponivel(), "converter available in this build");
+#ifndef SEM_TESTE_SEG
+  // The segment test's cells (1-3-5 grid, fMP4) are not what these modes check:
+  // they run on the grid and container shipped before it (2 s, MPEG-TS).
+  dts_tpk_teste_set(0, 0);
+  dts_tpk_teste_set(3, 1);
+#endif
   if (!strcmp(t, "padrao")) testeHls(origem, argv[3]);
   else if (!strcmp(t, "cancelar")) testeCancelar(origem);
   else if (!strcmp(t, "fila")) testeFila(origem);
@@ -850,6 +890,9 @@ int main(int argc, char **argv) {
   else if (!strcmp(t, "mapa")) testeMapa(origem, argv[3]);
 #endif
   else if (!strcmp(t, "umapeca")) testeUmaPeca(origem, argv[3]);
+#ifndef SEM_TESTE_SEG
+  else if (!strcmp(t, "fmp4")) testeFmp4(origem, argv[3]);
+#endif
   else { fprintf(stderr, "unknown test %s\n", t); return 2; }
   printf("%s: %d failure(s)\n", t, falhas);
   return falhas ? 1 : 0;

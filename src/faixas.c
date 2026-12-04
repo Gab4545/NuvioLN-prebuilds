@@ -46,6 +46,7 @@
 #include "passo.h"
 #include "dts/doador_tpk.h"
 #include "dts/dts_hls_tpk.h"
+#include "dts/dts_hls_tpk.h"
 #ifdef NV_WEBOS
 #include "dts/doador_webos.h"
 #endif
@@ -1264,6 +1265,11 @@ enum { EST_FONTE = 1, EST_COR = 2, EST_RESTAURAR = 9, EST_COR_BORDA = 10,
        EST_ALVO,
        EST2_TAM, EST2_FONTE, EST2_COR, EST2_OPAC, EST2_FUNDO, EST2_POSICAO, EST2_LUGAR,
        EST2_BORDA, EST2_COR_BORDA, EST2_NEGRITO, EST2_ATRASO, EST2_RESTAURAR,
+       /* Segment test (owner 04/12/2026, debug build; English, this session
+        * only, from the next title opened): the Samsung converter's segment
+        * grid, the player's prebuffer and rebuffer, and fMP4 or MPEG-TS
+        * (dts_hls_tpk.c dts_tpk_teste_*). */
+       EST_SEG_GRADE, EST_SEG_PRE, EST_SEG_RE, EST_SEG_CONT,
        EST_TOTAL };
 static const char *const EST_ROT[EST_TOTAL] = {
   "Tamanho", "Fonte OpenSubtitles", "Cor", "Opacidade", "Fundo", "Posição", "Borda", "Atraso",
@@ -1274,7 +1280,8 @@ static const char *const EST_ROT[EST_TOTAL] = {
 #endif
   , "Editar",
   "Tamanho", "Fonte da legenda", "Cor", "Opacidade", "Fundo", "Posição", "Posição da segunda legenda",
-  "Borda", "Cor da borda", "Negrito", "Atraso", "Restaurar padrão"
+  "Borda", "Cor da borda", "Negrito", "Atraso", "Restaurar padrão",
+  "Segments (test)", "Prebuffer (test)", "Rebuffer (test)", "Container (test)"
 };
 /* The second subtitle's setting behind each EST2_ cell (ajustes.h AJ2_*); -1 for
  * Delay (legenda2's manual offset, like the selector's Delay row) and Restore. */
@@ -1309,6 +1316,15 @@ static int estFaixaAss(void) {
   return ehAss(f) || legenda_ass_ativa() || (assrender_ativo() && !assrender_texto_simples());
 }
 #endif
+/* The segment test cells, before Restore defaults (.tpk only). */
+static void estTeste(void) {
+#ifdef NV_TPK
+  estLinhas[estNLinhas++] = EST_SEG_GRADE;
+  estLinhas[estNLinhas++] = EST_SEG_PRE;
+  estLinhas[estNLinhas++] = EST_SEG_RE;
+  estLinhas[estNLinhas++] = EST_SEG_CONT;
+#endif
+}
 static void estMapa(void) {
   int i;
   estNLinhas = 0;
@@ -1333,19 +1349,23 @@ static void estMapa(void) {
 #ifdef NV_ANDROID
                                EST_QUADRO,   /* frame times exist only on Android (Media3) */
 #endif
-                               EST_LIBASS, EST_RESTAURAR };
+                               EST_LIBASS };
       int nL = (int)(sizeof L / sizeof L[0]);
       for (i = 0; i < nL; i++) estLinhas[estNLinhas++] = L[i];
+      estTeste();
+      estLinhas[estNLinhas++] = EST_RESTAURAR;
       return;
     }
     /* Restore defaults stays the last cell (owner 27/10), after libass. */
     for (i = 0; i <= EST_COR_BORDA; i++) if (i != EST_RESTAURAR) estLinhas[estNLinhas++] = i;
     estLinhas[estNLinhas++] = EST_LIBASS;
+    estTeste();
     estLinhas[estNLinhas++] = EST_RESTAURAR;
     return;
   }
 #endif
   for (i = 0; i <= EST_COR_BORDA; i++) estLinhas[estNLinhas++] = i;
+  estTeste();
 }
 static int nEst(void) { estMapa(); return estNLinhas; }
 static int estId(int pos) { estMapa(); return pos >= 0 && pos < estNLinhas ? estLinhas[pos] : -1; }
@@ -1438,6 +1458,12 @@ static void valorEstilo(int linha, char *dst, size_t tam) {
       break; }
 #endif
     case EST_ALVO: snprintf(dst, tam, "%s", i18n(estAlvo ? "Segunda legenda" : "Legenda principal")); break;
+#ifdef NV_TPK
+    case EST_SEG_GRADE: case EST_SEG_PRE: case EST_SEG_RE: case EST_SEG_CONT: {   /* test: English only */
+      int q = linha - EST_SEG_GRADE;
+      snprintf(dst, tam, "%s", dts_tpk_teste_nome(q, dts_tpk_teste_get(q)));
+      break; }
+#endif
     case EST2_ATRASO: {
       int a = legenda2_offset_manual();
       if (!a) snprintf(dst, tam, "0 s");
@@ -1456,6 +1482,14 @@ static void valorEstilo(int linha, char *dst, size_t tam) {
 static void ciclarEstilo(int linha) {
   VideoLegendaEstilo *e = player_leg_estilo();
   if (linha == EST_ALVO) { estAlvo = !estAlvo; estAlvoMexeu = 1; foco[FX_COL_ESTILO] = 0; return; }
+#ifdef NV_TPK
+  if (linha >= EST_SEG_GRADE && linha <= EST_SEG_CONT) {   /* next choice; from the next title opened */
+    int q = linha - EST_SEG_GRADE;
+    dts_tpk_teste_set(q, dts_tpk_teste_get(q) + 1);
+    foco[FX_COL_ESTILO] = estPos(linha);
+    return;
+  }
+#endif
   if (linha == EST2_RESTAURAR) {
     ajustes_leg2_restaurar();
     legenda2_definir_offset_manual(0);

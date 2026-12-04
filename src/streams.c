@@ -5,6 +5,7 @@
 #else
 #endif
 #include "mediaurl.h"
+#include "fontecab.h"
 #include "plrui.h"
 #include "ondever.h"
 #include "naovideo.h"
@@ -392,7 +393,13 @@ const Stream *stream_fonte_reproducao(const char *url, const char *cabecalhos) {
   if (selected) return selected; // normal selection is unchanged
   if (enabled && !strcmp(enabled, "0")) return NULL;
   if (!url || !url[0] || !contextoGuardado.url[0] || strcmp(url, contextoGuardado.url)) return NULL;
-  if (strcmp(cabecalhos ? cabecalhos : "", contextoGuardado.cabecalhos)) return NULL;
+  if (strcmp(cabecalhos ? cabecalhos : "", contextoGuardado.cabecalhos)) {
+    // The player got the saved headers plus NuvioTV's default User-Agent
+    // (fontecab.h, app.c fonteVODRota): still the same saved source.
+    char comUa[FONTECAB_MAX];
+    fontecab_player(url, contextoGuardado.cabecalhos, 0, comUa, sizeof comUa);
+    if (strcmp(cabecalhos ? cabecalhos : "", comUa)) return NULL;
+  }
   return &contextoGuardado;
 }
 

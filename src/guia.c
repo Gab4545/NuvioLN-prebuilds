@@ -372,7 +372,10 @@ static atomic_int pendPronto;   // release no fio de carga, acquire no desenho
 static char focoPend[80];
 
 // Catalogos de canal descobertos na home (tipo "channel"/"tv").
-typedef struct { char base[NV_ADDON_URL_MAX], tipo[16], id[96], nome[96]; } GFonte;
+// skip: o manifesto declara `skip` neste catalogo; so entao se pagina (como o
+// Stremio e o app oficial). Sem isso, pedir skip=100 a um addon que o ignora
+// gasta um GET (as vezes de 15 s) para receber a mesma pagina.
+typedef struct { char base[NV_ADDON_URL_MAX], tipo[16], id[96], nome[96]; unsigned char skip; } GFonte;
 static GFonte fontes[G_MAX_FONTE]; static int nFontes, fontesOk;
 static GFonte sFontes[G_MAX_FONTE]; static int sNFontes;
 
@@ -1275,7 +1278,12 @@ static void sondaManifestos(void) {
         if (sb) sb->canal = nc > 0;
         if (!ativo) continue;
         for (k = 0; k < nc && sNFontes < G_MAX_FONTE; k++) {
-          int ja = fonteJa(base, cc[k].id);
+          int ja;
+          // Catalogo que EXIGE `search` (ex.: TwitchIO "twitch-find") nao tem
+          // termo aqui: responde vazio e virava fonte "0 conteudo". A home ja
+          // os ignora (exigeBusca em descoberta.c); o guia nao lia o campo.
+          if (cc[k].exigeBusca) continue;
+          ja = fonteJa(base, cc[k].id);
           if (ja < 0) {
             ja = sNFontes++;
             snprintf(sFontes[ja].base, sizeof sFontes[ja].base, "%s", base);
@@ -1284,6 +1292,7 @@ static void sondaManifestos(void) {
             sFontes[ja].nome[0] = 0;
           }
           if (cc[k].nome[0]) snprintf(sFontes[ja].nome, sizeof sFontes[ja].nome, "%s", cc[k].nome);
+          sFontes[ja].skip = cc[k].aceitaSkip;
         }
         continue;
       } }
@@ -1328,7 +1337,7 @@ static void sondaManifestos(void) {
       js_texto(p, f, "id", id, sizeof id);
       js_texto(p, f, "name", nome, sizeof nome);
       if (ehCanal(tipo)) temCanal = 1;
-      if (ehCanal(tipo) && id[0]) {
+      if (ehCanal(tipo) && id[0] && !js_catalogo_exige_busca(p, f)) {
         ja = fonteJa(base, id);
         if (ja < 0) {
           ja = sNFontes++;
@@ -1340,6 +1349,7 @@ static void sondaManifestos(void) {
         // O nome do manifesto e o limpo; o titulo da fileira carrega sufixo
         // de tipo. Quando os dois existem, fica o do manifesto.
         if (nome[0]) snprintf(sFontes[ja].nome, sizeof sFontes[ja].nome, "%s", nome);
+        sFontes[ja].skip = (unsigned char)js_catalogo_aceita_skip(p, f);
       }
       p = js_prox(f);
     }
@@ -1369,7 +1379,18 @@ static int lerPagina(const GFonte *f, int fl, int skip, int *novos) {
   // Pedido cortado nao sai (addonurl.h); o log leva o nome do catalogo.
   if (!nv_addon_pedido_coube(f->nome, w, sizeof url)) return 0;
   if (!cargaAtual() || !cargaBaseLigada(f->base)) return 0;
-  corpo = cargaBaixar(url);
+  { struct timespec t0, t1;
+    clock_gettime(CLOCK_MONOTONIC, &t0);
+    corpo = cargaBaixar(url);
+    // Falha RAPIDA na pagina 1 (reset, 5xx, DNS) e quase sempre passageira:
+    // uma segunda tentativa evita marcar a fonte como "0 conteudo". Falha
+    // LENTA (timeout) nao repete — dobraria a espera de quem ja esperou.
+    clock_gettime(CLOCK_MONOTONIC, &t1);
+    if (!corpo && skip == 0 && cargaAtual() && (t1.tv_sec - t0.tv_sec) < 6) {
+      struct timespec pausa = { 0, 600 * 1000 * 1000 };
+      nanosleep(&pausa, NULL);
+      if (cargaAtual()) corpo = cargaBaixar(url);
+    } }
   if (!corpo || !cargaAtual()) { free(corpo); return 0; }
   unsigned long pagina = ltv_hash(corpo);
   if (skip > 0 && pagina == ultimaPagina) { free(corpo); return 0; }
@@ -1447,13 +1468,16 @@ static int sCotaCompleta(void) {
   return 0;
 }
 static int carregarCatalogo(const GFonte *f, int fl) {
-  int ok = 0;
-  for (int skip = 0; cargaAtual() && !sCotaCompleta(); skip += G_PAGINA) {
+  int ok = 0, skip = 0;
+  for (int pag = 0; pag < 300 && cargaAtual() && !sCotaCompleta(); pag++) {
     int novos = 0, n = lerPagina(f, fl, skip, &novos);
     if (n <= 0) break;
     ok = 1;
     sLtvF[fl].respondeu = 1;
-    if (n < G_PAGINA) break;
+    // So pagina quem declara `skip`, e avanca pelo que a pagina TROUXE (nao
+    // por 100 fixo): addon com paginas de 20 ou 50 antes parava na primeira.
+    if (!f->skip) break;
+    skip += n;
   }
   if (sNCanais >= G_CANDIDATOS_MAX || sPendentes >= G_MAX_PENDENTES || sCotaCompleta())
     sLtvF[fl].cortada = 1;

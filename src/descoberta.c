@@ -2259,59 +2259,9 @@ static int maniIdentidadePendente(const char *url, unsigned versao, NvPerfilSess
 //
 // Percorre os objetos de `extra` na faixa deste catalogo. `extraSupported` (o
 // formato antigo) e uma lista de STRINGS, sem obrigatoriedade nenhuma.
-static int exigeBusca(const char *p, const char *f) {
-  const char *ex = strstr(p, "\"extra\"");
-  const char *o;
-  char required[512] = "";
-  js_bruto(p, f, "extraRequired", required, sizeof required);
-  if (strstr(required, "\"search\"") || strstr(required, "\"calendarVideosIds\"") ||
-      strstr(required, "\"lastVideosIds\"")) return 1;
-  if (!ex || ex >= f) return 0;
-  o = strchr(ex, '[');
-  if (!o || o >= f) return 0;
-  for (o = strchr(o, '{'); o && o < f; o = strchr(o + 1, '{')) {
-    const char *fo = strchr(o, '}');
-    const char *req, *nome;
-    if (!fo || fo > f) break;
-    req = strstr(o, "\"isRequired\"");
-    if (req && req < fo) {
-      // Aceita `true` e `"true"`: ha manifesto que escreve o booleano como
-      // texto, e recusar so o primeiro deixaria o defeito de pe para ele.
-      const char *v = req + 12;
-      while (*v && (*v == ':' || *v == ' ' || *v == '"')) v++;
-      if (!strncmp(v, "true", 4)) {
-        // O `name` DESTE extra, e nao qualquer "search" na faixa: um catalogo
-        // com `genre` obrigatorio e `search` opcional continua sendo fileira.
-        nome = strstr(o, "\"name\"");
-        if (nome && nome < fo) {
-          const char *w = nome + 6;
-          while (*w && (*w == ':' || *w == ' ' || *w == '"')) w++;
-          if (!strncmp(w, "search", 6)) return 1;
-          // Cinemeta "Calendar videos"/"Last videos": exigem a lista de series
-          // da biblioteca da pessoa, que a home nao manda. Sem ela voltam vazios.
-          if (!strncmp(w, "calendarVideosIds", 17) || !strncmp(w, "lastVideosIds", 13)) return 1;
-        }
-      }
-    }
-  }
-  return 0;
-}
+static int exigeBusca(const char *p, const char *f) { return js_catalogo_exige_busca(p, f); }
 
-static int aceitaSkip(const char *p, const char *f) {
-  const char *ex = js_array(p, f, "extra");
-  for (; ex && ex < f; ex = js_prox(js_fim(ex))) {
-    char nome[32] = "";
-    if (*ex == '{') js_texto_raiz_em(ex, js_fim(ex), "name", nome, sizeof nome);
-    else js_cadeia(ex, nome, sizeof nome);
-    if (!strcmp(nome, "skip")) return 1;
-  }
-  ex = js_array(p, f, "extraSupported");
-  for (; ex && ex < f; ex = js_prox(js_fim(ex))) {
-    char nome[32] = "";
-    if (*ex == '"' && js_cadeia(ex, nome, sizeof nome) && !strcmp(nome, "skip")) return 1;
-  }
-  return 0;
-}
+static int aceitaSkip(const char *p, const char *f) { return js_catalogo_aceita_skip(p, f); }
 
 // NOMES DOS CATALOGOS DECLARADOS, por (base, tipo, id) — issue #76. A colecao
 // da conta pode vir SEM o titulo da fonte (o export do Xperience manda so

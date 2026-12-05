@@ -378,8 +378,12 @@ void addons_manifesto_lido_base(int i, const char *base, const char *destino,
 // como a maior parte da espera para o guia abrir. Devolve quantos copiou para
 // `saida`; -1 quando o manifesto deste addon ainda nao foi lido (ai o guia
 // baixa ele mesmo, como antes).
-typedef struct { char tipo[16], id[96], nome[96]; } AddCatCanal;
-#define ADD_CANAL_MAX 4
+// exigeBusca: catalogo com `search` obrigatorio (nao e fonte de guia).
+// aceitaSkip: o manifesto declara `skip` (so entao o guia pagina).
+typedef struct { char tipo[16], id[96], nome[96]; unsigned char exigeBusca, aceitaSkip; } AddCatCanal;
+// 12 e nao 4: addon de canais com um catalogo por pais/categoria perdia os
+// demais em silencio.
+#define ADD_CANAL_MAX 12
 int addons_catalogos_canal(int i, AddCatCanal *saida, int max);
 
 // POR QUE A ULTIMA BUSCA NAO TROUXE FONTE, em frase curta ja traduzida

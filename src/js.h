@@ -104,4 +104,9 @@ int js_texto_raiz_em(const char *ini, const char *fim, const char *chave,
 // Pointer to the start of a member value at the object's root.
 const char *js_valor_raiz_em(const char *ini, const char *fim, const char *chave);
 
+// Catalogo de manifesto (p..f = objeto em catalogs[]): exige `search` (que home e
+// guia nao tem)? / declara `skip` em extra ou extraSupported (so entao se pagina)?
+int js_catalogo_exige_busca(const char *p, const char *f);
+int js_catalogo_aceita_skip(const char *p, const char *f);
+
 #endif

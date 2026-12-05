@@ -373,3 +373,61 @@ const char *js_valor_raiz_em(const char *ini, const char *fim, const char *chave
   }
   return NULL;
 }
+
+// --- catalogo de manifesto Stremio: extras obrigatorios e skip ---------------
+// (movidos de descoberta.c: o Guia de TV (guia.c) e addons.c usam o mesmo
+// criterio, e addons.c nao pode depender de descoberta.c nos testes.)
+// p..f = objeto do catalogo em catalogs[].
+int js_catalogo_exige_busca(const char *p, const char *f) {
+  const char *ex = strstr(p, "\"extra\"");
+  const char *o;
+  char required[512] = "";
+  js_bruto(p, f, "extraRequired", required, sizeof required);
+  if (strstr(required, "\"search\"") || strstr(required, "\"calendarVideosIds\"") ||
+      strstr(required, "\"lastVideosIds\"")) return 1;
+  if (!ex || ex >= f) return 0;
+  o = strchr(ex, '[');
+  if (!o || o >= f) return 0;
+  for (o = strchr(o, '{'); o && o < f; o = strchr(o + 1, '{')) {
+    const char *fo = strchr(o, '}');
+    const char *req, *nome;
+    if (!fo || fo > f) break;
+    req = strstr(o, "\"isRequired\"");
+    if (req && req < fo) {
+      // Aceita `true` e `"true"`: ha manifesto que escreve o booleano como
+      // texto, e recusar so o primeiro deixaria o defeito de pe para ele.
+      const char *v = req + 12;
+      while (*v && (*v == ':' || *v == ' ' || *v == '"')) v++;
+      if (!strncmp(v, "true", 4)) {
+        // O `name` DESTE extra, e nao qualquer "search" na faixa: um catalogo
+        // com `genre` obrigatorio e `search` opcional continua sendo fileira.
+        nome = strstr(o, "\"name\"");
+        if (nome && nome < fo) {
+          const char *w = nome + 6;
+          while (*w && (*w == ':' || *w == ' ' || *w == '"')) w++;
+          if (!strncmp(w, "search", 6)) return 1;
+          // Cinemeta "Calendar videos"/"Last videos": exigem a lista de series
+          // da biblioteca da pessoa, que a home nao manda. Sem ela voltam vazios.
+          if (!strncmp(w, "calendarVideosIds", 17) || !strncmp(w, "lastVideosIds", 13)) return 1;
+        }
+      }
+    }
+  }
+  return 0;
+}
+
+int js_catalogo_aceita_skip(const char *p, const char *f) {
+  const char *ex = js_array(p, f, "extra");
+  for (; ex && ex < f; ex = js_prox(js_fim(ex))) {
+    char nome[32] = "";
+    if (*ex == '{') js_texto_raiz_em(ex, js_fim(ex), "name", nome, sizeof nome);
+    else js_cadeia(ex, nome, sizeof nome);
+    if (!strcmp(nome, "skip")) return 1;
+  }
+  ex = js_array(p, f, "extraSupported");
+  for (; ex && ex < f; ex = js_prox(js_fim(ex))) {
+    char nome[32] = "";
+    if (*ex == '"' && js_cadeia(ex, nome, sizeof nome) && !strcmp(nome, "skip")) return 1;
+  }
+  return 0;
+}

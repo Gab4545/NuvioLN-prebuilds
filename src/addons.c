@@ -2192,6 +2192,8 @@ static void capacidadesDoManifesto(int i, const char *corpo) {
       js_texto(p, f, "type", c.tipo, sizeof c.tipo);
       js_texto(p, f, "id",   c.id,   sizeof c.id);
       js_texto_raiz_em(p, f, "name", c.nome, sizeof c.nome);
+      c.exigeBusca = (unsigned char)js_catalogo_exige_busca(p, f);
+      c.aceitaSkip = (unsigned char)js_catalogo_aceita_skip(p, f);
       if (!addon[i].tipoCatalogo[0] && c.tipo[0] &&
           strcasecmp(c.tipo, "movie") && strcasecmp(c.tipo, "series"))
         snprintf(addon[i].tipoCatalogo, sizeof addon[i].tipoCatalogo, "%s", c.tipo);

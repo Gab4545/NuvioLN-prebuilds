@@ -37,11 +37,16 @@ FULL=$(git -C "$W/mpv" rev-parse HEAD)
 ctr_run --rm --platform linux/arm64 -e JOBS="${NV_JOBS:-4}" -v "$W":/w nuvio-webos-sdk sh -c '
   set -e
   # meson >= 1.3 (bookworm has 1.0), cmake and git for the dependency builds.
+  # The buildroot SDK bin dir is on PATH before /usr/bin and carries host tools
+  # linked to libssl.so.1.1 (its cmake failed to start): take cmake from pip and
+  # git from Debian, both through /usr/local/bin, which comes first.
   apt-get update -qq >/dev/null
-  apt-get install -y -qq cmake git python3-pip >/dev/null
-  pip3 install -q --break-system-packages "meson>=1.3,<2" >/dev/null
+  apt-get install -y -qq git python3-pip >/dev/null
+  pip3 install -q --break-system-packages "meson>=1.3,<2" "cmake>=3.20,<4" >/dev/null
+  ln -sf /usr/bin/git /usr/local/bin/git
   export PATH=/usr/local/bin:$PATH
-  meson --version
+  for t in meson cmake git ninja pkg-config; do echo "$t: $(command -v $t)"; done
+  meson --version; cmake --version | head -1; git --version
   TIZEN_CROSS_SDK=/opt/arm-webos-linux-gnueabi_sdk-buildroot \
   TIZEN_CROSS_PREFIX=arm-webos-linux-gnueabi- \
   WORK=/w/build bash /w/mpv/ci/tizen/build.sh > /w/build.log 2>&1 || { tail -80 /w/build.log; exit 1; }

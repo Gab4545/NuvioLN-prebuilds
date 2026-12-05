@@ -687,16 +687,28 @@ static void pxHlsCenc(PxConexao *c, const char *urlLista, char *cabs, size_t nca
       fflush(stdout);
       if (!ct) break;
     }
-    for (t = 0; t < 1 + temAudio && pxViva(c); t++) {
-      PxLista *l = lista[t];
-      for (int i = 0; i < l->n && pxViva(c); i++) {
-        long long seq = l->ids ? l->segId[i] : (long long)l->seq0 + i;
+    // Um segmento novo de cada trilha por vez (video, depois audio), e nao
+    // todo o video primeiro: com segmentos de 6 s a primeira rodada (3 de
+    // cada) passava da janela de 10 s do mux mpegts e o TS levava o video ate
+    // 8 s a frente do audio dele.
+    int pos[2] = { 0, 0 }, pendente = 1;
+    while (pendente && pxViva(c)) {
+      pendente = 0;
+      for (t = 0; t < 1 + temAudio && pxViva(c); t++) {
+        PxLista *l = lista[t];
+        long long seq = 0;
+        int i;
         long n = 0;
         RedeMedida md;
         unsigned char *b;
-        int r, m = l->segMapa[i];
+        int r, m;
         unsigned long ms0;
-        if (seq <= ultimo[t]) continue;
+        while (pos[t] < l->n && (l->ids ? l->segId[pos[t]] : (long long)l->seq0 + pos[t]) <= ultimo[t]) pos[t]++;
+        if (pos[t] >= l->n) continue;
+        i = pos[t]++;
+        pendente = 1;
+        seq = l->ids ? l->segId[i] : (long long)l->seq0 + i;
+        m = l->segMapa[i];
         ultimo[t] = seq;
         // Init novo (EXT-X-MAP mudou: troca de periodo no DASH de origem).
         if (m >= 0 && strcmp(mapa[t], l->mapa[m])) {

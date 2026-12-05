@@ -3,6 +3,7 @@
 #include "badges.h"
 #include "js.h"
 #include "cachemarca.h"
+#include "clearkey.h"
 #include <ctype.h>
 #include <stdio.h>
 #include <stdatomic.h>
@@ -900,6 +901,69 @@ static int token(const char *s, const char *t) {
   return 0;
 }
 
+// CHAVES CLEARKEY DO ADDON: behaviorHints.clearKeys (CNC Verse, 05/12), o
+// campo que o NuvioTV le (Stream.kt toStreamClearKeys). Tres formas: objeto
+// {"kid":"chave"}, lista [{"kid":..,"k":..}] ou texto "kid:chave,kid:chave".
+// Sai "kid:chave,..." como o addon escreveu cada lado (hex, UUID ou base64);
+// quem valida e clearkey.c. So os caracteres dessas formas sao copiados.
+static const char *ckTexto(const char *p, const char *fim, char *d, unsigned tam) {
+  unsigned u = 0;
+  if (p >= fim || *p != '"') return NULL;
+  for (p++; p < fim && *p != '"'; p++) {
+    char c = *p;
+    if (c == '\\') { if (p + 1 >= fim || p[1] != '/') return NULL; c = *++p; }
+    if (u + 1 >= tam) return NULL;
+    d[u++] = c;
+  }
+  if (p >= fim) return NULL;
+  d[u] = 0;
+  return p + 1;
+}
+static void ckPar(char *dst, unsigned tam, unsigned *u, const char *kid, const char *k) {
+  const char *t[2] = { kid, k };
+  int n;
+  for (int i = 0; i < 2; i++) {
+    if (!*t[i]) return;
+    for (const char *c = t[i]; *c; c++)
+      if (!isalnum((unsigned char)*c) && !strchr("-_+/=", *c)) return;
+  }
+  n = snprintf(dst + *u, tam - *u, "%s%s:%s", *u ? "," : "", kid, k);
+  if (n < 0 || *u + (unsigned)n >= tam) { dst[*u] = 0; return; }
+  *u += (unsigned)n;
+}
+static void lerClearKeys(const char *bh, const char *fim, char *dst, unsigned tam) {
+  const char *v = valorRaiz(bh, fim, "clearKeys"), *f, *p;
+  char a[80], b[80];
+  unsigned u = 0;
+  dst[0] = 0;
+  if (!v) return;
+  f = *v == '"' ? fim : js_fim(v);   // js_fim so mede objeto e lista
+  if (!f || f > fim) return;
+  if (*v == '"') {
+    char t[720];
+    if (!ckTexto(v, f, t, sizeof t)) return;
+    for (p = t; *p && u + 1 < tam; p++)
+      if (isalnum((unsigned char)*p) || strchr("-_+/=:,; ", *p)) dst[u++] = *p;
+    dst[u] = 0;
+  } else if (*v == '{') {
+    for (p = v + 1; p < f;) {
+      while (p < f && *p != '"' && *p != '}') p++;
+      if (p >= f || *p != '"' || !(p = ckTexto(p, f, a, sizeof a))) return;
+      while (p < f && (isspace((unsigned char)*p) || *p == ':')) p++;
+      if (!(p = ckTexto(p, f, b, sizeof b))) return;
+      ckPar(dst, tam, &u, a, b);
+    }
+  } else if (*v == '[') {
+    for (p = v + 1; p < f;) {
+      const char *e;
+      while (p < f && *p != '{' && *p != ']') p++;
+      if (p >= f || *p != '{' || !(e = js_fim(p)) || e > f) return;
+      if (textoRaiz(p, e, "kid", a, sizeof a) && textoRaiz(p, e, "k", b, sizeof b)) ckPar(dst, tam, &u, a, b);
+      p = e;
+    }
+  }
+}
+
 // CABECALHOS EXIGIDOS PELO ADDON: behaviorHints.proxyHeaders.request.
 //
 // MEDIDO em 17/09 contra o addon de um relato: o CDN devolve 403 sem
@@ -1268,6 +1332,11 @@ int stream_extrair(const char *json, const char *provedor, Stream **saida) {
           js_texto_raiz_em(bh, fim, "bingeGroup", s.bingeGroup, sizeof s.bingeGroup);
           js_texto_raiz_em(bh, fim, "videoHash", s.videoHash, sizeof s.videoHash);
           lerProxyHeaders(bh, fim, s.cabecalhos, sizeof s.cabecalhos);
+          // As chaves ficam na memoria, pela URL da fonte (clearkey.h):
+          // nunca na URL, nos cabecalhos ou no log.
+          { char ck[720];
+            lerClearKeys(bh, js_fim(bh), ck, sizeof ck);
+            if (ck[0] && s.url[0]) clearkey_registrar(s.url, ck); }
         } }
       // Preserve both sibling fields, as official Nuvio does. Title often
       // carries the provider/release while description carries size/language.

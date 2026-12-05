@@ -1702,6 +1702,8 @@ object NvPlayer {
                 // nao empilhar outra rodada invisivel do Loader antes da
                 // maquina de reconexao 3/10/25 s do nucleo.
                 .setLoadErrorHandlingPolicy(PoliticaErroParalelo())
+                // CNC Verse ClearKey: keys from the URL's clearkey= (none: DRM_UNSUPPORTED as before).
+                .setDrmSessionManagerProvider(ChaveClara.provedor)
                 .setDataSourceFactory(if (limited) DefaultDataSource.Factory(act, r.origem) else LivePlaylistDataSource.Factory(
                     DefaultDataSource.Factory(act, r.origem),
                     DefaultHttpDataSource.Factory().setAllowCrossProtocolRedirects(true)

@@ -33,6 +33,8 @@ const char *proxyts_resolver(const char *url, char *buf, size_t n) {
 #include "livetv_regras.h"
 #include "fontecab.h"
 #include "aes128.h"
+#include "cenc_ts.h"
+#include "clearkey.h"
 // Keep the network proxy independent of SDL headers.
 extern int ajustes_livetv_resolucao(void);
 #include <arpa/inet.h>
@@ -90,6 +92,15 @@ typedef struct {
   char chave[4][1024];
   signed char segChave[PX_SEG_MAX];
   unsigned char segIv[PX_SEG_MAX][16], segTemIv[PX_SEG_MAX];
+  // fMP4 (CNC Verse ClearKey, 05/12): mapa[segMapa[i]] e o init (EXT-X-MAP)
+  // do segmento i. `audio`: a trilha de audio a parte (EXT-X-MEDIA) da
+  // variante escolhida, vazia quando o audio vem junto do video.
+  int nMapas;
+  char mapa[4][1024];
+  signed char segMapa[PX_SEG_MAX];
+  char audio[1024], grupoAudio[64];
+  // Para o log: a primeira EXT-X-KEY cifrada (METHOD, KEYFORMAT, esquema da URI).
+  char chaveMetodo[24], chaveFormato[64], chaveEsquema[12];
 } PxLista;
 
 // "Nome: valor" por linha -> vetor terminado em NULL para rede.h (ate 7).
@@ -154,8 +165,10 @@ static int pxLer(const char *texto, const char *base, PxLista *l) {
   int proximaEhVariante = 0, altura = 0, melhorAltura = -1;
   int alvo = nv_res_opcao_altura(ajustes_livetv_resolucao()), melhorDif = 1 << 30;
   long banda = 0, melhorBanda = -1;
-  int chaveAtual = -1, temIv = 0;
+  int chaveAtual = -1, temIv = 0, mapaAtual = -1, nAudios = 0;
   unsigned char iv[16] = {0};
+  char grupoPendente[64] = "";
+  struct { char grupo[64], uri[1024]; int padrao; } audios[6];
   memset(l, 0, sizeof *l);
   l->alvo = 6;
   if (!texto || strncmp(texto, "#EXTM3U", 7)) return 0;
@@ -170,6 +183,16 @@ static int pxLer(const char *texto, const char *base, PxLista *l) {
       char metodo[24] = "", uri[1024] = "", ivTxt[48] = "";
       pxAtributo(linha + 11, "METHOD", metodo, sizeof metodo);
       chaveAtual = -1; temIv = 0;
+      if (strcmp(metodo, "NONE") && !l->chaveMetodo[0]) {
+        char u[1024] = "";
+        snprintf(l->chaveMetodo, sizeof l->chaveMetodo, "%s", metodo[0] ? metodo : "?");
+        pxAtributo(linha + 11, "KEYFORMAT", l->chaveFormato, sizeof l->chaveFormato);
+        if (pxAtributo(linha + 11, "URI", u, sizeof u)) {
+          size_t k = strcspn(u, ":/");
+          snprintf(l->chaveEsquema, sizeof l->chaveEsquema, "%.*s", u[k] == ':' && k < 11 ? (int)k : 3,
+                   u[k] == ':' && k < 11 ? u : "rel");
+        }
+      }
       if (!strcmp(metodo, "NONE")) {}
       else if (!strcmp(metodo, "AES-128") && pxAtributo(linha + 11, "URI", uri, sizeof uri) && uri[0] &&
                strncmp(uri, "skd:", 4) && strncmp(uri, "data:", 5)) {
@@ -183,10 +206,32 @@ static int pxLer(const char *texto, const char *base, PxLista *l) {
         if (pxAtributo(linha + 11, "IV", ivTxt, sizeof ivTxt)) temIv = pxHex16(ivTxt, iv);
       } else l->cifrado = 1;   // SAMPLE-AES e outros: o proxy nao decifra
     }
-    else if (!strncmp(linha, "#EXT-X-MAP:", 11)) l->fmp4 = 1;
+    else if (!strncmp(linha, "#EXT-X-MAP:", 11)) {
+      char uri[1024] = "", abs[1024];
+      int k;
+      l->fmp4 = 1;
+      if (pxAtributo(linha + 11, "URI", uri, sizeof uri) && uri[0]) {
+        pxJuntar(base, uri, abs, sizeof abs);
+        for (k = 0; k < l->nMapas && strcmp(l->mapa[k], abs); k++) {}
+        if (k == l->nMapas && k < 4) snprintf(l->mapa[l->nMapas++], sizeof l->mapa[0], "%s", abs);
+        mapaAtual = k < 4 ? k : -1;
+      }
+    }
+    else if (!strncmp(linha, "#EXT-X-MEDIA:", 13)) {
+      char tipo[16] = "", uri[1024] = "", sim[8] = "";
+      pxAtributo(linha + 13, "TYPE", tipo, sizeof tipo);
+      if (!strcmp(tipo, "AUDIO") && pxAtributo(linha + 13, "URI", uri, sizeof uri) && uri[0] && nAudios < 6) {
+        pxAtributo(linha + 13, "GROUP-ID", audios[nAudios].grupo, sizeof audios[0].grupo);
+        audios[nAudios].padrao = pxAtributo(linha + 13, "DEFAULT", sim, sizeof sim) && !strcmp(sim, "YES");
+        pxJuntar(base, uri, audios[nAudios].uri, sizeof audios[0].uri);
+        nAudios++;
+      }
+    }
     else if (!strncmp(linha, "#EXT-X-STREAM-INF", 17)) {
       const char *r = strstr(linha, "RESOLUTION="), *b = strstr(linha, "BANDWIDTH=");
       int largura;
+      grupoPendente[0] = 0;
+      pxAtributo(linha + 18, "AUDIO", grupoPendente, sizeof grupoPendente);
       altura = 0; banda = b ? atol(b + 10) : 0;
       if (r) sscanf(r + 11, "%dx%d", &largura, &altura);
       proximaEhVariante = 1;
@@ -198,6 +243,7 @@ static int pxLer(const char *texto, const char *base, PxLista *l) {
             altura > melhorAltura || (altura == melhorAltura && banda > melhorBanda))) {
           melhorAltura = altura; melhorBanda = banda; melhorDif = dif;
           l->mestre = 1; pxJuntar(base, linha, l->uri[0], sizeof l->uri[0]); l->n = 1;
+          snprintf(l->grupoAudio, sizeof l->grupoAudio, "%s", grupoPendente);
         }
         proximaEhVariante = 0;
       } else if (!l->mestre && l->n < PX_SEG_MAX) {
@@ -205,6 +251,7 @@ static int pxLer(const char *texto, const char *base, PxLista *l) {
         l->segChave[l->n] = (signed char)chaveAtual;
         l->segTemIv[l->n] = (unsigned char)temIv;
         memcpy(l->segIv[l->n], iv, 16);
+        l->segMapa[l->n] = (signed char)mapaAtual;
         l->n++;
       }
     }
@@ -213,6 +260,15 @@ static int pxLer(const char *texto, const char *base, PxLista *l) {
   }
   if (l->alvo < 1) l->alvo = 1;
   if (l->alvo > 15) l->alvo = 15;
+  // Audio a parte da variante: o DEFAULT=YES do grupo dela, senao o primeiro
+  // do grupo. Variante sem AUDIO= traz o audio junto (nada aqui).
+  if (l->mestre && l->grupoAudio[0]) {
+    int escolhido = -1;
+    for (int i = 0; i < nAudios; i++)
+      if (!strcmp(audios[i].grupo, l->grupoAudio) && (escolhido < 0 || (audios[i].padrao && !audios[escolhido].padrao)))
+        escolhido = i;
+    if (escolhido >= 0) snprintf(l->audio, sizeof l->audio, "%s", audios[escolhido].uri);
+  }
   return l->n > 0;
 }
 
@@ -294,6 +350,7 @@ struct PxFluxo {
   time_t semLeitorDesde;
   char lista[4096];
   char cabs[FONTECAB_MAX];          // os do addon, para playlist e segmentos
+  ClearKeys ck;                     // clearkey= da fonte (CNC Verse, 05/12)
   PxConexao produtor;
 };
 static PxFluxo *fluxoAtual;
@@ -375,9 +432,12 @@ static char *pxBaixarCab(const char *url, int segundos, char *cabs, size_t ncabs
 // controle, que os aceita mas nao diz o endereco final: a base dos segmentos
 // e o endereco pedido. O redirecionamento da FONTE ja foi resolvido uma vez em
 // pxAtender (rede_url_final_cab), e e esse endereco que chega aqui.
-static int pxPlaylist(const char *url, char *cabs, size_t ncabs, PxLista *l, char *final, size_t nf) {
+// `audio` (opcional) recebe a trilha de audio a parte que a master indicou.
+static int pxPlaylist(const char *url, char *cabs, size_t ncabs, PxLista *l, char *final, size_t nf,
+                      char *audio, size_t na) {
   char atual[NV_MEDIA_URL_MAX];
   int volta;
+  if (audio && na) audio[0] = 0;
   snprintf(atual, sizeof atual, "%s", url);
   for (volta = 0; volta < 3; volta++) {
     long n = 0;
@@ -396,6 +456,7 @@ static int pxPlaylist(const char *url, char *cabs, size_t ncabs, PxLista *l, cha
     if (!pxLer(b, atual, l)) { free(b); return 0; }
     free(b);
     if (!l->mestre) { snprintf(final, nf, "%s", atual); return 1; }
+    if (audio && na && l->audio[0] && !audio[0]) snprintf(audio, na, "%s", l->audio);
     snprintf(atual, sizeof atual, "%s", l->uri[0]);
   }
   return 0;
@@ -478,11 +539,205 @@ static const unsigned char *pxChave(PxConexao *c, const char *uri, char *cabs, s
   return cache[(*nCache)++].k;
 }
 
-static void pxHls(PxConexao *c, const char *urlLista, const char *cabsAddon) {
+// --- ClearKey (CNC Verse JioTV+, 05/12) ------------------------------------
+// O conversor do addon entrega HLS fMP4 ainda cifrado (CENC) e as chaves vem
+// na URL da fonte (clearkey=). O player da Samsung/LG nao recebe ClearKey e
+// o Tizen 4-5.5 recusa fMP4 (PR 29): cada segmento vai com o seu init ao
+// demuxer mov do FFmpeg com a chave (cenc_ts.c) e sai como TS continuo, video
+// e audio (trilha a parte) intercalados, pelo mesmo fluxo de sempre.
+typedef struct { PxConexao *c; PxTabelas tab; long bytes; } PxSaidaCenc;
+
+static int pxSaidaCenc(void *u, const unsigned char *b, size_t n) {
+  PxSaidaCenc *s = u;
+  pxColher(b, (long)n, &s->tab);
+  if (s->tab.temPat && s->tab.temPmt) {
+    pthread_mutex_lock(&s->c->fluxo->trava);
+    s->c->fluxo->tabelas = s->tab;
+    pthread_mutex_unlock(&s->c->fluxo->trava);
+  }
+  if (!pxEntregar(s->c, b, n)) return 0;
+  s->bytes += (long)n;
+  return 1;
+}
+
+static unsigned char *pxBaixarCancelavel(PxConexao *c, const char *url, int segundos, char *cabs, size_t ncabs,
+                                         long teto, long *n, RedeMedida *md) {
+  unsigned char *b;
+  pthread_mutex_lock(&trava); cancelarEmCurso = &c->cancelar; pthread_mutex_unlock(&trava);
+  b = (unsigned char *)pxBaixarCab(url, segundos, cabs, ncabs, teto, &c->cancelar, n, md);
+  pthread_mutex_lock(&trava); if (cancelarEmCurso == &c->cancelar) cancelarEmCurso = NULL; pthread_mutex_unlock(&trava);
+  return b;
+}
+
+static const char *pxHost(const char *url, char *d, size_t n) {
+  const char *h = url ? strstr(url, "://") : NULL;
+  h = h ? h + 3 : (url ? url : "");
+  snprintf(d, n, "%.*s", (int)strcspn(h, "/?#:@"), h);
+  return d;
+}
+
+static void pxHlsCenc(PxConexao *c, const char *urlLista, char *cabs, size_t ncabs, PxLista *lv,
+                      const char *urlAudio, const ClearKeys *ck, long *segsOut, long *bytesOut) {
+  PxLista *la = NULL, *lista[2];
+  CencTs *ct = NULL;
+  PxSaidaCenc saida;
+  char mapa[2][1024], kids[96], desc[400], motivo[160], host[96];
+  long ultimo[2] = { -1, -1 }, segs = 0, errosSeg = 0;
+  int temAudio = urlAudio && *urlAudio, falhas = 0, primeira = 1, t;
+  time_t desdeNovo = time(NULL), t0 = time(NULL);
+  memset(&saida, 0, sizeof saida);
+  saida.c = c;
+  mapa[0][0] = mapa[1][0] = 0;
+  clearkey_kids(ck, kids, sizeof kids);
+  printf("[proxy-ts] clearkey: %d chave(s) na URL da fonte (kid %s); fMP4, audio %s\n", ck->n, kids,
+         temAudio ? "em trilha a parte" : "junto do video");
+  if (lv->chaveMetodo[0])
+    printf("[proxy-ts] clearkey: EXT-X-KEY METHOD=%s KEYFORMAT=%s URI=%s:\n", lv->chaveMetodo,
+           lv->chaveFormato[0] ? lv->chaveFormato : "-", lv->chaveEsquema[0] ? lv->chaveEsquema : "-");
+  fflush(stdout);
+  if (!cencts_disponivel()) {
+    printf("[proxy-ts] clearkey: esta build nao tem o FFmpeg do conversor: fim (o app tenta a fonte direto)\n");
+    fflush(stdout);
+    return;
+  }
+  if (temAudio && !(la = malloc(sizeof *la))) return;
+  lista[0] = lv; lista[1] = la;
+  while (pxViva(c)) {
+    int novos = 0, novosAudio = 0;
+    long kbVideo = 0;
+    unsigned long msVideo = 0;
+    if (!primeira && !pxPlaylist(urlLista, cabs, ncabs, lv, motivo, sizeof motivo, NULL, 0)) {
+      if (++falhas >= PX_FALHAS_MAX) { printf("[proxy-ts] clearkey: playlist de video falhou %d vezes: fim\n", falhas); break; }
+      pxDormir(c, 1000);
+      continue;
+    }
+    if (temAudio) {
+      long n = 0;
+      RedeMedida md;
+      unsigned char *b = pxBaixarCancelavel(c, urlAudio, 8, cabs, ncabs, 1048576, &n, &md);
+      int ok = b && n > 0 && md.status >= 200 && md.status < 300 && pxLer((char *)b, urlAudio, la) && !la->mestre;
+      free(b);
+      if (!pxViva(c)) break;
+      if (!ok) {
+        printf("[proxy-ts] clearkey: playlist de audio de %s falhou (HTTP %d)\n", pxHost(urlAudio, host, sizeof host), md.status);
+        fflush(stdout);
+        if (++falhas >= PX_FALHAS_MAX) break;
+        pxDormir(c, 1000);
+        continue;
+      }
+    }
+    falhas = 0;
+    primeira = 0;
+    if (!ct) {
+      // Comeca perto da ponta, como o pxHls; o init de cada trilha e o do
+      // primeiro segmento que vai sair.
+      unsigned char *init[2] = { NULL, NULL };
+      long nInit[2] = { 0, 0 };
+      int ok = 1;
+      for (t = 0; t < 1 + temAudio; t++) {
+        PxLista *l = lista[t];
+        int i0 = l->n > PX_PONTA ? l->n - PX_PONTA : 0, m = l->segMapa[i0];
+        RedeMedida md;
+        ultimo[t] = l->seq0 + i0 - 1;
+        if (m < 0) { printf("[proxy-ts] clearkey: trilha %d sem EXT-X-MAP: fim\n", t); ok = 0; break; }
+        snprintf(mapa[t], sizeof mapa[0], "%s", l->mapa[m]);
+        init[t] = pxBaixarCancelavel(c, mapa[t], 15, cabs, ncabs, 4L << 20, &nInit[t], &md);
+        if (!init[t] || nInit[t] <= 8 || md.status < 200 || md.status >= 300) {
+          printf("[proxy-ts] clearkey: init da trilha %d (%s) falhou (HTTP %d, %ld B): fim\n", t,
+                 pxHost(mapa[t], host, sizeof host), md.status, nInit[t]);
+          ok = 0; break;
+        }
+      }
+      if (ok) {
+        ct = cencts_abrir(init[0], (size_t)nInit[0], init[1], (size_t)nInit[1], ck, pxSaidaCenc, &saida,
+                          motivo, sizeof motivo);
+        if (!ct) printf("[proxy-ts] clearkey: o conversor nao abriu (%s): fim\n", motivo);
+        else {
+          cencts_descrever(ct, desc, sizeof desc);
+          printf("[proxy-ts] clearkey: %s\n", desc);
+        }
+      }
+      free(init[0]); free(init[1]);
+      fflush(stdout);
+      if (!ct) break;
+    }
+    for (t = 0; t < 1 + temAudio && pxViva(c); t++) {
+      PxLista *l = lista[t];
+      for (int i = 0; i < l->n && pxViva(c); i++) {
+        long seq = l->seq0 + i, n = 0;
+        RedeMedida md;
+        unsigned char *b;
+        int r, m = l->segMapa[i];
+        unsigned long ms0;
+        if (seq <= ultimo[t]) continue;
+        ultimo[t] = seq;
+        // Init novo (EXT-X-MAP mudou: troca de periodo no DASH de origem).
+        if (m >= 0 && strcmp(mapa[t], l->mapa[m])) {
+          long ni = 0;
+          unsigned char *ib = pxBaixarCancelavel(c, l->mapa[m], 15, cabs, ncabs, 4L << 20, &ni, &md);
+          snprintf(mapa[t], sizeof mapa[0], "%s", l->mapa[m]);
+          r = ib && ni > 8 ? cencts_trocar_init(ct, t, ib, (size_t)ni) : -1;
+          free(ib);
+          printf("[proxy-ts] clearkey: init novo na trilha %d: %s\n", t, r > 0 ? "ok" : "falhou");
+          if (r > 0) { cencts_descrever(ct, desc, sizeof desc); printf("[proxy-ts] clearkey: %s\n", desc); }
+          fflush(stdout);
+        }
+        if (t == 0) pxInicioSegmento(c->fluxo);
+        b = pxBaixarCancelavel(c, l->uri[i], 15, cabs, ncabs, PX_SEG_TETO, &n, &md);
+        ms0 = md.ms;
+        if (!pxViva(c)) { free(b); break; }
+        if (!b || n <= 8 || md.status < 200 || md.status >= 300) {
+          printf("[proxy-ts] clearkey: segmento %ld da trilha %d (HTTP %d, %ld B): pulado\n", seq, t, md.status, n);
+          fflush(stdout);
+          free(b);
+          continue;
+        }
+        r = cencts_segmento(ct, t, b, (size_t)n);
+        free(b);
+        if (r == -2) goto fim;   // o leitor saiu
+        if (r < 0) { printf("[proxy-ts] clearkey: conversor parou (%s): fim\n", cencts_erro(ct)); fflush(stdout); goto fim; }
+        if (!r && cencts_erro(ct)[0] && errosSeg++ < 5) {
+          printf("[proxy-ts] clearkey: segmento %ld da trilha %d: %s\n", seq, t, cencts_erro(ct));
+          fflush(stdout);
+        }
+        if (t == 0) { segs++; novos++; kbVideo += n / 1024; msVideo += ms0; desdeNovo = time(NULL); }
+        else novosAudio++;
+      }
+    }
+    // Uma linha por rodada (as 3 primeiras e depois a cada 30 segmentos): o
+    // TS so sai depois do audio da mesma rodada (o mux intercala os dois).
+    if (novos && (segs <= 3 || segs / 30 != (segs - novos) / 30)) {
+      printf("[proxy-ts] clearkey: %ld segmento(s) de video (+%d: %ld KB em %lu ms), +%d de audio; TS %ld KB ate agora",
+             segs, novos, kbVideo, msVideo, novosAudio, saida.bytes / 1024);
+      if (cencts_cifrados(ct)) printf(", %ld pacote(s) ainda cifrado(s) (sem chave)", cencts_cifrados(ct));
+      printf("\n");
+      fflush(stdout);
+    }
+    if (lv->fim) { printf("[proxy-ts] clearkey: playlist com ENDLIST: fim\n"); break; }
+    if (!novos && time(NULL) - desdeNovo > PX_SEM_NOVO_S) {
+      printf("[proxy-ts] clearkey: %d s sem segmento novo: fim\n", PX_SEM_NOVO_S);
+      break;
+    }
+    pxDormir(c, novos ? lv->alvo * 1000 : lv->alvo * 500);
+  }
+fim:
+  if (ct) {
+    printf("[proxy-ts] clearkey: fim: %ld segmento(s), %ld KB de TS em %ld s; cifrados=%ld fora_de_ordem=%ld%s%s\n",
+           segs, saida.bytes / 1024, (long)(time(NULL) - t0), cencts_cifrados(ct), cencts_fora_de_ordem(ct),
+           cencts_erro(ct)[0] ? " ultimo erro: " : "", cencts_erro(ct));
+    cencts_fechar(ct);
+  }
+  fflush(stdout);
+  free(la);
+  *segsOut = segs;
+  *bytesOut = saida.bytes;
+}
+
+static void pxHls(PxConexao *c, const char *urlLista, const char *cabsAddon, const ClearKeys *ck) {
   PxLista *lp = malloc(sizeof *lp);
   PxChave *chaves = calloc(4, sizeof *chaves);
   PxTabelas tab;
-  char base[NV_MEDIA_URL_MAX], cabs[FONTECAB_MAX];
+  char base[NV_MEDIA_URL_MAX], cabs[FONTECAB_MAX], audio[NV_MEDIA_URL_MAX];
   long ultimo = -1, segs = 0, bytes = 0, decifrados = 0;
   int falhas = 0, nChaves = 0;
   time_t desdeNovo = time(NULL), t0 = time(NULL);
@@ -492,15 +747,24 @@ static void pxHls(PxConexao *c, const char *urlLista, const char *cabsAddon) {
 #define l (*lp)
   while (pxViva(c)) {
     int i, novos = 0;
-    if (!pxPlaylist(urlLista, cabs, sizeof cabs, &l, base, sizeof base)) {
+    if (!pxPlaylist(urlLista, cabs, sizeof cabs, &l, base, sizeof base, audio, sizeof audio)) {
       if (++falhas >= PX_FALHAS_MAX) { printf("[proxy-ts] playlist falhou %d vezes: fim\n", falhas); break; }
       pxDormir(c, 1000);
       continue;
     }
     falhas = 0;
+    // ClearKey: fMP4 cifrado com as chaves na URL da fonte.
+    if (l.fmp4 && ck && ck->n > 0) {
+      pxHlsCenc(c, urlLista, cabs, sizeof cabs, lp, audio, ck, &segs, &bytes);
+      break;
+    }
     if (l.cifrado || l.fmp4) {
       printf("[proxy-ts] HLS %s: o proxy nao converte, fim (o app tenta a fonte direto)\n",
              l.cifrado ? "cifrado por metodo sem suporte (SAMPLE-AES ou outro)" : "fMP4 (EXT-X-MAP)");
+      // O que a 05/12 nao dizia: qual cifra, e se a fonte trazia chaves.
+      printf("[proxy-ts] EXT-X-KEY METHOD=%s KEYFORMAT=%s URI=%s: fMP4=%d, chaves na URL=%d\n",
+             l.chaveMetodo[0] ? l.chaveMetodo : "-", l.chaveFormato[0] ? l.chaveFormato : "-",
+             l.chaveEsquema[0] ? l.chaveEsquema : "-", l.fmp4, ck ? ck->n : 0);
       fflush(stdout);
       break;
     }
@@ -590,7 +854,7 @@ fim:
 
 static void *pxProduzir(void *u) {
   PxFluxo *f = u;
-  pxHls(&f->produtor, f->lista, f->cabs);
+  pxHls(&f->produtor, f->lista, f->cabs, &f->ck);
   pthread_mutex_lock(&f->trava);
   f->encerrado = 1; pthread_cond_broadcast(&f->chegou);
   pthread_mutex_unlock(&f->trava);
@@ -624,6 +888,9 @@ static PxFluxo *pxFluxoPegar(PxConexao *c, const char *lista, const char *cabs) 
     f->produtor.s = -1; f->produtor.sessao = c->sessao; f->produtor.fluxo = f;
     snprintf(f->lista, sizeof f->lista, "%s", lista);
     snprintf(f->cabs, sizeof f->cabs, "%s", cabs ? cabs : "");
+    // As chaves vem na URL da fonte; a final (depois de redirecionar) pode
+    // nao trazer a query, entao a original vale tambem.
+    if (!clearkey_da_url(lista, &f->ck)) clearkey_da_url(c->fonte, &f->ck);
     fluxoAtual = f;
     if (pthread_create(&t, NULL, pxProduzir, f) != 0) {
       fluxoAtual = NULL; pxFluxoDestruir(f); pthread_mutex_unlock(&trava); return NULL;

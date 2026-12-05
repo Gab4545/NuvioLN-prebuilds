@@ -80,6 +80,40 @@ static int ultLegX, ultLegY, ultLegW, ultLegH;
 static FnPos    hPos;
 typedef void (*FnEscolher)(int tipo, int idx);
 static FnEscolher hEscolher;
+/* MPV ENGINE TEST (video_mpv_tpk.c, claude/mpv-tizen-PLAN.md). At every
+ * session open motorEscolher puts either the host's player functions or mpv's
+ * into the pointers above. mpv only for a video the player opened
+ * (video_tocar_retomada: not trailers), and never for TorBox burn-in, the
+ * DTS/TrueHD converter or audio from another source: those stay on the TV's
+ * player. In mpv mode the app does not run mkvfix, the converter or the
+ * proxy, and mpv draws the embedded subtitles. */
+int video_mpv_ativo(void);
+int video_mpv_escolher(int pode);
+#ifdef NV_MPV
+void video_mpv_host(void *abrir, void *parar, void *pausar, void *buscar, void *volume, void *janela, void *pos, void *escolher, void *aspecto);
+void video_mpv_ponteiros(int usarMpv, void **abrir, void **parar, void **pausar, void **buscar, void **volume,
+                         void **janela, void **pos, void **escolher, void **aspecto);
+#endif
+static int mpvFilme;
+static void motorEscolher(int pode) {
+#ifdef NV_MPV
+  static int guardou;
+  void *a, *p, *pa, *b, *v, *j, *po, *e, *as;
+  int usar;
+  if (!guardou) {
+    if (!hAbrir) return;
+    guardou = 1;
+    video_mpv_host((void *)hAbrir, (void *)hParar, (void *)hPausar, (void *)hBuscar, (void *)hVolume,
+                   (void *)hJanela, (void *)hPos, (void *)hEscolher, (void *)hAspecto);
+  }
+  usar = video_mpv_escolher(pode);
+  video_mpv_ponteiros(usar, &a, &p, &pa, &b, &v, &j, &po, &e, &as);
+  hAbrir = (FnAbrir)a; hParar = (FnSemArg)p; hPausar = (FnInt)pa; hBuscar = (FnInt)b; hVolume = (FnInt)v;
+  hJanela = (FnRet)j; hPos = (FnPos)po; hEscolher = (FnEscolher)e; hAspecto = (FnAspecto)as;
+#else
+  (void)pode;
+#endif
+}
 /* What the TV player decodes on Nuvio's Passthrough stream (owner 24/11/2026,
  * log 19, Married Couple: a copied AC3 5.1 rendition had sound for a few
  * seconds after each seek, then none). Diagnostic only: the host logs
@@ -1130,6 +1164,7 @@ static volatile int cartaoSemCover = 0;
 // Reabre pelo servidor local em `alvo` (mkvfix.h): para o app e um seek, como
 // a troca do link do CDN — posicao mantida, faixas devolvidas, capa por cima.
 static void mfLigar(double alvo, const char *porque) {
+  if (video_mpv_ativo()) { printf("[mkvfix] %s: not used with mpv\n", porque); fflush(stdout); return; }
   printf("[mkvfix] %s at %.1f s: reopening through the local fix\n", porque, alvo);
   fflush(stdout);
   mf.ativo = 1; mf.pend = 0; mf.ligouEm = SDL_GetTicks() | 1u;
@@ -1768,6 +1803,7 @@ static void tbBombear(void) {
 }
 
 static int mfEsperarAntes(const char *url, const char *cab) {
+  if (video_mpv_ativo()) return 0;   // mpv demuxes the MKV itself
   if (!mfPode() || mf.ativo || mkvfix_e_url(url)) return 0;
   // #648: o Tizen.Multimedia.Player so entrega User-Agent e Cookie na rede
   // (host: "cabecalho ignorado pelo player"). Uma fonte cujo addon exige
@@ -1986,8 +2022,14 @@ static void abrirSessao(void) {
   temRoi = 0;
   sessao++;
   velEnviada = 100;   // Player novo no host: nasce em 1x
+  motorEscolher(mpvFilme && !tb.ativo && !cv.ativo && !dv.ativo);
   if (!hAbrir) { falhou = 1; printf("[video] tpk: host sem player\n"); return; }
-  if (tb.ativo) {
+  if (video_mpv_ativo()) {
+    // mpv opens the link as is, with the add-on's headers (no CDN pre-resolve,
+    // no mkvfix, no proxy): hostAbrir still adds X-Nuvio-Start / X-Nuvio-Resume.
+    mf.ativo = 0;
+    hostAbrir(urlAtual, cabecalhos);
+  } else if (tb.ativo) {
     // TorBox burn-in: the player reads TorBox's HLS (its token is in the URL);
     // no add-on headers go there.
     printf("[tbburn] player opens TorBox's stream (the original stays the media URL)\n");
@@ -2053,6 +2095,7 @@ static void iniBombear(void) {
 }
 
 int video_tocar(const char *u) {
+  mpvFilme = iniProx.armado;   // video_tocar_retomada = the player's video (mpv may play it)
   if (iniProx.armado) ini = iniProx;
   else { memset(&ini, 0, sizeof ini); ini.estado = -1; }
   memset(&iniProx, 0, sizeof iniProx);
@@ -2176,6 +2219,7 @@ int video_tpk_codec_recusado(const char *codecId) {
 // por http(s) e sem desistencia nesta fonte. MKV decide pelo cabecalho; MP4 (e o
 // que nao e MKV) pela sonda do conversor, ao lado do original (convSondar).
 static int convPossivel(void) {
+  if (video_mpv_ativo()) return 0;   // mpv decodes DTS/TrueHD itself
   if (!reconPermitida || cv.desistiu || emTrailer || !urlAtual[0] || tb.ativo || tb.pend) return 0;
   if (strncmp(urlAtual, "http://", 7) && strncmp(urlAtual, "https://", 8)) return 0;
   if (proxyts_e_url(urlAtual) || dts_tpk_e_url(urlAtual)) return 0;

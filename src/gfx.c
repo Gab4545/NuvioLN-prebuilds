@@ -4047,6 +4047,25 @@ static int vidCapturar(const float reg[][4], int n, GLuint dst, GLuint dstFbo, G
   return 1;
 }
 
+// Someone else drew with GL in this context (mpv's render API, the own
+// window's straighten pass): put back what gfx_rect assumes and forget the
+// cached program and texture. The caller restores framebuffer, viewport,
+// scissor and blend itself.
+void gfx_estado_externo(void) {
+  glUseProgram(0);
+  glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, 0);
+  glBindBuffer(GL_ARRAY_BUFFER, quadVbo);
+  glVertexAttribPointer(0, 2, GL_FLOAT, GL_FALSE, 0, (const void *)0);
+  glEnableVertexAttribArray(0);
+  glDisableVertexAttribArray(1);
+  glDisableVertexAttribArray(2);
+  glDisableVertexAttribArray(3);
+  glActiveTexture(GL_TEXTURE2); glBindTexture(GL_TEXTURE_2D, 0);
+  glActiveTexture(GL_TEXTURE1); glBindTexture(GL_TEXTURE_2D, 0);
+  glActiveTexture(GL_TEXTURE0); glBindTexture(GL_TEXTURE_2D, 0);
+  progAtual = -1; texAtual = 0;
+}
+
 // Blur last frame's regions from the backdrop before foreground draws. Every
 // changed backdrop captures immediately, including cuts during fades.
 static float fundoReg[VID_NREG][4];

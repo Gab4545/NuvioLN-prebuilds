@@ -337,6 +337,10 @@ static const char *uxSinonimos(int op) {
       return "seekr miniatura barra tempo previa avanco retrocesso";
     case AJ_MINI_QUALIDADE: case AJ_MINI_DECODER:
       return "miniatura barra tempo qualidade resolucao decodificador cpu gpu hardware";
+    case AJ_MPV_MOTOR: case AJ_MPV_AUDIO: case AJ_MPV_CACHE: case AJ_MPV_HDR10: case AJ_MPV_BIND:
+      return "mpv player engine samsung test audio stereo passthrough cache hdr10 display";
+    case AJ_JANELA_MODO:
+      return "window mode opaque translucent video wayland";
     default: return "";
   }
 }

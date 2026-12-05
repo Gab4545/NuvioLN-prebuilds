@@ -206,6 +206,9 @@ extern int trakt_scrobble_alvo(int, const TraktScrobbleAlvo *, double, double,
 #include "seekencaixe.h"  // landings snap to the 10 s thumbnail grid, 1:27 intro skip kept
 #include "video_seekretry.h"
 #include "queda.h"
+#ifdef NV_TPK
+void video_mpv_desenhar(void);   // video_mpv_tpk.c: mpv's subtitle layer (mpv engine test)
+#endif
 // Sem tecla por este tempo, o avanco termina: manda a posicao ao pipeline e
 // retoma. 420 ms e maior que o intervalo de repeticao do controle (que na C9
 // fica perto de 100 ms) e menor que o tempo de reacao de quem soltou de
@@ -8108,6 +8111,7 @@ void player_desenhar(Uint32 agora) {
         else gfx_furo(furo);
 #ifdef NV_TPK
         if (!recuado) capaReabertura(furo, c, agora);
+        video_mpv_desenhar();   // mpv's subtitle layer over the plane (mpv engine test; no-op otherwise)
 #endif
       }
     }

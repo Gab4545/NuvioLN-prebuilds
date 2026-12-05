@@ -402,4 +402,10 @@
   0, // frameRateMatchLocal: Always (V_QUADROS_TAXA 0)
   0, // miniaturaQualidadeLocal: Automatic (V_MINI_QUALIDADE 0)
   0, // miniaturaDecoderLocal: CPU (V_MINI_DECODER 0)
+  0, // mpvEngineLocal: Samsung
+  0, // mpvAudioLocal: Stereo
+  0, // mpvCacheLocal: Small
+  0, // mpvHdr10Local: On
+  0, // mpvDisplayBindLocal: Main thread
+  0, // windowModeLocal: Opaque + video
 

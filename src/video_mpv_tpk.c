@@ -1,0 +1,751 @@
+// MPV ENGINE for the Samsung .tpk (claude/mpv-tizen-PLAN.md, test, 2026-12-05).
+//
+// libmpv (KhooLy's tizen-esplus fork, github.com/Namer03/mpv branch
+// nuvio/tizen-esplus) as a SECOND player engine next to the TV's own player
+// (tizen-tpk/Video.cs). video_tpk.c talks to "the player" through host
+// function pointers (hAbrir, hParar, ...); with Settings > Player engine = mpv
+// (test), libmpv.so in the package and the own window up, those pointers are
+// this file's functions for the session, so resume, position, menus and track
+// choice stay the app's own code. The events go back through the same
+// nv_tpk_video_* entry points the .NET host calls.
+//
+// mpv decodes video on esplusplayer's hardware plane (vd_esplus) under the own
+// window (wid), plays audio through the same esplusplayer (ao_esplus, stereo
+// PCM), and draws its OSD/subtitles with GL: render API into our own FBO on the
+// app thread, drawn over the video hole by player.c (video_mpv_desenhar).
+//
+// libmpv.so is opened with dlopen from lib/ next to libnuvio.so (like the P2P
+// engine): no NEEDED. Everything is under NV_MPV (tools/tpk.sh sets it only
+// with NUVIO_MPV_TPK); without it the stubs at the end say "no mpv".
+#ifdef NV_TPK
+#include <stdio.h>
+
+#ifndef NV_MPV
+int  video_mpv_disponivel(void) { return 0; }
+int  video_mpv_ativo(void) { return 0; }
+int  video_mpv_legenda_quer(void) { return 0; }
+int  video_mpv_escolher(int pode) { (void)pode; return 0; }
+void video_mpv_desenhar(void) {}
+void video_mpv_host(void *abrir, void *parar, void *pausar, void *buscar, void *volume, void *janela, void *pos, void *escolher, void *aspecto)
+{ (void)abrir; (void)parar; (void)pausar; (void)buscar; (void)volume; (void)janela; (void)pos; (void)escolher; (void)aspecto; }
+#else
+#include <mpv/client.h>
+#include <mpv/render.h>
+#include <mpv/render_gl.h>
+#include <dlfcn.h>
+#include <pthread.h>
+#include <stdatomic.h>
+#include <stdint.h>
+#include <stdlib.h>
+#include <string.h>
+#include <strings.h>
+#include <time.h>
+#include <unistd.h>
+#include <sys/syscall.h>
+#include <GLES2/gl2.h>
+#include "ajustes.h"
+#include "tpk_egl.h"
+
+void nv_tpk40_etapa(const char *linha);
+void nv_tpk_video_evento(int tipo, int a, int b);
+void nv_tpk_video_faixa(int tipo, int idx, const char *lingua);
+void nv_tpk_video_faixas_fim(int selAudio, int selLeg);
+void nv_tpk_video_posicao(int ms, int motivo, int consultaMs, long long carimboNs);
+int  tpk_janela_propria(void);
+void *tpk_janela_ptr(void);
+void tpk_janela_tamanho(int *w, int *h);
+int  tpk_principal_rodar(void (*fn)(void *), void *arg, int timeoutMs);
+int  tpk_gles_versao(void);
+void gfx_estado_externo(void);
+
+enum { EV_PRONTO = 1, EV_TOCANDO = 2, EV_PAUSADO = 3, EV_FIM = 4, EV_ERRO = 5,
+       EV_TAMANHO = 6, EV_BUFFER = 7, EV_VELOCIDADE = 8, EV_BUSCOU = 11,
+       EV_RETOMADA = 13, EV_INICIO = 14 };
+
+static void etapa(const char *fmt, ...) __attribute__((format(printf, 1, 2)));
+#include <stdarg.h>
+static void etapa(const char *fmt, ...) {
+  char b[600];
+  va_list ap;
+  va_start(ap, fmt); vsnprintf(b, sizeof b, fmt, ap); va_end(ap);
+  nv_tpk40_etapa(b);
+}
+static unsigned long fio(void) { return (unsigned long)syscall(SYS_gettid); }
+static long long agoraNs(void) {
+  struct timespec t;
+  clock_gettime(CLOCK_MONOTONIC, &t);
+  return (long long)t.tv_sec * 1000000000LL + t.tv_nsec;
+}
+
+// ---------------------------------------------------------------- libmpv
+static struct {
+  unsigned long (*client_api_version)(void);
+  mpv_handle *(*create)(void);
+  int (*initialize)(mpv_handle *);
+  void (*terminate_destroy)(mpv_handle *);
+  int (*set_option)(mpv_handle *, const char *, mpv_format, void *);
+  int (*set_option_string)(mpv_handle *, const char *, const char *);
+  int (*set_property)(mpv_handle *, const char *, mpv_format, void *);
+  int (*set_property_string)(mpv_handle *, const char *, const char *);
+  int (*get_property)(mpv_handle *, const char *, mpv_format, void *);
+  char *(*get_property_string)(mpv_handle *, const char *);
+  int (*command)(mpv_handle *, const char **);
+  int (*command_async)(mpv_handle *, uint64_t, const char **);
+  int (*observe_property)(mpv_handle *, uint64_t, const char *, mpv_format);
+  mpv_event *(*wait_event)(mpv_handle *, double);
+  void (*wakeup)(mpv_handle *);
+  int (*request_log_messages)(mpv_handle *, const char *);
+  const char *(*error_string)(int);
+  const char *(*event_name)(mpv_event_id);
+  void (*free)(void *);
+  void (*free_node_contents)(mpv_node *);
+  int (*render_context_create)(mpv_render_context **, mpv_handle *, mpv_render_param *);
+  void (*render_context_set_update_callback)(mpv_render_context *, mpv_render_update_fn, void *);
+  uint64_t (*render_context_update)(mpv_render_context *);
+  int (*render_context_render)(mpv_render_context *, mpv_render_param *);
+  void (*render_context_free)(mpv_render_context *);
+} M;
+static int carregado;   // 0 not tried, 1 ok, -1 failed
+static char erroCarga[300];
+
+// <pkg>/lib/libmpv.so from NUVIO_TPK_ARTE (<pkg>/res/art), which holds even
+// when libnuvio.so is the auto-updated copy in data/. (No dladdr here: the
+// -include tpk.h pulls the system headers before a _GNU_SOURCE could act.)
+static int caminhoMpv(char *c, size_t n) {
+  const char *arte = getenv("NUVIO_TPK_ARTE");
+  if (!arte) return 0;
+  snprintf(c, n, "%s/../../lib/libmpv.so", arte);
+  return 1;
+}
+static int carregar(void) {
+  char caminho[600] = "";
+  void *h = NULL;
+  if (carregado) return carregado > 0;
+  carregado = -1;
+  if (caminhoMpv(caminho, sizeof caminho)) {
+    h = dlopen(caminho, RTLD_NOW | RTLD_LOCAL);
+    if (!h) snprintf(erroCarga, sizeof erroCarga, "%s: %s", caminho, dlerror());
+  } else snprintf(erroCarga, sizeof erroCarga, "NUVIO_TPK_ARTE not set");
+  if (!h) { printf("[mpv] libmpv.so not loaded: %s\n", erroCarga); fflush(stdout); return 0; }
+#define S(c, n) *(void **)&M.c = dlsym(h, n)
+  S(client_api_version, "mpv_client_api_version"); S(create, "mpv_create"); S(initialize, "mpv_initialize");
+  S(terminate_destroy, "mpv_terminate_destroy"); S(set_option, "mpv_set_option");
+  S(set_option_string, "mpv_set_option_string"); S(set_property, "mpv_set_property");
+  S(set_property_string, "mpv_set_property_string"); S(get_property, "mpv_get_property");
+  S(get_property_string, "mpv_get_property_string"); S(command, "mpv_command");
+  S(command_async, "mpv_command_async"); S(observe_property, "mpv_observe_property");
+  S(wait_event, "mpv_wait_event"); S(wakeup, "mpv_wakeup"); S(request_log_messages, "mpv_request_log_messages");
+  S(error_string, "mpv_error_string"); S(event_name, "mpv_event_name"); S(free, "mpv_free");
+  S(free_node_contents, "mpv_free_node_contents");
+  S(render_context_create, "mpv_render_context_create");
+  S(render_context_set_update_callback, "mpv_render_context_set_update_callback");
+  S(render_context_update, "mpv_render_context_update");
+  S(render_context_render, "mpv_render_context_render");
+  S(render_context_free, "mpv_render_context_free");
+#undef S
+  if (!M.create || !M.initialize || !M.set_option_string || !M.command || !M.wait_event || !M.get_property ||
+      !M.render_context_create || !M.render_context_render || !M.observe_property || !M.set_property_string) {
+    printf("[mpv] libmpv.so is missing client API symbols\n"); fflush(stdout); return 0;
+  }
+  printf("[mpv] libmpv.so loaded from %s (client API %lu.%lu)\n", caminho,
+         M.client_api_version ? M.client_api_version() >> 16 : 0, M.client_api_version ? M.client_api_version() & 0xffff : 0);
+  fflush(stdout);
+  carregado = 1;
+  return 1;
+}
+
+// Settings rows show only when libmpv.so is in the package (ajustes.c).
+int video_mpv_disponivel(void) {
+  static int sabido = -1;
+  if (sabido < 0) {
+    char c[600];
+    FILE *f = caminhoMpv(c, sizeof c) ? fopen(c, "rb") : NULL;
+    sabido = f != NULL;
+    if (f) fclose(f);
+    printf("[mpv] libmpv.so in this package: %s\n", sabido ? "yes" : "no"); fflush(stdout);
+  }
+  return sabido;
+}
+
+// ---------------------------------------------------------------- state
+typedef void (*FnAbrir)(const char *, const char *);
+typedef void (*FnSemArg)(void);
+typedef void (*FnInt)(int);
+typedef void (*FnRet)(int, int, int, int);
+typedef int  (*FnPos)(void);
+typedef void (*FnEscolher)(int, int);
+typedef void (*FnAspecto)(int, int, int, int, int, int, int, int);
+
+static mpv_handle *mpv;
+static mpv_render_context *rc;
+static pthread_t fioEventos;
+static atomic_int ativoSessao;     // this session plays on mpv
+static atomic_int posMs, durMsA, tocandoA, pausadoA, temLegenda;
+static atomic_int geracao;         // one per open
+static atomic_int quadroNovo;
+static int resPend, resMs, resPausado, iniPend, iniMs, ehResume;
+static int buscaAlvoMs = -1;
+static int telaW = 1920, telaH = 1080;
+static unsigned abriuEmMs;
+static int prontoEnviado, tocandoEnviado;
+static char urlLog[160];
+
+int video_mpv_ativo(void) { return atomic_load(&ativoSessao); }
+int video_mpv_legenda_quer(void) { return atomic_load(&ativoSessao) && atomic_load(&temLegenda); }
+
+// Decided by video_tpk.c at every session open: 1 = this session uses mpv.
+int video_mpv_escolher(int pode) {
+  int quer = pode && ajustes_mpv_motor() && video_mpv_disponivel() && tpk_janela_propria();
+  static int ultimo = -1;
+  if (quer && !carregar()) quer = 0;
+  if (quer != ultimo) {
+    printf("[mpv] engine for this video: %s (setting %s, libmpv %s, own window %s, allowed %d)\n",
+           quer ? "mpv" : "Samsung", ajustes_mpv_motor() ? "mpv" : "Samsung",
+           video_mpv_disponivel() ? (carregado > 0 ? "loaded" : carregado < 0 ? "FAILED" : "present") : "absent",
+           tpk_janela_propria() ? "yes" : "no", pode);
+    fflush(stdout);
+    ultimo = quer;
+  }
+  atomic_store(&ativoSessao, quer);
+  return quer;
+}
+
+static void logMpv(const char *s) { printf("[mpv] %s\n", s); fflush(stdout); }
+static int opcao(const char *k, const char *v) {
+  int r = M.set_option_string(mpv, k, v);
+  if (r < 0) printf("[mpv] option %s=%s refused: %s\n", k, v, M.error_string ? M.error_string(r) : "?");
+  return r;
+}
+static int prop(const char *k, const char *v) {
+  int r = M.set_property_string(mpv, k, v);
+  if (r < 0) printf("[mpv] property %s=%s refused: %s\n", k, v, M.error_string ? M.error_string(r) : "?");
+  return r;
+}
+static void cmd(const char *a, const char *b, const char *c, const char *d) {
+  const char *args[] = { a, b, c, d, NULL };
+  int r = M.command(mpv, args);
+  if (r < 0) { printf("[mpv] command %s %s refused: %s\n", a, b ? b : "", M.error_string ? M.error_string(r) : "?"); fflush(stdout); }
+}
+
+// ---------------------------------------------------------------- memory
+static void memoriaLinha(void) {
+  char l[256], vmrss[64] = "?", lim[64] = "?", uso[64] = "?";
+  FILE *f = fopen("/proc/self/status", "r");
+  if (f) { while (fgets(l, sizeof l, f)) if (!strncmp(l, "VmRSS:", 6)) { sscanf(l + 6, "%63s", vmrss); break; } fclose(f); }
+  f = fopen("/sys/fs/cgroup/memory/memory.limit_in_bytes", "r");
+  if (f) { if (fgets(l, sizeof l, f)) sscanf(l, "%63s", lim); fclose(f); }
+  f = fopen("/sys/fs/cgroup/memory/memory.usage_in_bytes", "r");
+  if (f) { if (fgets(l, sizeof l, f)) sscanf(l, "%63s", uso); fclose(f); }
+  { int64_t cache = -1; double secs = -1;
+    if (mpv) { M.get_property(mpv, "demuxer-cache-state/fw-bytes", MPV_FORMAT_INT64, &cache);
+               M.get_property(mpv, "demuxer-cache-duration", MPV_FORMAT_DOUBLE, &secs); }
+    printf("[mpv] mem VmRSS=%s kB cgroup usage=%s limit=%s demuxer-cache=%lld B %.1f s pos=%d ms\n",
+           vmrss, uso, lim, (long long)cache, secs, atomic_load(&posMs)); }
+  fflush(stdout);
+}
+
+// ---------------------------------------------------------------- tracks
+static void listarFaixas(void) {
+  mpv_node n;
+  int selA = -1, selS = -1, nA = 0, nS = 0, temVid = 0;
+  if (M.get_property(mpv, "track-list", MPV_FORMAT_NODE, &n) < 0) { logMpv("track-list unavailable"); nv_tpk_video_faixas_fim(-1, -1); return; }
+  if (n.format == MPV_FORMAT_NODE_ARRAY) {
+    for (int i = 0; i < n.u.list->num; i++) {
+      mpv_node *t = &n.u.list->values[i];
+      const char *tipo = "", *lang = "", *codec = "", *title = "";
+      int64_t id = 0, ch = 0; int sel = 0, ext = 0;
+      if (t->format != MPV_FORMAT_NODE_MAP) continue;
+      for (int k = 0; k < t->u.list->num; k++) {
+        const char *key = t->u.list->keys[k];
+        mpv_node *v = &t->u.list->values[k];
+        if (!strcmp(key, "type") && v->format == MPV_FORMAT_STRING) tipo = v->u.string;
+        else if (!strcmp(key, "lang") && v->format == MPV_FORMAT_STRING) lang = v->u.string;
+        else if (!strcmp(key, "codec") && v->format == MPV_FORMAT_STRING) codec = v->u.string;
+        else if (!strcmp(key, "title") && v->format == MPV_FORMAT_STRING) title = v->u.string;
+        else if (!strcmp(key, "id") && v->format == MPV_FORMAT_INT64) id = v->u.int64;
+        else if (!strcmp(key, "demux-channel-count") && v->format == MPV_FORMAT_INT64) ch = v->u.int64;
+        else if (!strcmp(key, "selected") && v->format == MPV_FORMAT_FLAG) sel = v->u.flag;
+        else if (!strcmp(key, "external") && v->format == MPV_FORMAT_FLAG) ext = v->u.flag;
+      }
+      printf("[mpv] track %s id=%lld lang=%s codec=%s ch=%lld sel=%d ext=%d title=%.40s\n",
+             tipo, (long long)id, lang[0] ? lang : "-", codec, (long long)ch, sel, ext, title);
+      if (!strcmp(tipo, "video")) temVid = 1;
+      else if (!strcmp(tipo, "audio")) { if (sel) selA = nA; nv_tpk_video_faixa(0, (int)id - 1, lang); nA++; }
+      else if (!strcmp(tipo, "sub") && !ext) { if (sel) selS = nS; nv_tpk_video_faixa(1, (int)id - 1, lang); nS++; }
+    }
+  }
+  M.free_node_contents(&n);
+  printf("[mpv] tracks: video %d, audio %d (selected %d), subtitles %d (selected %d)\n", temVid, nA, selA, nS, selS);
+  fflush(stdout);
+  nv_tpk_video_faixas_fim(selA, selS);
+}
+
+static void diagnosticoAberto(void) {
+  static const char *const p[] = { "current-vo", "current-ao", "hwdec-current", "video-codec", "audio-codec-name",
+                                   "video-params/pixelformat", "audio-params/format", "audio-params/channel-count",
+                                   "audio-params/samplerate", "file-format", "demuxer-cache-state/fw-bytes", NULL };
+  for (int i = 0; p[i]; i++) {
+    char *v = M.get_property_string(mpv, p[i]);
+    printf("[mpv] %s = %s\n", p[i], v ? v : "(none)");
+    if (v) M.free(v);
+  }
+  fflush(stdout);
+}
+
+// ---------------------------------------------------------------- events
+enum { OBS_PAUSE = 1, OBS_CACHE_PAUSE, OBS_BUFFER, OBS_W, OBS_H, OBS_SID, OBS_EOF, OBS_SEEKING, OBS_DUR, OBS_CORE_IDLE };
+static void *eventos(void *arg) {
+  long long ultPos = 0, ultMem = 0;
+  int pausaCache = 0, vw = 0, vh = 0;
+  (void)arg;
+  etapa("ok mpv-events thread tid %lu", fio());
+  for (;;) {
+    mpv_event *e = M.wait_event(mpv, 0.04);
+    long long agora = agoraNs();
+    if (e->event_id == MPV_EVENT_SHUTDOWN) break;
+    switch (e->event_id) {
+      case MPV_EVENT_NONE: break;
+      case MPV_EVENT_LOG_MESSAGE: {
+        mpv_event_log_message *m = e->data;
+        printf("[mpv] %s/%s: %s", m->prefix, m->level, m->text);
+        break;
+      }
+      case MPV_EVENT_START_FILE: etapa("ok mpv-start-file"); break;
+      case MPV_EVENT_FILE_LOADED: {
+        double d = 0;
+        unsigned ms = (unsigned)(agora / 1000000LL) - abriuEmMs;
+        M.get_property(mpv, "duration", MPV_FORMAT_DOUBLE, &d);
+        atomic_store(&durMsA, (int)(d * 1000));
+        etapa("ok mpv-prepare file loaded in %u ms, duration %.1f s", ms, d);
+        printf("[mpv] file loaded in %u ms (%s), duration %.1f s\n", ms, urlLog, d);
+        diagnosticoAberto();
+        listarFaixas();
+        if (!prontoEnviado) { prontoEnviado = 1; nv_tpk_video_evento(EV_PRONTO, (int)(d * 1000), 0); }
+        if (iniPend) { iniPend = 0; nv_tpk_video_evento(EV_INICIO, iniMs, 0); }
+        break;
+      }
+      case MPV_EVENT_PLAYBACK_RESTART:
+        if (buscaAlvoMs >= 0) { nv_tpk_video_evento(EV_BUSCOU, buscaAlvoMs, 0); buscaAlvoMs = -1; }
+        if (!tocandoEnviado && !atomic_load(&pausadoA)) {
+          tocandoEnviado = 1;
+          etapa("ok mpv-first-position");
+          nv_tpk_video_evento(EV_TOCANDO, 0, 0);
+          memoriaLinha();
+        }
+        if (resPend) {
+          resPend = 0;
+          if (resPausado) { prop("pause", "yes"); nv_tpk_video_evento(EV_PAUSADO, 1, 0); }
+          prop("mute", "no");
+          nv_tpk_video_evento(EV_RETOMADA, resMs, resPausado);
+        }
+        break;
+      case MPV_EVENT_END_FILE: {
+        mpv_event_end_file *f = e->data;
+        printf("[mpv] end of file: reason %d error %d (%s)\n", f->reason, f->error,
+               f->error < 0 && M.error_string ? M.error_string(f->error) : "-");
+        fflush(stdout);
+        etapa("note mpv-end-file reason %d error %d", f->reason, f->error);
+        if (f->reason == MPV_END_FILE_REASON_EOF) nv_tpk_video_evento(EV_FIM, 0, 0);
+        else if (f->reason == MPV_END_FILE_REASON_ERROR) nv_tpk_video_evento(EV_ERRO, f->error, 1);
+        atomic_store(&tocandoA, 0);
+        break;
+      }
+      case MPV_EVENT_PROPERTY_CHANGE: {
+        mpv_event_property *p = e->data;
+        if (e->reply_userdata == OBS_PAUSE && p->format == MPV_FORMAT_FLAG) {
+          int pa = *(int *)p->data;
+          atomic_store(&pausadoA, pa);
+          if (tocandoEnviado) nv_tpk_video_evento(pa ? EV_PAUSADO : EV_TOCANDO, pa ? 1 : 0, 0);
+        } else if (e->reply_userdata == OBS_CACHE_PAUSE && p->format == MPV_FORMAT_FLAG) {
+          pausaCache = *(int *)p->data;
+          if (!pausaCache) nv_tpk_video_evento(EV_BUFFER, 100, 0);
+        } else if (e->reply_userdata == OBS_BUFFER && p->format == MPV_FORMAT_INT64) {
+          if (pausaCache) nv_tpk_video_evento(EV_BUFFER, (int)*(int64_t *)p->data, 0);
+        } else if ((e->reply_userdata == OBS_W || e->reply_userdata == OBS_H) && p->format == MPV_FORMAT_INT64) {
+          if (e->reply_userdata == OBS_W) vw = (int)*(int64_t *)p->data; else vh = (int)*(int64_t *)p->data;
+          if (vw > 0 && vh > 0) nv_tpk_video_evento(EV_TAMANHO, vw, vh);
+        } else if (e->reply_userdata == OBS_SID) {
+          int tem = p->format == MPV_FORMAT_INT64 && *(int64_t *)p->data > 0;
+          atomic_store(&temLegenda, tem);
+        } else if (e->reply_userdata == OBS_DUR && p->format == MPV_FORMAT_DOUBLE) {
+          atomic_store(&durMsA, (int)(*(double *)p->data * 1000));
+        }
+        break;
+      }
+      default:
+        if (M.event_name) printf("[mpv] event %s\n", M.event_name(e->event_id));
+        break;
+    }
+    // Position: 25 times a second while playing (the subtitle and seek bar clock).
+    if (tocandoEnviado && agora - ultPos >= 40000000LL) {
+      double t = -1;
+      long long a = agoraNs();
+      ultPos = agora;
+      if (M.get_property(mpv, "time-pos", MPV_FORMAT_DOUBLE, &t) >= 0 && t >= 0) {
+        long long b = agoraNs();
+        int ms = (int)(t * 1000);
+        atomic_store(&posMs, ms);
+        nv_tpk_video_posicao(ms, 0, (int)((b - a) / 1000000LL), (a + b) / 2);
+      }
+    }
+    if (agora - ultMem >= 1000000000LL && atomic_load(&ativoSessao) && tocandoEnviado) { ultMem = agora; memoriaLinha(); }
+    fflush(stdout);
+  }
+  logMpv("event thread ended");
+  return NULL;
+}
+
+// ---------------------------------------------------------------- render
+static GLuint fbo, fboTex, prog, vbo;
+static GLint uTex;
+static int fboW, fboH;
+static void atualizou(void *ctx) { (void)ctx; atomic_store(&quadroNovo, 1); }
+// EGL 1.4 need not return core GLES functions: fall back to the loaded libGLESv2.
+static void *procGl(void *ctx, const char *nome) {
+  void *p = NULL;
+  static int faltas;
+  static void *gles;
+  (void)ctx;
+  if (!gles) gles = dlopen("libGLESv2.so.2", RTLD_NOW | RTLD_NOLOAD);
+  if (!gles) gles = dlopen("libGLESv2.so", RTLD_NOW | RTLD_NOLOAD);
+  if (gles) p = dlsym(gles, nome);
+  if (!p && tpkEgl.GetProcAddress) p = tpkEgl.GetProcAddress(nome);
+  if (!p && faltas++ < 40) printf("[mpv] GL function %s not found\n", nome);
+  return p;
+}
+static int criarRender(void) {
+  mpv_opengl_init_params gl = { .get_proc_address = procGl, .get_proc_address_ctx = NULL };
+  int adv = 1;
+  mpv_render_param ps[] = {
+    { MPV_RENDER_PARAM_API_TYPE, (void *)MPV_RENDER_API_TYPE_OPENGL },
+    { MPV_RENDER_PARAM_OPENGL_INIT_PARAMS, &gl },
+    { MPV_RENDER_PARAM_ADVANCED_CONTROL, &adv },
+    { 0, NULL } };
+  int r = M.render_context_create(&rc, mpv, ps);
+  etapa("%s mpv-render-context GLES%d -> %d %s (app thread tid %lu)", r >= 0 ? "ok" : "fail", tpk_gles_versao(), r,
+        r < 0 && M.error_string ? M.error_string(r) : "", fio());
+  if (r < 0) { rc = NULL; return 0; }
+  M.render_context_set_update_callback(rc, atualizou, NULL);
+  gfx_estado_externo();
+  return 1;
+}
+
+// GL state the app keeps across mpv's render: restored after.
+typedef struct { GLint fb, prog, ab, eab, tex, at, vp[4]; GLboolean blend, scissor, depth, cull; GLint bsrc, bdst, bsrcA, bdstA; } EstadoGl;
+static void salvar(EstadoGl *s) {
+  glGetIntegerv(GL_FRAMEBUFFER_BINDING, &s->fb); glGetIntegerv(GL_CURRENT_PROGRAM, &s->prog);
+  glGetIntegerv(GL_ARRAY_BUFFER_BINDING, &s->ab); glGetIntegerv(GL_ELEMENT_ARRAY_BUFFER_BINDING, &s->eab);
+  glGetIntegerv(GL_ACTIVE_TEXTURE, &s->at); glGetIntegerv(GL_TEXTURE_BINDING_2D, &s->tex);
+  glGetIntegerv(GL_VIEWPORT, s->vp);
+  s->blend = glIsEnabled(GL_BLEND); s->scissor = glIsEnabled(GL_SCISSOR_TEST);
+  s->depth = glIsEnabled(GL_DEPTH_TEST); s->cull = glIsEnabled(GL_CULL_FACE);
+  glGetIntegerv(GL_BLEND_SRC_RGB, &s->bsrc); glGetIntegerv(GL_BLEND_DST_RGB, &s->bdst);
+  glGetIntegerv(GL_BLEND_SRC_ALPHA, &s->bsrcA); glGetIntegerv(GL_BLEND_DST_ALPHA, &s->bdstA);
+}
+static void restaurar(const EstadoGl *s) {
+  glBindFramebuffer(GL_FRAMEBUFFER, (GLuint)s->fb);
+  glViewport(s->vp[0], s->vp[1], s->vp[2], s->vp[3]);
+  if (s->blend) glEnable(GL_BLEND); else glDisable(GL_BLEND);
+  if (s->scissor) glEnable(GL_SCISSOR_TEST); else glDisable(GL_SCISSOR_TEST);
+  if (s->depth) glEnable(GL_DEPTH_TEST); else glDisable(GL_DEPTH_TEST);
+  if (s->cull) glEnable(GL_CULL_FACE); else glDisable(GL_CULL_FACE);
+  glBlendFuncSeparate((GLenum)s->bsrc, (GLenum)s->bdst, (GLenum)s->bsrcA, (GLenum)s->bdstA);
+  gfx_estado_externo();
+  glActiveTexture((GLenum)s->at);
+}
+static int programa(void) {
+  static const char *vs = "attribute vec2 p; varying vec2 t; void main(){ t = vec2(p.x * 0.5 + 0.5, 0.5 - p.y * 0.5); gl_Position = vec4(p, 0.0, 1.0); }";
+  static const char *fs = "precision mediump float; varying vec2 t; uniform sampler2D s; void main(){ gl_FragColor = texture2D(s, t); }";
+  static const float q[] = { -1, -1, 1, -1, -1, 1, 1, 1 };
+  GLuint v = glCreateShader(GL_VERTEX_SHADER), f = glCreateShader(GL_FRAGMENT_SHADER);
+  GLint ok = 0;
+  glShaderSource(v, 1, &vs, NULL); glCompileShader(v);
+  glShaderSource(f, 1, &fs, NULL); glCompileShader(f);
+  prog = glCreateProgram();
+  glAttachShader(prog, v); glAttachShader(prog, f);
+  glBindAttribLocation(prog, 0, "p");
+  glLinkProgram(prog);
+  glGetProgramiv(prog, GL_LINK_STATUS, &ok);
+  if (!ok) { logMpv("overlay program failed"); prog = 0; return 0; }
+  uTex = glGetUniformLocation(prog, "s");
+  glGenBuffers(1, &vbo);
+  glBindBuffer(GL_ARRAY_BUFFER, vbo);
+  glBufferData(GL_ARRAY_BUFFER, sizeof q, q, GL_STATIC_DRAW);
+  return 1;
+}
+
+// player.c, app thread, over the video hole (where the subtitles go): mpv's
+// OSD/subtitle layer (transparent elsewhere, the video rect cleared to 0 so the
+// plane shows), premultiplied, drawn over the frame.
+void video_mpv_desenhar(void) {
+  static unsigned quadros, logado;
+  EstadoGl s;
+  GLint vp[4];
+  if (!rc || !atomic_load(&ativoSessao)) return;
+  glGetIntegerv(GL_VIEWPORT, vp);
+  salvar(&s);
+  if (fboW != vp[2] || fboH != vp[3] || !fbo) {
+    if (!fbo) { glGenFramebuffers(1, &fbo); glGenTextures(1, &fboTex); }
+    fboW = vp[2]; fboH = vp[3];
+    glBindTexture(GL_TEXTURE_2D, fboTex);
+    glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, fboW, fboH, 0, GL_RGBA, GL_UNSIGNED_BYTE, NULL);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+    glBindFramebuffer(GL_FRAMEBUFFER, fbo);
+    glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, fboTex, 0);
+    { GLenum st = glCheckFramebufferStatus(GL_FRAMEBUFFER);
+      printf("[mpv] overlay FBO %dx%d status 0x%x\n", fboW, fboH, st); fflush(stdout); }
+    glClearColor(0, 0, 0, 0); glClear(GL_COLOR_BUFFER_BIT);
+    atomic_store(&quadroNovo, 1);
+  }
+  if (atomic_exchange(&quadroNovo, 0) && (M.render_context_update(rc) & MPV_RENDER_UPDATE_FRAME)) {
+    mpv_opengl_fbo f = { .fbo = (int)fbo, .w = fboW, .h = fboH, .internal_format = 0 };
+    int naoFlip = 0, bloq = 0;
+    mpv_render_param ps[] = {
+      { MPV_RENDER_PARAM_OPENGL_FBO, &f },
+      { MPV_RENDER_PARAM_FLIP_Y, &naoFlip },
+      { MPV_RENDER_PARAM_BLOCK_FOR_TARGET_TIME, &bloq },
+      { 0, NULL } };
+    int r = M.render_context_render(rc, ps);
+    if (r < 0 && logado++ < 5) printf("[mpv] render failed: %d\n", r);
+    restaurar(&s);
+    salvar(&s);
+    if (++quadros == 1) etapa("ok mpv-first-render %dx%d", fboW, fboH);
+  }
+  if (!prog && !programa()) { restaurar(&s); return; }
+  glBindFramebuffer(GL_FRAMEBUFFER, (GLuint)s.fb);
+  glViewport(vp[0], vp[1], vp[2], vp[3]);
+  glDisable(GL_SCISSOR_TEST);
+  glEnable(GL_BLEND);
+  glBlendFuncSeparate(GL_ONE, GL_ONE_MINUS_SRC_ALPHA, GL_ONE, GL_ONE_MINUS_SRC_ALPHA);
+  glUseProgram(prog);
+  glActiveTexture(GL_TEXTURE0);
+  glBindTexture(GL_TEXTURE_2D, fboTex);
+  glUniform1i(uTex, 0);
+  glBindBuffer(GL_ARRAY_BUFFER, vbo);
+  glVertexAttribPointer(0, 2, GL_FLOAT, GL_FALSE, 0, (const void *)0);
+  glEnableVertexAttribArray(0);
+  glDrawArrays(GL_TRIANGLE_STRIP, 0, 4);
+  restaurar(&s);
+}
+
+// ---------------------------------------------------------------- create
+static void bindNoPrincipal(void) {
+  // The fork's tizen_esplus.c reads these at set_ecore_display time.
+  if (ajustes_mpv_bind_mpv()) { setenv("MPV_ESPLUS_BIND", "mpv", 1); }
+  else {
+    char hex[32];
+    snprintf(hex, sizeof hex, "%lx", (unsigned long)(uintptr_t)tpk_principal_rodar);
+    setenv("MPV_ESPLUS_RUNNER", hex, 1);
+    unsetenv("MPV_ESPLUS_BIND");
+  }
+}
+
+static int criar(void) {
+  char b[64];
+  int64_t wid;
+  const char *arte = getenv("NUVIO_TPK_ARTE");
+  if (mpv) return 1;
+  if (!carregar()) return 0;
+  tpk_janela_tamanho(&telaW, &telaH);
+  bindNoPrincipal();
+  etapa("begin mpv-create");
+  mpv = M.create();
+  if (!mpv) { etapa("fail mpv-create"); return 0; }
+  wid = (int64_t)(intptr_t)tpk_janela_ptr();
+  M.set_option(mpv, "wid", MPV_FORMAT_INT64, &wid);
+  opcao("vo", "libmpv");
+  opcao("ao", "esplus");
+  opcao("vd-queue-enable", "yes");
+  opcao("vd-queue-max-secs", "2");
+  opcao("gapless-audio", "no");
+  opcao("hr-seek", "no");
+  opcao("background-color", "#00000000");
+  opcao("sub-font-provider", "none");
+  if (arte) { opcao("sub-fonts-dir", arte); opcao("osd-fonts-dir", arte); }
+  opcao("osd-level", "0");             // Nuvio draws its own OSD
+  opcao("input-default-bindings", "no");
+  opcao("input-vo-keyboard", "no");
+  opcao("keep-open", "no");
+  opcao("idle", "yes");
+  opcao("terminal", "no");
+  opcao("msg-level", "all=v");
+  opcao("network-timeout", "30");
+  opcao("cache", "yes");
+  if (M.request_log_messages) M.request_log_messages(mpv, "v");
+  { int r = M.initialize(mpv);
+    etapa("%s mpv-initialize -> %d (tid %lu, wid %p, window %dx%d)", r >= 0 ? "ok" : "fail", r, fio(),
+          tpk_janela_ptr(), telaW, telaH);
+    if (r < 0) { M.terminate_destroy(mpv); mpv = NULL; return 0; } }
+  if (!criarRender()) { M.terminate_destroy(mpv); mpv = NULL; return 0; }
+  M.observe_property(mpv, OBS_PAUSE, "pause", MPV_FORMAT_FLAG);
+  M.observe_property(mpv, OBS_CACHE_PAUSE, "paused-for-cache", MPV_FORMAT_FLAG);
+  M.observe_property(mpv, OBS_BUFFER, "cache-buffering-state", MPV_FORMAT_INT64);
+  M.observe_property(mpv, OBS_W, "video-params/w", MPV_FORMAT_INT64);
+  M.observe_property(mpv, OBS_H, "video-params/h", MPV_FORMAT_INT64);
+  M.observe_property(mpv, OBS_SID, "sid", MPV_FORMAT_INT64);
+  M.observe_property(mpv, OBS_DUR, "duration", MPV_FORMAT_DOUBLE);
+  if (pthread_create(&fioEventos, NULL, eventos, NULL) == 0) pthread_detach(fioEventos);
+  snprintf(b, sizeof b, "%d", telaW);
+  (void)b;
+  return 1;
+}
+
+// ---------------------------------------------------------------- host API
+// Same contract as tizen-tpk/Video.cs: headers are "Name: value" lines;
+// X-Nuvio-Start / X-Nuvio-Resume / X-Nuvio-Prebuffer never go to the network.
+static void mAbrir(const char *url, const char *cab) {
+  char campos[4096] = "", ua[512] = "";
+  size_t usado = 0;
+  int cache = ajustes_mpv_cache();
+  atomic_fetch_add(&geracao, 1);
+  prontoEnviado = tocandoEnviado = 0; resPend = iniPend = 0; buscaAlvoMs = -1; ehResume = 0;
+  atomic_store(&posMs, 0); atomic_store(&pausadoA, 0);
+  if (!criar()) { nv_tpk_video_evento(EV_ERRO, -1, 2); return; }
+  for (const char *p = cab ? cab : ""; *p;) {
+    size_t n = strcspn(p, "\r\n");
+    const char *dois = memchr(p, ':', n);
+    if (dois) {
+      size_t nk = (size_t)(dois - p);
+      const char *v = dois + 1;
+      size_t nv;
+      while (*v == ' ' && v < p + n) v++;
+      nv = (size_t)(p + n - v);
+      if (nk == 13 && !strncmp(p, "X-Nuvio-Start", 13)) { iniMs = atoi(v); iniPend = iniMs > 0; }
+      else if (nk == 14 && !strncmp(p, "X-Nuvio-Resume", 14)) {
+        resMs = atoi(v); resPausado = 0; ehResume = 1; resPend = 1;
+        { const char *c = memchr(v, ',', nv); if (c) resPausado = atoi(c + 1) == 1; }
+      } else if (nk >= 8 && !strncmp(p, "X-Nuvio-", 8)) { /* prebuffer etc.: Samsung only */ }
+      else if (nk == 10 && !strncasecmp(p, "User-Agent", 10)) snprintf(ua, sizeof ua, "%.*s", (int)nv, v);
+      else if (usado + n + 2 < sizeof campos) {
+        // mpv's list separator is ','; a value with a comma would split: escape not supported, so skip it.
+        if (memchr(v, ',', nv)) printf("[mpv] header %.*s has a comma: not sent\n", (int)nk, p);
+        else { if (usado) campos[usado++] = ','; memcpy(campos + usado, p, n); usado += n; campos[usado] = 0; }
+      }
+    }
+    p += n; while (*p == '\r' || *p == '\n') p++;
+  }
+  prop("http-header-fields", campos);
+  prop("user-agent", ua[0] ? ua : "Mozilla/5.0 (SMART-TV; Linux; Tizen) Nuvio");
+  prop("demuxer-max-bytes", cache == 0 ? "32MiB" : cache == 1 ? "64MiB" : "150MiB");
+  prop("demuxer-max-back-bytes", cache == 0 ? "8MiB" : cache == 1 ? "16MiB" : "50MiB");
+  prop("mute", ehResume ? "yes" : "no");
+  prop("pause", "no");
+  prop("sid", "no");   // the app picks the subtitle (video_escolher_legenda)
+  {
+    char inicio[32] = "none";
+    int ms = ehResume ? resMs : iniPend ? iniMs : 0;
+    if (ms > 0) snprintf(inicio, sizeof inicio, "%.3f", ms / 1000.0);
+    prop("start", inicio);
+  }
+  { const char *u = url ? url : "";
+    const char *q = strpbrk(u, "?#");
+    snprintf(urlLog, sizeof urlLog, "%.*s%s", (int)(q ? (size_t)(q - u) : strlen(u)) > 120 ? 120 : (int)(q ? (size_t)(q - u) : strlen(u)), u, q ? "?..." : ""); }
+  printf("[mpv] open %s | settings: audio %s, cache %s, HDR10 info %s (not built yet), display bind %s, window %s, %zu header bytes%s%s\n",
+         urlLog, ajustes_mpv_audio() ? "Passthrough (NOT BUILT YET: stereo)" : "Stereo",
+         cache == 0 ? "Small 32/8 MiB" : cache == 1 ? "Medium 64/16 MiB" : "mpv default (150/50)",
+         ajustes_mpv_hdr10() ? "On" : "Off", ajustes_mpv_bind_mpv() ? "mpv thread" : "main thread",
+         tpk_janela_propria() ? "own" : "?", usado, iniPend ? " start-at-point" : "", ehResume ? " resume" : "");
+  fflush(stdout);
+  abriuEmMs = (unsigned)(agoraNs() / 1000000LL);
+  bindNoPrincipal();
+  etapa("begin mpv-prepare");
+  cmd("loadfile", url, "replace", NULL);
+}
+static void mParar(void) {
+  if (!mpv) return;
+  logMpv("stop");
+  cmd("stop", NULL, NULL, NULL);
+  atomic_store(&tocandoA, 0);
+  prontoEnviado = tocandoEnviado = 0;
+  atomic_store(&temLegenda, 0);
+}
+static void mPausar(int p) {
+  if (!mpv) return;
+  prop("pause", p ? "yes" : "no");
+  if (p) nv_tpk_video_evento(EV_PAUSADO, 1, 0);
+}
+static void mBuscar(int ms) {
+  char s[32];
+  if (!mpv) return;
+  snprintf(s, sizeof s, "%.3f", ms / 1000.0);
+  buscaAlvoMs = ms;
+  cmd("seek", s, "absolute+keyframes", NULL);
+}
+static void mVolume(int v) {
+  char s[16];
+  if (!mpv) return;
+  snprintf(s, sizeof s, "%d", v < 0 ? 0 : v > 100 ? 100 : v);
+  prop("volume", s);
+}
+static void mJanela(int x, int y, int w, int h) {
+  char b[32];
+  if (!mpv || w <= 0 || h <= 0) return;
+  // The video rect inside the window: mpv's margins (it places the plane itself).
+  snprintf(b, sizeof b, "%.4f", (double)x / telaW); prop("video-margin-ratio-left", b);
+  snprintf(b, sizeof b, "%.4f", 1.0 - (double)(x + w) / telaW); prop("video-margin-ratio-right", b);
+  snprintf(b, sizeof b, "%.4f", (double)y / telaH); prop("video-margin-ratio-top", b);
+  snprintf(b, sizeof b, "%.4f", 1.0 - (double)(y + h) / telaH); prop("video-margin-ratio-bottom", b);
+  printf("[mpv] video rect %d,%d %dx%d\n", x, y, w, h); fflush(stdout);
+}
+static void mAspecto(int x, int y, int w, int h, int lx, int ly, int lw, int lh) {
+  (void)lx; (void)ly; (void)lw; (void)lh;
+  mJanela(x, y, w, h);
+}
+static int mPos(void) { return atomic_load(&posMs); }
+// 0 audio idx, 1 subtitle idx (-1 none), 2 subtitle offset ms, 3 speed %, 4 exact seek ms, 5 mute, 6 audio log.
+static void mEscolher(int tipo, int idx) {
+  char s[32];
+  if (!mpv) return;
+  switch (tipo) {
+    case 0: snprintf(s, sizeof s, "%d", idx + 1); prop("aid", s); break;
+    case 1:
+      if (idx < 0) { prop("sid", "no"); atomic_store(&temLegenda, 0); }
+      else { snprintf(s, sizeof s, "%d", idx + 1); prop("sid", s); atomic_store(&temLegenda, 1); }
+      break;
+    case 2: snprintf(s, sizeof s, "%.3f", idx / 1000.0); prop("sub-delay", s); break;
+    case 3: {
+      int r;
+      snprintf(s, sizeof s, "%.2f", (idx < 25 ? 25 : idx > 400 ? 400 : idx) / 100.0);
+      r = M.set_property_string(mpv, "speed", s);
+      nv_tpk_video_evento(EV_VELOCIDADE, idx, r >= 0);
+      break;
+    }
+    case 4: snprintf(s, sizeof s, "%.3f", idx / 1000.0); buscaAlvoMs = idx; cmd("seek", s, "absolute+exact", NULL); break;
+    case 5: prop("mute", idx ? "yes" : "no"); break;
+    case 6: diagnosticoAberto(); break;
+    default: break;
+  }
+  printf("[mpv] choose %d/%d\n", tipo, idx); fflush(stdout);
+}
+
+// ---------------------------------------------------------------- swap
+// video_tpk.c hands its host pointers here; video_mpv_trocar puts the right
+// set back into its statics for each session.
+static struct { FnAbrir abrir; FnSemArg parar; FnInt pausar, buscar, volume; FnRet janela; FnPos pos; FnEscolher escolher; FnAspecto aspecto; } host;
+void video_mpv_host(void *abrir, void *parar, void *pausar, void *buscar, void *volume, void *janela, void *pos, void *escolher, void *aspecto) {
+  host.abrir = (FnAbrir)abrir; host.parar = (FnSemArg)parar; host.pausar = (FnInt)pausar; host.buscar = (FnInt)buscar;
+  host.volume = (FnInt)volume; host.janela = (FnRet)janela; host.pos = (FnPos)pos; host.escolher = (FnEscolher)escolher;
+  host.aspecto = (FnAspecto)aspecto;
+}
+// Fills the caller's pointers with the engine for this session.
+void video_mpv_ponteiros(int usarMpv, void **abrir, void **parar, void **pausar, void **buscar, void **volume,
+                         void **janela, void **pos, void **escolher, void **aspecto) {
+  static int anterior = -1;
+  if (anterior == 1 && !usarMpv && mpv) mParar();             // leaving mpv: free the plane for Samsung's player
+  if (anterior == 0 && usarMpv && host.parar) host.parar();  // and the other way round
+  anterior = usarMpv;
+  *abrir = usarMpv ? (void *)mAbrir : (void *)host.abrir;
+  *parar = usarMpv ? (void *)mParar : (void *)host.parar;
+  *pausar = usarMpv ? (void *)mPausar : (void *)host.pausar;
+  *buscar = usarMpv ? (void *)mBuscar : (void *)host.buscar;
+  *volume = usarMpv ? (void *)mVolume : (void *)host.volume;
+  *janela = usarMpv ? (void *)mJanela : (void *)host.janela;
+  *pos = usarMpv ? (void *)mPos : (void *)host.pos;
+  *escolher = usarMpv ? (void *)mEscolher : (void *)host.escolher;
+  *aspecto = usarMpv ? (void *)mAspecto : (void *)host.aspecto;
+}
+#endif
+#endif

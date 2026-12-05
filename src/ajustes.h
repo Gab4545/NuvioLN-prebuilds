@@ -126,6 +126,13 @@ int ajustes_quadros_taxa(void); // Android match frame rate: 0 Always, 1 Only if
 // 1 = the GPU decoder (hardware engine, miniatura_hw.c), 0 = the CPU route (default).
 int ajustes_miniatura_qualidade(void);
 int ajustes_miniatura_gpu(void);
+// mpv engine test (.tpk with libmpv.so) and the own-window host's Window mode.
+int ajustes_mpv_motor(void);      // 1 = Player engine mpv (test)
+int ajustes_mpv_audio(void);      // 1 = Passthrough
+int ajustes_mpv_cache(void);      // 0 Small, 1 Medium, 2 mpv default
+int ajustes_mpv_hdr10(void);      // 1 = send HDR10 info
+int ajustes_mpv_bind_mpv(void);   // 1 = set_ecore_display on mpv's thread
+int ajustes_janela_translucida(void);
 int ajustes_hdr_interface(void); // Experimental Android HDR output; default off.
 int ajustes_hdr_ui(void);   // #205: 1 = Automatico (padrao), 0 = Desligado
 // #202: -1 = ultimo modo usado (padrao); 0..7 = PlrAspecto aplicado ao abrir o video.

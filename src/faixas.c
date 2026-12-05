@@ -231,7 +231,13 @@ static int ehPgs(const VideoFaixa *f) {
   (void)f; return 0;
 #endif
 }
+#ifdef NV_TPK
+int video_mpv_ativo(void);   // video_mpv_tpk.c: mpv draws the embedded subtitles itself
+#endif
 static int vaiOverlay(const VideoFaixa *f) {
+#ifdef NV_TPK
+  if (video_mpv_ativo()) return 0;
+#endif
   return f && (faixasmkv_overlay(f->codec, FX_TEXTO_OVERLAY) || ehPgs(f));
 }
 

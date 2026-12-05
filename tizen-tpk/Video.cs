@@ -113,6 +113,47 @@ namespace NuvioTpk
         [DllImport("libcapi-media-player.so.0")] static extern int player_get_streaming_buffering_time(IntPtr p, out int preMs, out int reMs);
         FnAspecto fAspecto;
         bool aspectoRecusado;
+#if NV_JANELA_PROPRIA
+        // OWN WINDOW (JanelaPropria.cs, mpv test branch): no NUI window to make a
+        // Display from. The player binds natively to the app's Ecore_Wl2 window as
+        // an OVERLAY, before prepare (plyn docs/tizen.md: no display = the
+        // position never moves). PLAYER_DISPLAY_TYPE_OVERLAY = 0.
+        [DllImport("libcapi-media-player.so.0")] static extern int player_set_ecore_wl_display(IntPtr p, int type, IntPtr win, int x, int y, int w, int h);
+        [DllImport("libnuvio.so")] static extern IntPtr nv_tpk_janela_ecore();
+        int displaysLogados;
+        void LigaDisplay(Player p)
+        {
+            IntPtr win = nv_tpk_janela_ecore();
+            int rc = win == IntPtr.Zero ? -1 : player_set_ecore_wl_display(p.Handle, 0, win, 0, 0, telaW, telaH);
+            if (displaysLogados++ < 5)
+                Log("[janela] player display: own window 0x" + win.ToString("x") + " " + telaW + "x" + telaH + " rc=0x" + rc.ToString("x") +
+                    " thread " + Thread.CurrentThread.ManagedThreadId);
+            if (rc != 0) throw new InvalidOperationException("player_set_ecore_wl_display rc=0x" + rc.ToString("x"));
+        }
+#else
+        void LigaDisplay(Player p) { p.Display = fazDisplay(); }
+#endif
+        // Display mode / ROI. With the own window the player has no managed Display
+        // (bound natively), so the managed DisplaySettings may refuse: native calls.
+        void Modo(PlayerDisplayMode m) { ModoDe(player, m); }
+        void ModoDe(Player p, PlayerDisplayMode m)
+        {
+#if NV_JANELA_PROPRIA
+            int rc = player_set_display_mode(p.Handle, m);
+            if (rc != 0) throw new InvalidOperationException("player_set_display_mode rc=0x" + rc.ToString("x"));
+#else
+            p.DisplaySettings.Mode = m;
+#endif
+        }
+        void Roi(int x, int y, int w, int h)
+        {
+#if NV_JANELA_PROPRIA
+            int rc = player_set_display_roi_area(player.Handle, x, y, w, h);
+            if (rc != 0) throw new InvalidOperationException("player_set_display_roi_area rc=0x" + rc.ToString("x"));
+#else
+            player.DisplaySettings.SetRoi(new Rectangle(x, y, w, h));
+#endif
+        }
         [UnmanagedFunctionPointer(CallingConvention.Cdecl)] delegate int FnPos();
         [UnmanagedFunctionPointer(CallingConvention.Cdecl)] delegate void FnEscolher(int tipo, int idx);
 
@@ -704,8 +745,8 @@ namespace NuvioTpk
                     else Log("cabecalho ignorado pelo player: " + nome);
                 }
                 p.SetSource(new MediaUriSource(url));
-                p.Display = fazDisplay();
-                p.DisplaySettings.Mode = PlayerDisplayMode.LetterBox;
+                LigaDisplay(p);
+                ModoDe(p, PlayerDisplayMode.LetterBox);
                 // (Seek antes do Prepare: o S95C aceita e ignora — log 10 — e a
                 // leitura da posicao para conferir custava ~0,5 s. Vai so no Ready.)
                 long retT0 = Stopwatch.GetTimestamp();
@@ -826,8 +867,8 @@ namespace NuvioTpk
                 p.ErrorOccurred += (s, e) => Log("[audio] prime erro do player " + e.Error);
                 p.PlaybackInterrupted += (s, e) => Log("[audio] prime interrompido " + e.Reason);
                 p.SetSource(new MediaUriSource(arquivo));
-                p.Display = fazDisplay();
-                p.DisplaySettings.Mode = PlayerDisplayMode.LetterBox;
+                LigaDisplay(p);
+                ModoDe(p, PlayerDisplayMode.LetterBox);
                 var prep = p.PrepareAsync();
                 // Excecao de um prepare abandonado (timeout) nao pode sobrar solta.
                 _ = prep.ContinueWith(t => { var _e = t.Exception; }, System.Threading.Tasks.TaskContinuationOptions.OnlyOnFaulted);
@@ -1131,7 +1172,7 @@ namespace NuvioTpk
                 if (telaCheiaSimples)
                 {
                     if (janelaMovida && GeometriaJanela != null) RestaurarJanela();
-                    player.DisplaySettings.Mode = PlayerDisplayMode.LetterBox;
+                    Modo(PlayerDisplayMode.LetterBox);
                     applied = true;
                     return;
                 }
@@ -1149,14 +1190,14 @@ namespace NuvioTpk
                     aspectoRecusado = true; // Only this player generation; a new open retries B.
                     // A driver may mutate Mode/ROI before returning an error.
                     // Leave Roi before applying the old path; never cache partial success.
-                    player.DisplaySettings.Mode = PlayerDisplayMode.LetterBox;
+                    Modo(PlayerDisplayMode.LetterBox);
                 }
                 bool fullscreen = lx == 0 && ly == 0 && lw == telaW && lh == telaH;
                 if (GeometriaJanela != null) applied = JanelaTizen45(lx, ly, lw, lh, fullscreen);
                 else
                 {
-                    player.DisplaySettings.Mode = fullscreen ? PlayerDisplayMode.LetterBox : PlayerDisplayMode.Roi;
-                    if (!fullscreen) player.DisplaySettings.SetRoi(new Rectangle(lx, ly, lw, lh));
+                    Modo(fullscreen ? PlayerDisplayMode.LetterBox : PlayerDisplayMode.Roi);
+                    if (!fullscreen) Roi(lx, ly, lw, lh);
                     applied = true;
                 }
             }
@@ -1169,7 +1210,7 @@ namespace NuvioTpk
                 if (!applied)
                 {
                     // Failed legacy work must not leave a moved ElmSharp window or active partial ROI.
-                    try { player.DisplaySettings.Mode = PlayerDisplayMode.LetterBox; }
+                    try { Modo(PlayerDisplayMode.LetterBox); }
                     catch (Exception e) { motivo += "; reset-mode: " + e.Message; }
                     if (GeometriaJanela != null && janelaMovida)
                     {

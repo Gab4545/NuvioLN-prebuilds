@@ -39,6 +39,8 @@
 #include <unistd.h>
 
 int main(int argc, char **argv);
+int tpk_janela_propria(void);           // tpk_janela.c
+void tpk_janela_tamanho(int *w, int *h);
 
 // Shared startup trace: persist native steps for every TPK host.
 // ---------------------------------------------------------------- RASTRO
@@ -48,6 +50,12 @@ int main(int argc, char **argv);
 // a linha ja esta no disco. Tambem vai para o nuvio.log (printf), que e o que
 // o envio automatico sobe quando o login funcionar.
 static char etapasArq[600], etapasAnt[600];
+// The own-window host (tpk_janela.c) writes steps before nv_tpk_iniciar.
+void tpk_etapas_definir(const char *dados) {
+  if (etapasArq[0] || !dados) return;
+  snprintf(etapasArq, sizeof etapasArq, "%s/tpk-etapas.txt", dados);
+  snprintf(etapasAnt, sizeof etapasAnt, "%s/tpk-etapas-anterior.txt", dados);
+}
 void nv_tpk40_etapa(const char *linha) {
   char buf[700];
   int fd, n;
@@ -204,12 +212,12 @@ int nv_tpk_iniciar(const char *arte, const char *dados, int w, int h) {
   // O locale do host (.NET, idioma da TV) chega aqui ja aplicado; o main()
   // volta o numerico para o C, e isto cobre o que roda antes dele.
   setlocale(LC_NUMERIC, "C");
-  snprintf(etapasArq, sizeof etapasArq, "%s/tpk-etapas.txt", dados);
-  snprintf(etapasAnt, sizeof etapasAnt, "%s/tpk-etapas-anterior.txt", dados);
+  tpk_etapas_definir(dados);
   nv_tpk40_etapa("begin egl-load");
   if (tpk_egl_carregar() != 0) { nv_tpk40_etapa(erro); nv_tpk40_etapa("fail egl-load"); return -1; }
   nv_tpk40_etapa("ok egl-load");
   if (w > 0 && h > 0) { telaW = w; telaH = h; }
+  if (tpk_janela_propria()) tpk_janela_tamanho(&telaW, &telaH);
   snprintf(dirArte, sizeof dirArte, "%s", arte);
   // <pacote>/res/art: o motor P2P (p2pmotor_motor.c) acha a libnuvio_engine.so
   // em <pacote>/lib mesmo quando esta libnuvio.so e a encenada em data/.
@@ -433,8 +441,192 @@ int nv_tpk_quadro(void) {
   return r;
 }
 
+// ================= OWN WINDOW (tpk_janela.c, mpv test branch) =================
+// No framework thread: the app thread makes and keeps its own EGL context on
+// the window tpk_janela.c opened, and swaps itself. While the window is hidden
+// (OnPause, iconified) it does not swap: eglSwapBuffers on a hidden Wayland
+// surface can wait for a frame callback that never comes.
+int tpk_janela_propria(void);
+void *tpk_janela_wl_display(void);
+void *tpk_janela_egl_nativo(void);
+void tpk_janela_tamanho(int *w, int *h);
+const char *tpk_janela_modo_nome(void);
+static volatile int ocultaPropria;   // 1 = hidden: the app thread waits in tpk_gl_trocar
+static int glesVersao;
+static unsigned propQuadros;
+void tpk_janela_visivel(int visivel, const char *porque) {
+  pthread_mutex_lock(&trava);
+  if (ocultaPropria == !visivel) { pthread_mutex_unlock(&trava); return; }
+  ocultaPropria = !visivel;
+  pthread_cond_broadcast(&mudou);
+  pthread_mutex_unlock(&trava);
+  printf("[janela] drawing %s (%s)\n", visivel ? "resumed" : "paused", porque);
+  fflush(stdout);
+}
+// Host OnPause(0) / OnResume(1).
+__attribute__((visibility("default")))
+void nv_tpk_visivel(int visivel) { tpk_janela_visivel(visivel, visivel ? "resume" : "pause"); }
+
+static void *propriaCriar(void) {
+  EGLint maj = 0, min = 0, n = 0, R = 0, G = 0, B = 0, A = 0;
+  EGLConfig cfg;
+  char b[300];
+  static const EGLint pede[] = { EGL_SURFACE_TYPE, EGL_WINDOW_BIT, EGL_RED_SIZE, 8, EGL_GREEN_SIZE, 8,
+                                 EGL_BLUE_SIZE, 8, EGL_ALPHA_SIZE, 8, EGL_RENDERABLE_TYPE, EGL_OPENGL_ES2_BIT, EGL_NONE };
+  static const EGLint ctx3[] = { 0x3098 /*EGL_CONTEXT_CLIENT_VERSION*/, 3, EGL_NONE };
+  static const EGLint ctx2[] = { 0x3098, 2, EGL_NONE };
+  nv_tpk40_etapa("begin app-context own-window");
+  if (!tpkEgl.GetDisplay || !tpkEgl.Initialize || !tpkEgl.CreateWindowSurface || !tpkEgl.CreateContext || !tpkEgl.SwapBuffers) {
+    snprintf(erro, sizeof erro, "libEGL missing a call for the own window"); nv_tpk40_etapa(erro); return NULL;
+  }
+  dpy = eglGetDisplay((EGLNativeDisplayType)tpk_janela_wl_display());
+  snprintf(b, sizeof b, "%s egl-display %p (0x%x)", dpy != EGL_NO_DISPLAY ? "ok" : "fail", dpy, eglGetError());
+  nv_tpk40_etapa(b);
+  if (dpy == EGL_NO_DISPLAY) { snprintf(erro, sizeof erro, "%s", b); return NULL; }
+  if (!eglInitialize(dpy, &maj, &min)) {
+    snprintf(erro, sizeof erro, "fail egl-initialize 0x%x", eglGetError()); nv_tpk40_etapa(erro); return NULL;
+  }
+  if (tpkEgl.BindAPI) eglBindAPI(0x30A0 /*EGL_OPENGL_ES_API*/);
+  if (!eglChooseConfig(dpy, pede, &cfg, 1, &n) || n < 1) {
+    snprintf(erro, sizeof erro, "fail egl-config RGBA8888 n=%d 0x%x", (int)n, eglGetError()); nv_tpk40_etapa(erro); return NULL;
+  }
+  eglGetConfigAttrib(dpy, cfg, EGL_RED_SIZE, &R); eglGetConfigAttrib(dpy, cfg, EGL_GREEN_SIZE, &G);
+  eglGetConfigAttrib(dpy, cfg, EGL_BLUE_SIZE, &B); eglGetConfigAttrib(dpy, cfg, EGL_ALPHA_SIZE, &A);
+  snprintf(b, sizeof b, "ok egl-config EGL %d.%d R%d G%d B%d A%d", (int)maj, (int)min, (int)R, (int)G, (int)B, (int)A);
+  nv_tpk40_etapa(b);
+  sup = eglCreateWindowSurface(dpy, cfg, (EGLNativeWindowType)tpk_janela_egl_nativo(), NULL);
+  if (sup == EGL_NO_SURFACE) {
+    snprintf(erro, sizeof erro, "fail egl-surface 0x%x", eglGetError()); nv_tpk40_etapa(erro); return NULL;
+  }
+  nv_tpk40_etapa("ok egl-surface");
+  // GLES 3 first: libplacebo (mpv) wants 3.0; Nuvio's ES2 shaders run in both.
+  ctx = eglCreateContext(dpy, cfg, EGL_NO_CONTEXT, ctx3);
+  glesVersao = 3;
+  if (ctx == EGL_NO_CONTEXT) {
+    EGLint e3 = eglGetError();
+    ctx = eglCreateContext(dpy, cfg, EGL_NO_CONTEXT, ctx2);
+    glesVersao = 2;
+    snprintf(b, sizeof b, "note egl-context GLES3 refused 0x%x, GLES2 %s", e3, ctx != EGL_NO_CONTEXT ? "ok" : "refused too");
+    nv_tpk40_etapa(b);
+  }
+  if (ctx == EGL_NO_CONTEXT || !eglMakeCurrent(dpy, sup, sup, ctx)) {
+    snprintf(erro, sizeof erro, "fail egl-context 0x%x", eglGetError()); nv_tpk40_etapa(erro); return NULL;
+  }
+  if (tpkEgl.SwapInterval) eglSwapInterval(dpy, 0);   // vsync dropped Tizen 9 to 3 fps
+  { EGLint sw = 0, sh = 0;
+    if (tpkEgl.QuerySurface) { eglQuerySurface(dpy, sup, EGL_WIDTH, &sw); eglQuerySurface(dpy, sup, EGL_HEIGHT, &sh); }
+    snprintf(b, sizeof b, "ok egl-context GLES%d surface %dx%d app %dx%d window %s app-thread", glesVersao,
+             (int)sw, (int)sh, telaW, telaH, tpk_janela_modo_nome());
+    nv_tpk40_etapa(b);
+    if (sw >= 640 && sh >= 360 && ((int)sw != telaW || (int)sh != telaH)) { telaW = (int)sw; telaH = (int)sh; } }
+  printf("[tpk] own window: GL_VERSION=%s GL_RENDERER=%s\n", (const char *)glGetString(GL_VERSION),
+         (const char *)glGetString(GL_RENDERER));
+  printf("[tpk] own window: GL_EXTENSIONS=%s\n", (const char *)glGetString(GL_EXTENSIONS));
+  fflush(stdout);
+  glClearColor(0, 0, 0, 1);
+  glClear(GL_COLOR_BUFFER_BIT);
+  nv_tpk40_etapa("ok app-context");
+  return (void *)1;
+}
+int tpk_gles_versao(void) { return glesVersao; }
+
+// STRAIGHTEN PASS (plyn docs/tizen.md: the video plane mixes STRAIGHT alpha;
+// our blend writes premultiplied RGB). On NUI 8/9 the host told DALi "our RGB
+// is premultiplied" while libass drew (tpkborda.c, Exibe.cs). The own window
+// has no DALi: while tpkborda says so, the frame is divided by its alpha in
+// place before the swap. Copy to a texture, draw back with blending off.
+static volatile int endireitarQuer;
+void tpk_endireitar(int quer) { endireitarQuer = quer; }
+void gfx_estado_externo(void);
+static void endireitar(void) {
+  static GLuint prog, tex, vbo;
+  static int falhou, tw, th, logado;
+  static GLint uTex;
+  GLint vp[4];
+  if (falhou) return;
+  if (!prog) {
+    static const char *vs = "attribute vec2 p; varying vec2 t; void main(){ t = p * 0.5 + 0.5; gl_Position = vec4(p, 0.0, 1.0); }";
+    static const char *fs = "precision mediump float; varying vec2 t; uniform sampler2D s;"
+                            "void main(){ vec4 c = texture2D(s, t); gl_FragColor = c.a > 0.0 ? vec4(c.rgb / c.a, c.a) : vec4(0.0); }";
+    static const float q[] = { -1, -1, 1, -1, -1, 1, 1, 1 };
+    GLuint v = glCreateShader(GL_VERTEX_SHADER), f = glCreateShader(GL_FRAGMENT_SHADER);
+    GLint ok = 0;
+    glShaderSource(v, 1, &vs, NULL); glCompileShader(v);
+    glShaderSource(f, 1, &fs, NULL); glCompileShader(f);
+    prog = glCreateProgram();
+    glAttachShader(prog, v); glAttachShader(prog, f);
+    glBindAttribLocation(prog, 0, "p");
+    glLinkProgram(prog);
+    glGetProgramiv(prog, GL_LINK_STATUS, &ok);
+    if (!ok) { falhou = 1; printf("[janela] straighten pass: program failed, pass off\n"); fflush(stdout); return; }
+    uTex = glGetUniformLocation(prog, "s");
+    glGenBuffers(1, &vbo);
+    glBindBuffer(GL_ARRAY_BUFFER, vbo);
+    glBufferData(GL_ARRAY_BUFFER, sizeof q, q, GL_STATIC_DRAW);
+    glGenTextures(1, &tex);
+  }
+  glGetIntegerv(GL_VIEWPORT, vp);
+  glBindFramebuffer(GL_FRAMEBUFFER, 0);
+  glViewport(0, 0, telaW, telaH);
+  glActiveTexture(GL_TEXTURE0);
+  glBindTexture(GL_TEXTURE_2D, tex);
+  if (tw != telaW || th != telaH) {
+    tw = telaW; th = telaH;
+    glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, tw, th, 0, GL_RGBA, GL_UNSIGNED_BYTE, NULL);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+  }
+  glCopyTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, 0, 0, tw, th);
+  glDisable(GL_BLEND);
+  glDisable(GL_SCISSOR_TEST);
+  glUseProgram(prog);
+  glUniform1i(uTex, 0);
+  glBindBuffer(GL_ARRAY_BUFFER, vbo);
+  glVertexAttribPointer(0, 2, GL_FLOAT, GL_FALSE, 0, (const void *)0);
+  glEnableVertexAttribArray(0);
+  glDrawArrays(GL_TRIANGLE_STRIP, 0, 4);
+  glEnable(GL_BLEND);
+  glViewport(vp[0], vp[1], vp[2], vp[3]);
+  gfx_estado_externo();
+  if (!logado) { logado = 1; printf("[janela] straighten pass ran (first time, %dx%d)\n", tw, th); fflush(stdout); }
+}
+
+static void propriaTrocar(void) {
+  if (endireitarQuer) endireitar();
+  if (!eglSwapBuffers(dpy, sup)) {
+    static int avisou;
+    if (avisou++ < 5) { printf("[tpk] eglSwapBuffers failed 0x%x\n", eglGetError()); fflush(stdout); }
+  }
+  if (++propQuadros == 1) { nv_tpk40_etapa("ok first-frame"); nv_tpk40_etapa("begin steady-frames"); }
+  else if (propQuadros == 30) nv_tpk40_etapa("ok steady-frames");
+  else if (propQuadros % 3600 == 0) { printf("[tpk] own window frames=%u\n", propQuadros); fflush(stdout); }
+  // Background / low memory, and the hidden window: wait here, as the NUI
+  // path waited for its turn.
+  pthread_mutex_lock(&trava);
+  for (;;) {
+    if (cicloPendente) {
+      Uint32 tipo = cicloPendente == 2 ? SDL_APP_LOWMEMORY : SDL_APP_WILLENTERBACKGROUND;
+      cicloPendente = 0;
+      pthread_mutex_unlock(&trava);
+      player_ciclo_evento(tipo);
+      pthread_mutex_lock(&trava);
+      continue;
+    }
+    if (!ocultaPropria) break;
+    { struct timespec ate;
+      clock_gettime(CLOCK_REALTIME, &ate);
+      ate.tv_nsec += 200 * 1000000L;
+      if (ate.tv_nsec >= 1000000000L) { ate.tv_sec++; ate.tv_nsec -= 1000000000L; }
+      pthread_cond_timedwait(&mudou, &trava, &ate); }
+  }
+  pthread_mutex_unlock(&trava);
+}
+
 void *tpk_gl_criar(void) {
   etapasAnteriorParaLog();   // o main() ja abriu o nuvio.log a esta altura
+  if (tpk_janela_propria()) return propriaCriar();
   nv_tpk40_etapa("begin app-context");
   appEsperaVez(0);
   if (!eglMakeCurrent(dpy, sup, sup, ctx)) {
@@ -450,10 +642,12 @@ void *tpk_gl_criar(void) {
 int tpk_gl_intervalo(int intervalo) {
   /* Called on the app thread while it owns the framework EGL context.
    * API9+ already disables vsync: preserve that host configuration. */
+  if (tpk_janela_propria()) return tpkEgl.SwapInterval && tpkEgl.SwapInterval(dpy, 0) ? 0 : -1;
   return tpkEgl.SwapInterval && tpkEgl.SwapInterval(dpy, swapZero ? 0 : intervalo) ? 0 : -1;
 }
 
 void tpk_gl_trocar(void) {
+  if (tpk_janela_propria()) { propriaTrocar(); return; }
   eglMakeCurrent(dpy, EGL_NO_SURFACE, EGL_NO_SURFACE, EGL_NO_CONTEXT);
   appEsperaVez(1);
   eglMakeCurrent(dpy, sup, sup, ctx);

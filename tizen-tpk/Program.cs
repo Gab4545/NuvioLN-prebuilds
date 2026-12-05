@@ -20,6 +20,9 @@
 // assim voltar, poe o motivo na tela para foto. O rastro de etapas diz onde o
 // arranque anterior parou.
 #pragma warning disable CS0618
+// NV_JANELA_PROPRIA (NuvioTpk60 / NuvioTpk on the mpv test branch): this NUI
+// host is not compiled; JanelaPropria.cs is the host. NuvioTpk65 keeps it.
+#if !NV_JANELA_PROPRIA
 using System;
 using System.Collections.Generic;
 using System.Diagnostics;
@@ -1327,3 +1330,4 @@ namespace NuvioTpk
         }
     }
 }
+#endif

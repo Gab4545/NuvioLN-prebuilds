@@ -31,14 +31,26 @@ void nv_tpk_premult_registrar(TbFnInt premult) {
   __atomic_store_n(&reenviar, 1, __ATOMIC_RELEASE);
 }
 
+// Own window (tpk_janela.c, mpv test branch): no DALi to tell. The same
+// decision runs the straighten pass before the swap (tpk.c).
+int tpk_janela_propria(void);
+void tpk_endireitar(int quer);
+int video_mpv_legenda_quer(void);   // video_mpv_tpk.c: mpv is drawing a subtitle track
+
 // Fio do app, todo quadro (app.c).
 void tpkborda_quadro(void) {
   static int estado;
   /* Also while the app draws a text subtitle (owner 14/11/2026: faint at low
-   * opacity; player_legenda_app_quer). */
-  int quer = player_aberto() && (assrender_borda_quer() || player_legenda_app_quer());
+   * opacity; player_legenda_app_quer), and while mpv draws one. */
+  int quer = player_aberto() && (assrender_borda_quer() || player_legenda_app_quer() || video_mpv_legenda_quer());
   if (quer == estado && !__atomic_exchange_n(&reenviar, 0, __ATOMIC_ACQ_REL)) return;
   estado = quer;
+  if (tpk_janela_propria()) {
+    tpk_endireitar(quer);
+    printf("[janela] straighten pass %s\n", quer ? "on (subtitles over the video)" : "off");
+    fflush(stdout);
+    return;
+  }
   if (hPremult) hPremult(quer);
 }
 #endif

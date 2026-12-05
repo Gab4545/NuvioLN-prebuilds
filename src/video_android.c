@@ -1097,6 +1097,7 @@ JNIEXPORT void JNICALL Java_space_nuvio_nativelegacy_NvPlayer_nativeStats(JNIEnv
   statsValido = 1;
   sinal = redeFit.sinal;
   redeMinMs = minMs; redeMaxMs = alvoMs; redeMaxMb = alvoMb;
+  redeFit.semImagem = !tocandoDesde;   // windows before playback started are not judged
   if (redefit_segundo(&redeFit, bytes, carregando, redeKbps, (int)bufferMs, &mbps)) {
     redeMbps = mbps;
     /* English, numbers only: never URL, host or token. */

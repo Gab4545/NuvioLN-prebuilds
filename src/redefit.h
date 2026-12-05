@@ -8,6 +8,11 @@
 // mostly downloads as fast as playback reads, so the speed is the scene's
 // bitrate, not the link's (Homatics log 27/11/2026: 15 s buffer, no stall,
 // 66.6 < 71.8 Mbps flagged and autoplay dropped a good source).
+// Startup: a window that closes before the first frame is not judged, and one whose
+// buffer rose by REDEFIT_SOBE_MS is never a deficit: media piled up faster than
+// it played, whatever the speed vs the file's average bitrate says (SEI box log
+// 05/12/2026: three 68 Mbps remuxes, buffer 0.6 -> 1.1 -> 3.7 s, all flagged
+// under the 8 s floor and autoplay dropped two good sources).
 // Pure, no SDL: tests/redefit.sh compiles it on the Mac.
 #ifndef NV_REDEFIT_H
 #define NV_REDEFIT_H
@@ -19,11 +24,13 @@
 #define REDEFIT_REBUF_MS 60000u
 #define REDEFIT_PISO_MS 8000     // buffer below this: a slow window counts
 #define REDEFIT_QUEDA_MS 1000    // buffer fell this much in the window: it counts
+#define REDEFIT_SOBE_MS 1000     // buffer rose this much in the window: never counts
 enum { REDEFIT_OK = 0, REDEFIT_VAZAO = 1, REDEFIT_REBUFFER = 2 };
 
 typedef struct {
   long long bytes0, bytesJan;
   int segs, segsCarga, cargaUlt, baixas, rebufs, sinal, armado, bufIni, bufArmado;
+  int semImagem;   // caller: 1 until playback started (window not judged)
   unsigned rebufMs[REDEFIT_REBUF_MAX];
 } RedeFit;
 
@@ -33,7 +40,7 @@ typedef struct {
 static inline int redefit_segundo(RedeFit *r, long long bytes, int carregando, int kbps,
                                   int bufferMs, double *mbps) {
   long long d = 0;
-  int curto;
+  int curto, subiu;
   if (!r->bufArmado) { r->bufIni = bufferMs; r->bufArmado = 1; }
   if (bytes >= 0 && r->armado && bytes >= r->bytes0) d = bytes - r->bytes0;
   else carregando = 0;   // unmeasured second (first, counter reset or unknown)
@@ -43,8 +50,10 @@ static inline int redefit_segundo(RedeFit *r, long long bytes, int carregando, i
   *mbps = r->segsCarga ? r->bytesJan * 8.0 / (r->segsCarga * 1e6) : -1;
   curto = bufferMs < 0 || r->bufIni < 0 || bufferMs < REDEFIT_PISO_MS ||
           bufferMs <= r->bufIni - REDEFIT_QUEDA_MS;
+  subiu = bufferMs >= 0 && r->bufIni >= 0 && bufferMs >= r->bufIni + REDEFIT_SOBE_MS;
   r->bufIni = bufferMs;
-  if (r->segsCarga >= REDEFIT_CARGA_MIN && kbps > 0 && *mbps * 1000.0 < kbps && curto) {
+  if (r->semImagem) r->baixas = 0;   // before the first frame: nothing to judge
+  else if (r->segsCarga >= REDEFIT_CARGA_MIN && kbps > 0 && *mbps * 1000.0 < kbps && curto && !subiu) {
     if (++r->baixas >= REDEFIT_BAIXAS && !r->sinal) r->sinal = REDEFIT_VAZAO;
   } else r->baixas = 0;
   r->cargaUlt = r->segsCarga;

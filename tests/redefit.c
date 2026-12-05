@@ -65,6 +65,47 @@ int main(void) {
     redefit_segundo(&r, b, 1, 71800, -1, &m);
     for (k = 0; k < REDEFIT_BAIXAS; k++) janelaBuf(&r, &b, 66.6, 10, 71800, -1, &m);
     CHECK(r.sinal == REDEFIT_VAZAO); }
+  // SEI box 05/12: three ~68 Mbps remuxes, each one's startup windows read
+  // (window before the first frame, then a filling buffer under 8 s). Never a
+  // deficit: the buffer rose every window. Source 3 continues: deep buffer.
+  { static const struct { int kbps; double mbps[6]; int buf[6]; int n; } logSei[] = {
+      { 68345, { 3.5, 21.0, 50.6 }, { 0, 2370, 4659 }, 3 },
+      { 69636, { 3.9, 60.0, 52.0 }, { 0, 1140, 3718 }, 3 },
+      { 68232, { 3.3, 32.4, 55.8, 53.6, 50.8, 55.4 }, { 0, 1570, 4157, 18985, 14387, 14352 }, 6 } };
+    int f, k;
+    for (f = 0; f < 3; f++) {
+      RedeFit r = {0};
+      r.semImagem = 1;
+      redefit_segundo(&r, b, 1, logSei[f].kbps, 0, &m);
+      for (k = 0; k < logSei[f].n; k++) {
+        janelaBuf(&r, &b, logSei[f].mbps[k], 10, logSei[f].kbps, logSei[f].buf[k], &m);
+        r.semImagem = 0;   // the first window closed before the first frame
+      }
+      CHECK(!r.sinal);
+    } }
+  // Before the first frame nothing is judged, even a flat empty buffer; once
+  // playing, the same speed with the buffer flat or draining under 8 s flags.
+  { RedeFit r = {0}; int k;
+    r.semImagem = 1;
+    redefit_segundo(&r, b, 1, 68345, 0, &m);
+    for (k = 0; k < 6; k++) janelaBuf(&r, &b, 3.5, 10, 68345, 0, &m);
+    CHECK(!r.sinal && r.baixas == 0);
+    r.semImagem = 0;
+    for (k = 0; k <= REDEFIT_BAIXAS; k++)   // k=0: buffer 0 -> 6 s, rose: not counted
+      janelaBuf(&r, &b, 40, 10, 68345, 6000 - k * 1500, &m);
+    CHECK(r.sinal == REDEFIT_VAZAO); }
+  // A buffer creeping up by less than REDEFIT_SOBE_MS per window still counts.
+  { RedeFit r = {0}; int k;
+    redefit_segundo(&r, b, 1, 68345, 2000, &m);
+    for (k = 1; k <= REDEFIT_BAIXAS; k++) janelaBuf(&r, &b, 40, 10, 68345, 2000 + k * 500, &m);
+    CHECK(r.sinal == REDEFIT_VAZAO); }
+  // A slow window with a rising buffer breaks the run of slow windows.
+  { RedeFit r = {0};
+    redefit_segundo(&r, b, 1, 68345, 3000, &m);
+    janelaBuf(&r, &b, 40, 10, 68345, 3000, &m); janelaBuf(&r, &b, 40, 10, 68345, 3000, &m);
+    janelaBuf(&r, &b, 40, 10, 68345, 4500, &m);
+    janelaBuf(&r, &b, 40, 10, 68345, 4500, &m); janelaBuf(&r, &b, 40, 10, 68345, 4500, &m);
+    CHECK(!r.sinal); }
   // Rebuffers: two within 60 s flag; two spread out do not.
   { RedeFit r = {0};
     redefit_rebuffer(&r, 1000); redefit_rebuffer(&r, 70000);

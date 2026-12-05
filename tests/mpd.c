@@ -106,6 +106,22 @@ int main(void) {
   OK(ler(f, "http://h/p/x.mpd", 0, 0) && m.video.n == 7, "F: n %d %s", m.video.n, m.erro);
   OK(m.video.n == 7 && m.video.id[4] == 40 && m.video.id[5] == 50 && m.video.id[6] == 70, "F: ids");
 
+  // G) availabilityStartTime at the epoch (1970-01-01T00:00:00Z, 0 ms) is a real
+  //    value, not "absent": @duration counts from it, and r=-1 reaches the clock.
+  const char *g =
+    "<MPD type=\"dynamic\" availabilityStartTime=\"1970-01-01T00:00:00Z\"><Period start=\"PT0S\">"
+    "<AdaptationSet mimeType=\"video/mp4\"><SegmentTemplate timescale=\"1\" duration=\"6\" startNumber=\"1\" "
+    "media=\"/seg/$Number$.m4s\" initialization=\"/seg/init.m4s\"/>"
+    "<Representation id=\"v\" bandwidth=\"1\" height=\"720\" codecs=\"avc1\"/></AdaptationSet></Period></MPD>";
+  OK(ler(g, "http://h/live.mpd", 0, 60000) && m.video.n == 10 && m.video.id[9] == 10, "G: n %d %s", m.video.n, m.erro);
+  const char *g2 =
+    "<MPD type=\"dynamic\" availabilityStartTime=\"1970-01-01T00:00:00Z\"><Period start=\"PT0S\">"
+    "<AdaptationSet mimeType=\"video/mp4\"><SegmentTemplate timescale=\"1\" media=\"s$Time$\" initialization=\"i\">"
+    "<SegmentTimeline><S t=\"0\" d=\"6\" r=\"-1\"/></SegmentTimeline></SegmentTemplate>"
+    "<Representation id=\"v\" codecs=\"avc1\"/></AdaptationSet></Period></MPD>";
+  OK(ler(g2, "http://h/live.mpd", 0, 60000) && m.video.n == 10 && m.video.id[9] == 54, "G2: n %d ult %lld %s",
+     m.video.n, m.video.n ? m.video.id[m.video.n - 1] : -1, m.erro);
+
   if (falhas) { printf("mpd: %d falha(s)\n", falhas); return 1; }
   printf("mpd: tudo ok\n");
   return 0;

@@ -4,6 +4,11 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <limits.h>
+
+// availabilityStartTime absent or unreadable. 1970-01-01T00:00:00Z (0 ms) is a
+// real value many packagers use, so 0 cannot mean "none".
+#define MPD_SEM_DATA LLONG_MIN
 
 #define MPD_S_MAX 160   // SegmentTimeline <S> kept (the newest; t is made absolute as they are read)
 
@@ -154,13 +159,13 @@ static double mpdDuracao(const char *s) {
   return tot;
 }
 
-// "2024-01-02T03:04:05.678Z" / "+05:30": ms since 1970 (0 when unreadable).
+// "2024-01-02T03:04:05.678Z" / "+05:30": ms since 1970 (MPD_SEM_DATA when unreadable).
 static long long mpdData(const char *s) {
   int a, me, d, h = 0, mi = 0, n = 0;
   double se = 0;
   long long dias, ms;
   const char *z;
-  if (sscanf(s, "%d-%d-%dT%d:%d:%lf%n", &a, &me, &d, &h, &mi, &se, &n) < 3) return 0;
+  if (sscanf(s, "%d-%d-%dT%d:%d:%lf%n", &a, &me, &d, &h, &mi, &se, &n) < 3) return MPD_SEM_DATA;
   // days from civil (Howard Hinnant)
   { int y = a - (me <= 2);
     long era = (y >= 0 ? y : y - 399) / 400;
@@ -295,7 +300,7 @@ static int mpdLista(const MpdRep *r, MpdTrilha *tr, int dinamico, long long astM
     snprintf(modelo, nm, "timeline");
     // r=-1 on the last <S>: up to the live edge on the clock.
     if (ultimo.r < 0) {
-      if (dinamico && astMs > 0 && agoraMs > astMs) {
+      if (dinamico && astMs != MPD_SEM_DATA && agoraMs > astMs) {
         aoVivo = (long long)(((double)(agoraMs - astMs) / 1000.0 - inicioS) * (double)ts) + t->pto;
         ultimo.r = ultimo.d > 0 && aoVivo > ultimo.t ? (aoVivo - ultimo.t) / ultimo.d - 1 : 0;
         if (ultimo.r < 0) ultimo.r = 0;
@@ -324,7 +329,7 @@ static int mpdLista(const MpdRep *r, MpdTrilha *tr, int dinamico, long long astM
     long long ult, i0, i;
     double dur = (double)t->duration / (double)ts;
     snprintf(modelo, nm, "duracao");
-    if (!dinamico || astMs <= 0) { snprintf(erro, ne, "rep %s: @duration sem MPD ao vivo (VOD nao coberto)", r->id); return 0; }
+    if (!dinamico || astMs == MPD_SEM_DATA) { snprintf(erro, ne, "rep %s: @duration sem MPD ao vivo (VOD nao coberto)", r->id); return 0; }
     // Complete segments up to now; ten of them.
     ult = sn + (long long)(((double)(agoraMs - astMs) / 1000.0 - inicioS) / dur) - 1;
     if (ult < sn) ult = sn;
@@ -345,7 +350,7 @@ int mpd_ler(const char *xml, size_t n, const char *url, int alturaAlvo, long lon
   const char *p, *fim = xml + n, *ultimoPeriodo = NULL;
   MpdTag g;
   char baseMpd[1024], basePer[1024], baseAs[1024], v[512], tipo[48];
-  long long astMs = 0;
+  long long astMs = MPD_SEM_DATA;
   double inicioS = 0;
   int naRaiz = 0, conjunto = -1, noAs = 0, noRep = 0, temV = 0, temA = 0, achouBase = 0;
   MpdModelo *alvoS = NULL;

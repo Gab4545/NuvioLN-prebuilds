@@ -44,6 +44,9 @@ ctr_run --rm --platform linux/arm64 -e JOBS="${NV_JOBS:-4}" -v "$W":/w nuvio-web
   apt-get install -y -qq git python3-pip >/dev/null
   pip3 install -q --break-system-packages "meson>=1.3,<2" "cmake>=3.20,<4" >/dev/null
   ln -sf /usr/bin/git /usr/local/bin/git
+  # The SDK pkg-config is the buildroot wrapper: it prefixes its sysroot to every
+  # path, so FFmpeg could not use the libxml2 built into /w/build/prefix.
+  ln -sf /usr/bin/pkg-config /usr/local/bin/pkg-config
   export PATH=/usr/local/bin:$PATH
   for t in meson cmake git ninja pkg-config; do echo "$t: $(command -v $t)"; done
   meson --version; cmake --version | head -1; git --version

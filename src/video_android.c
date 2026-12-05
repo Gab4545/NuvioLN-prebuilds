@@ -37,6 +37,7 @@
 #ifdef NV_ANDROID
 #include "marco.h"
 #include "streams.h"
+#include "clearkey.h"
 #include "video.h"
 #include "trailer.h"
 #include "player.h"
@@ -1249,6 +1250,21 @@ JNIEXPORT jint JNICALL Java_space_nuvio_nativelegacy_NvPlayer_nativeFrameRateMat
   (void)env; (void)cls;
   if (trailer_aberto() && !player_tem_video()) return 2;
   return ajustes_quadros_taxa();
+}
+
+// CNC Verse (05/12): the add-on's ClearKey pairs for this source URL
+// (behaviorHints.clearKeys, filed by the stream parser), "kid:key,..." hex, or
+// "". ChaveClara.kt asks when Media3 builds the item. SECRET: never logged.
+JNIEXPORT jstring JNICALL Java_space_nuvio_nativelegacy_NvPlayer_nativeChavesClaras(JNIEnv *env, jclass cls, jstring url) {
+  char txt[CLEARKEY_MAX * 66 + 1] = "";
+  const char *u = url ? (*env)->GetStringUTFChars(env, url, NULL) : NULL;
+  (void)cls;
+  if (u) {
+    ClearKeys ck;
+    if (clearkey_do_registro(u, &ck)) clearkey_texto(&ck, txt, sizeof txt);
+    (*env)->ReleaseStringUTFChars(env, url, u);
+  }
+  return (*env)->NewStringUTF(env, txt);
 }
 
 JNIEXPORT jint JNICALL Java_space_nuvio_nativelegacy_NvPlayer_nativeLimitedStatus(JNIEnv *env, jclass cls) {

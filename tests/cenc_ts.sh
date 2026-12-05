@@ -67,18 +67,50 @@ ffmpeg -v error -i "$M/errado.ts" -f null - > "$M/dec.txt" 2>&1 || true
 grep -q "SEM CHAVE" "$M/sem.txt" && grep -q "cifrados=[1-9]" "$M/sem.txt" \
   && echo "ok  cenc_ts: KID sem chave vira log e contagem, nao lixo" || { echo "FALHOU cenc_ts: KID sem chave"; cat "$M/sem.txt"; exit 1; }
 
-# 2. The proxy end to end (master -> variant + audio, init, segments).
+# The same segments as a DASH MPD (the add-on's next version sends the .mpd).
+cat > "$M/srv/live.mpd" <<'MPD'
+<?xml version="1.0" encoding="utf-8"?>
+<MPD xmlns="urn:mpeg:dash:schema:mpd:2011" xmlns:cenc="urn:mpeg:cenc:2013" type="static" mediaPresentationDuration="PT12S">
+ <Period start="PT0S">
+  <AdaptationSet mimeType="video/mp4" contentType="video">
+   <BaseURL>v/</BaseURL>
+   <ContentProtection schemeIdUri="urn:mpeg:dash:mp4protection:2011" value="cenc"/>
+   <SegmentTemplate timescale="1000" startNumber="0" initialization="init.mp4" media="seg$Number$.m4s">
+    <SegmentTimeline><S t="0" d="2000" r="5"/></SegmentTimeline>
+   </SegmentTemplate>
+   <Representation id="v1" bandwidth="500000" height="360" codecs="avc1.64001e"/>
+  </AdaptationSet>
+  <AdaptationSet mimeType="audio/mp4" lang="hi">
+   <BaseURL>a/</BaseURL>
+   <SegmentTemplate timescale="1000" startNumber="0" initialization="init.mp4" media="seg$Number$.m4s">
+    <SegmentTimeline><S t="0" d="2000" r="5"/></SegmentTimeline>
+   </SegmentTemplate>
+   <Representation id="a1" bandwidth="64000" codecs="mp4a.40.2"/>
+  </AdaptationSet>
+ </Period>
+</MPD>
+MPD
+
+# 2. The proxy end to end (master -> variant + audio, init, segments; then DASH).
 port=$(python3 -c 'import socket; s=socket.socket(); s.bind(("127.0.0.1",0)); print(s.getsockname()[1]); s.close()')
 python3 -m http.server "$port" --bind 127.0.0.1 --directory "$M/srv" > /dev/null 2>&1 & srv=$!
 sleep 0.7
 cc "${flags[@]}" -ffunction-sections -fdata-sections -Wl,--gc-sections -Wno-deprecated-declarations \
   src/rede.c src/redeurl.c src/stream_parse.c src/cachemarca.c src/dobra.c src/fontefiltro.c src/linguas.c src/js.c \
-  src/badges.c src/aes128.c src/clearkey.c src/cenc_ts.c tests/proxyts_clearkey.c -DNV_FONTECAB_TESTE \
+  src/badges.c src/aes128.c src/clearkey.c src/mpd.c src/cenc_ts.c tests/proxyts_clearkey.c -DNV_FONTECAB_TESTE \
   -I/usr/include/SDL2 -I/opt/homebrew/include -I/opt/homebrew/include/SDL2 -L/opt/homebrew/lib -lSDL2 "${libs[@]}" -o "$M/proxy"
-"$M/proxy" "http://127.0.0.1:$port" "$M" | tee "$M/proxy.txt" | grep -E "^(ok|FALHOU)|clearkey:|EXT-X-KEY" || true
+"$M/proxy" "http://127.0.0.1:$port" "$M" | tee "$M/proxy.txt" | grep -E "^(ok|FALHOU)|clearkey|EXT-X-KEY|dash" || true
 grep -q "tudo ok" "$M/proxy.txt" || { echo "FALHOU proxy"; exit 1; }
 [ "$(ffprobe -v error -show_entries stream=codec_name -of csv=p=0 "$M/proxy.ts" | sort -u | xargs)" = "aac h264" ] \
   && echo "ok  proxy: TS com h264 + aac" || { echo "FALHOU proxy: faixas"; exit 1; }
 ffmpeg -v error -i "$M/proxy.ts" -f null - > "$M/dec.txt" 2>&1
 [ ! -s "$M/dec.txt" ] && echo "ok  proxy: o TS entregue decodifica sem erro" || { echo "FALHOU proxy: erros ao decodificar"; head -5 "$M/dec.txt"; exit 1; }
+[ "$(ffprobe -v error -show_entries stream=codec_name -of csv=p=0 "$M/dash.ts" | sort -u | xargs)" = "aac h264" ] \
+  && echo "ok  proxy dash: TS com h264 + aac" || { echo "FALHOU proxy dash: faixas"; exit 1; }
+ffmpeg -v error -i "$M/dash.ts" -f null - > "$M/dec.txt" 2>&1
+[ ! -s "$M/dec.txt" ] && echo "ok  proxy dash: o TS entregue decodifica sem erro" || { echo "FALHOU proxy dash: erros ao decodificar"; head -5 "$M/dec.txt"; exit 1; }
+grep -q "dash: video avc1.64001e" "$M/proxy.txt" && grep -q "do addon (behaviorHints)" "$M/proxy.txt" \
+  && echo "ok  proxy dash: log descreve o MPD e a origem das chaves" || { echo "FALHOU proxy dash: log"; exit 1; }
+! grep -q "00112233445566778899aabbccddeeff\|ffeeddccbbaa99887766554433221100" "$M/proxy.txt" \
+  && echo "ok  proxy: nenhuma chave no log" || { echo "FALHOU proxy: chave no log"; exit 1; }
 echo "cenc_ts: tudo ok"

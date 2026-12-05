@@ -63,6 +63,7 @@
 #include "vertudo.h"
 #include "guia.h"
 #include "livetvdiag.h"
+#include "clearkey.h"
 #include "proxyts.h"
 #include "fontecab.h"
 #include "webosver.h"
@@ -1327,6 +1328,11 @@ static const char *urlCanal(const Stream *s, char *buf, size_t n) {
   video_definir_cabecalhos(canalCabs);
   int salvoProxy = guia_proxy_do_canal(id, -1);
   int usarProxy = salvoProxy < 0 ? ajustes_livetv_proxy() : salvoProxy;
+  // CNC Verse (05/12): fonte cifrada com chaves (URL ou behaviorHints). So o
+  // proxy decifra (Samsung/LG nao recebem ClearKey): vai por ele sempre.
+  ClearKeys ckCanal;
+  int comChaves = proxyts_disponivel() && clearkey_da_fonte(s->url, &ckCanal) > 0;
+  if (comChaves) usarProxy = 1;
   // A source-specific diagnostic overrides the direct continuous-TS shortcut.
   if (salvoProxy == 1 && proxyts_disponivel() &&
       proxyts_candidata(s->url, s->mp4) &&
@@ -1337,7 +1343,7 @@ static const char *urlCanal(const Stream *s, char *buf, size_t n) {
     return buf;
   }
   // Confirmed TS already plays directly; avoid another probe and a local 302.
-  if (s->tsContinuo) {
+  if (s->tsContinuo && !comChaves) {
     proxyts_definir_cabecalhos("");
     return s->url;
   }
@@ -1353,8 +1359,8 @@ static const char *urlCanal(const Stream *s, char *buf, size_t n) {
     proxyts_definir_cabecalhos(canalCabs);
     snprintf(buf, n, "%s%s", PROXYTS_PREFIXO, s->url);
     canalViaProxy = 1;
-    printf("[canal] fonte de addon pelo proxy-ts%s\n",
-           s->cabecalhos[0] ? ", com os cabecalhos do addon" : "");
+    printf("[canal] fonte de addon pelo proxy-ts%s%s\n",
+           s->cabecalhos[0] ? ", com os cabecalhos do addon" : "", comChaves ? ", com chaves ClearKey" : "");
     fflush(stdout);
     if (canalAddon()) fontecab_log("canal", s->url, s->cabecalhos, canalCabs, "proxy-ts");
     return buf;

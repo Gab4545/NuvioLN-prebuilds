@@ -46,4 +46,12 @@ class ChaveClaraTest {
         assertEquals("AQID", ChaveClara.base64Url(byteArrayOf(1, 2, 3)))
         assertEquals("AQ", ChaveClara.base64Url(byteArrayOf(1)))
     }
+
+    @Test fun addonPairsFromBehaviorHints() {
+        val p = ChaveClara.dePares("$kid:$key;PHiIcKoRuyLMM91E7lX_Zg:$key, $kid2 : $key,bad:$key")
+        assertEquals(2, p.size)
+        assertEquals("3c788870,8dfc8dae", ChaveClara.kids(p))
+        assertTrue(ChaveClara.dePares(null).isEmpty())
+        assertTrue(ChaveClara.dePares("").isEmpty())
+    }
 }

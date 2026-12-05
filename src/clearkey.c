@@ -1,8 +1,9 @@
-// CLEARKEY: keys from the source URL. See clearkey.h.
+// CLEARKEY: keys from the source URL or the add-on's behaviorHints. See clearkey.h.
 #include "clearkey.h"
 #include <stdio.h>
 #include <string.h>
 #include <strings.h>
+#include <pthread.h>
 
 static int ckHex(int c) {
   return c >= '0' && c <= '9' ? c - '0' : c >= 'a' && c <= 'f' ? c - 'a' + 10 :
@@ -63,15 +64,88 @@ int clearkey_da_url(const char *url, ClearKeys *ck) {
     } else v[n++] = *p++;
   }
   v[n] = 0;
-  for (p = v; *p && ck->n < CLEARKEY_MAX;) {
-    const char *fim = p + strcspn(p, ","), *d = memchr(p, ':', (size_t)(fim - p));
+  return clearkey_de_pares(v, ck);
+}
+
+int clearkey_de_pares(const char *txt, ClearKeys *ck) {
+  const char *p;
+  memset(ck, 0, sizeof *ck);
+  for (p = txt ? txt : ""; *p && ck->n < CLEARKEY_MAX;) {
+    const char *fim = p + strcspn(p, ",;"), *d;
     ClearKeyPar par;
     while (*p == ' ') p++;
-    if (d && ckLer16(p, (size_t)(d - p), par.kid) && ckLer16(d + 1, (size_t)(fim - d - 1), par.key))
+    d = p < fim ? memchr(p, ':', (size_t)(fim - p)) : NULL;
+    if (d && ckLer16(p, (size_t)(d - p), par.kid) && ckLer16(d + 1, (size_t)(fim - d - 1), par.key) &&
+        !clearkey_achar(ck, par.kid))
       ck->p[ck->n++] = par;
     p = *fim ? fim + 1 : fim;
   }
   return ck->n;
+}
+
+void clearkey_texto(const ClearKeys *ck, char *dst, size_t n) {
+  size_t u = 0;
+  if (!n) return;
+  dst[0] = 0;
+  for (int i = 0; ck && i < ck->n && u + 67 < n; i++) {
+    char k[33], v[33];
+    clearkey_hex(ck->p[i].kid, k); clearkey_hex(ck->p[i].key, v);
+    u += (size_t)snprintf(dst + u, n - u, "%s%s:%s", i ? "," : "", k, v);
+  }
+}
+
+// --- registry: the add-on's behaviorHints.clearKeys, by source URL ----------
+// Memory only. The URL is kept as a 64-bit FNV-1a hash: no URL, token or key
+// ever goes to disk or to a log from here.
+#define CK_REG 32
+static struct { unsigned long long h; ClearKeys ck; } ckReg[CK_REG];
+static int ckRegProx;
+static pthread_mutex_t ckTrava = PTHREAD_MUTEX_INITIALIZER;
+
+static unsigned long long ckHash(const char *s) {
+  unsigned long long h = 1469598103934665603ULL;
+  for (; *s; s++) { h ^= (unsigned char)*s; h *= 1099511628211ULL; }
+  return h ? h : 1;
+}
+
+int clearkey_registrar(const char *url, const char *pares) {
+  ClearKeys ck;
+  unsigned long long h;
+  int i, novo = 1;
+  if (!url || !*url || !clearkey_de_pares(pares, &ck)) return 0;
+  ck.addon = 1;
+  h = ckHash(url);
+  pthread_mutex_lock(&ckTrava);
+  for (i = 0; i < CK_REG; i++)
+    if (ckReg[i].h == h) {
+      novo = memcmp(&ckReg[i].ck, &ck, sizeof ck) != 0;
+      ckReg[i].ck = ck;
+      break;
+    }
+  if (i == CK_REG) { ckReg[ckRegProx].h = h; ckReg[ckRegProx].ck = ck; ckRegProx = (ckRegProx + 1) % CK_REG; }
+  pthread_mutex_unlock(&ckTrava);
+  if (novo) {
+    char kids[96];
+    clearkey_kids(&ck, kids, sizeof kids);
+    printf("[clearkey] fonte do addon com %d chave(s) em behaviorHints (kid %s)\n", ck.n, kids);
+    fflush(stdout);
+  }
+  return ck.n;
+}
+
+int clearkey_do_registro(const char *url, ClearKeys *ck) {
+  unsigned long long h;
+  memset(ck, 0, sizeof *ck);
+  if (!url || !*url) return 0;
+  h = ckHash(url);
+  pthread_mutex_lock(&ckTrava);
+  for (int i = 0; i < CK_REG; i++) if (ckReg[i].h == h) { *ck = ckReg[i].ck; break; }
+  pthread_mutex_unlock(&ckTrava);
+  return ck->n;
+}
+
+int clearkey_da_fonte(const char *url, ClearKeys *ck) {
+  return clearkey_da_url(url, ck) || clearkey_do_registro(url, ck);
 }
 
 const unsigned char *clearkey_achar(const ClearKeys *ck, const unsigned char kid[16]) {

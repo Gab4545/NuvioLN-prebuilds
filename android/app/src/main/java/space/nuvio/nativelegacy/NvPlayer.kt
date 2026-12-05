@@ -180,6 +180,8 @@ object NvPlayer {
     // --- natives (src/video_android.c, Java_space_nuvio_nativelegacy_NvPlayer_*) ---
     @JvmStatic external fun nativeIniciar()
     @JvmStatic external fun nativeLimitedStatus(): Int
+    // The add-on's ClearKey pairs for a source URL (behaviorHints.clearKeys), "kid:key,..." or "". Secret.
+    @JvmStatic external fun nativeChavesClaras(url: String): String
     @JvmStatic external fun nativeTunneling(): Boolean
     @JvmStatic external fun nativeFrameRateMatch(): Int
     // Video fps from our MKV header probe (DefaultDuration): >0 fps, 0 still
@@ -1702,8 +1704,9 @@ object NvPlayer {
                 // nao empilhar outra rodada invisivel do Loader antes da
                 // maquina de reconexao 3/10/25 s do nucleo.
                 .setLoadErrorHandlingPolicy(PoliticaErroParalelo())
-                // CNC Verse ClearKey: keys from the URL's clearkey= (none: DRM_UNSUPPORTED as before).
-                .setDrmSessionManagerProvider(ChaveClara.provedor)
+                // CNC Verse ClearKey: keys from the URL's clearkey= or the add-on's behaviorHints
+                // (none: DRM_UNSUPPORTED as before).
+                .setDrmSessionManagerProvider(ChaveClara.provedor { nativeChavesClaras(it) })
                 .setDataSourceFactory(if (limited) DefaultDataSource.Factory(act, r.origem) else LivePlaylistDataSource.Factory(
                     DefaultDataSource.Factory(act, r.origem),
                     DefaultHttpDataSource.Factory().setAllowCrossProtocolRedirects(true)

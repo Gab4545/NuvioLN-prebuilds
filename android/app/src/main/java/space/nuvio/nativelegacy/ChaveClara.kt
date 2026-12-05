@@ -40,13 +40,7 @@ object ChaveClara {
         if (q < 0) return emptyList()
         val consulta = url.substring(q + 1).substringBefore('#')
         val bruto = consulta.split('&').firstOrNull { it.startsWith("clearkey=") }?.substring(9) ?: return emptyList()
-        return decodificar(bruto).split(',').mapNotNull { par ->
-            val d = par.indexOf(':')
-            if (d <= 0) return@mapNotNull null
-            val kid = bytes16(par.substring(0, d).trim()) ?: return@mapNotNull null
-            val chave = bytes16(par.substring(d + 1).trim()) ?: return@mapNotNull null
-            Par(kid, chave)
-        }.distinctBy { hex(it.kid) }
+        return dePares(decodificar(bruto))
     }
 
     /** "3c788870,8dfc8dae": the start of each KID, for the log. Never a key. */
@@ -58,16 +52,34 @@ object ChaveClara {
             "{\"kty\":\"oct\",\"kid\":\"${base64Url(it.kid)}\",\"k\":\"${base64Url(it.chave)}\"}"
         }
 
+    /** "kid:key,kid:key" (`,` or `;`, hex or base64url sides): the add-on's behaviorHints.clearKeys. */
+    fun dePares(txt: String?): List<Par> {
+        if (txt.isNullOrBlank()) return emptyList()
+        return txt.split(',', ';').mapNotNull { par ->
+            val d = par.indexOf(':')
+            if (d <= 0) return@mapNotNull null
+            val kid = bytes16(par.substring(0, d).trim()) ?: return@mapNotNull null
+            val chave = bytes16(par.substring(d + 1).trim()) ?: return@mapNotNull null
+            Par(kid, chave)
+        }.distinctBy { hex(it.kid) }
+    }
+
     /**
-     * For DefaultMediaSourceFactory: a ClearKey manager for an item whose URL carries keys, and
+     * For DefaultMediaSourceFactory: a ClearKey manager for an item whose URL carries keys, or whose
+     * add-on sent them in behaviorHints.clearKeys (`doAddon` asks the native core by URL), and
      * exactly what Media3's default provider gives the app's items otherwise (they never set a
      * DrmConfiguration): DRM_UNSUPPORTED.
      */
-    val provedor = DrmSessionManagerProvider { item: MediaItem ->
-        val pares = daUrl(item.localConfiguration?.uri?.toString())
+    fun provedor(doAddon: (String) -> String): DrmSessionManagerProvider = DrmSessionManagerProvider { item: MediaItem ->
+        val url = item.localConfiguration?.uri?.toString()
+        var origem = "URL"
+        val pares = daUrl(url).ifEmpty {
+            origem = "behaviorHints"
+            if (url == null) emptyList() else dePares(runCatching { doAddon(url) }.getOrNull())
+        }
         if (pares.isEmpty()) DrmSessionManager.DRM_UNSUPPORTED
         else {
-            Log.i("NvPlayer", "[clearkey] android: ${pares.size} chave(s), kid ${kids(pares)}")
+            Log.i("NvPlayer", "[clearkey] android: ${pares.size} chave(s) ($origem), kid ${kids(pares)}")
             Gerente(pares)
         }
     }

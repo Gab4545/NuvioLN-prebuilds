@@ -1,6 +1,7 @@
 // tests/cenc_ts.sh: the Live TV proxy over a ClearKey CENC fMP4 HLS (CNC Verse
 // JioTV+, 05/12). argv[1] = http base of the fixture server, argv[2] = work dir.
 #include "../src/proxyts.c"
+#include "../src/streams.h"
 #include <assert.h>
 int ajustes_livetv_resolucao(void) { return 0; }
 static int falhas;
@@ -92,6 +93,68 @@ int main(int argc, char **argv) {
   snprintf(arq, sizeof arq, "%s/semchave.ts", argv[2]);
   n = baixar(url, 4, arq);
   OK(n < 188 * 10, "sem chave na URL: nenhum TS (o app tenta a fonte direto)");
+  proxyts_parar();
+
+  // --- behaviorHints.clearKeys (o campo do NuvioTV): as tres formas ----------
+  { Stream *v = NULL;
+    char js[4096];
+    int n2;
+    snprintf(js, sizeof js,
+      "{\"streams\":["
+      "{\"name\":\"obj\",\"url\":\"http://h/obj.mpd\",\"behaviorHints\":{\"clearKeys\":{"
+        "\"3c78887036795a119afaab68e94818d5\":\"00112233445566778899aabbccddeeff\","
+        "\"8dfc8dae041853e2ba021f0c4f014dc8\":\"ffeeddccbbaa99887766554433221100\"}}},"
+      "{\"name\":\"arr\",\"url\":\"http://h/arr.mpd\",\"behaviorHints\":{\"clearKeys\":["
+        "{\"kid\":\"PHiIcDZ5WhGa-qto6UgY1Q\",\"k\":\"ABEiM0RVZneImaq7zN3u\\/w==\"},{\"kid\":\"x\"}]}},"
+      "{\"name\":\"txt\",\"url\":\"http://h/txt.mpd\",\"behaviorHints\":{\"clearKeys\":\"" KV ";" KA "\"}},"
+      "{\"name\":\"ruim\",\"url\":\"http://h/ruim.mpd\",\"behaviorHints\":{\"clearKeys\":{\"zz\":\"00\"}}},"
+      "{\"name\":\"nada\",\"url\":\"http://h/nada.mpd\",\"behaviorHints\":{\"proxyHeaders\":{\"request\":{\"clearKeys\":\"" KV "\"}}}},"
+      "{\"name\":\"live\",\"url\":\"%s/live.mpd\",\"behaviorHints\":{\"clearKeys\":\"" KV "," KA "\"}}"
+      "]}", argv[1]);
+    n2 = stream_extrair(js, "CNC", &v);
+    OK(n2 == 6, "behaviorHints: as seis fontes lidas");
+    OK(clearkey_do_registro("http://h/obj.mpd", &ck) == 2 && ck.addon && ck.p[1].kid[0] == 0x8d, "behaviorHints: objeto {kid: chave}");
+    OK(clearkey_do_registro("http://h/arr.mpd", &ck) == 1 && ck.p[0].kid[0] == 0x3c && ck.p[0].key[15] == 0xff,
+       "behaviorHints: lista [{kid, k}] (base64, \\/ escapado; par incompleto pulado)");
+    OK(clearkey_do_registro("http://h/txt.mpd", &ck) == 2, "behaviorHints: texto kid:chave;kid:chave");
+    OK(!clearkey_do_registro("http://h/ruim.mpd", &ck) && !clearkey_do_registro("http://h/nada.mpd", &ck) &&
+       !clearkey_do_registro("http://h/outra.mpd", &ck), "behaviorHints: invalido, aninhado ou outra URL nao tem chave");
+    OK(clearkey_da_fonte("http://h/obj.mpd?clearkey=" KV, &ck) == 1 && !ck.addon,
+       "clearkey_da_fonte: a URL vem antes do addon");
+    { char t[200]; clearkey_do_registro("http://h/txt.mpd", &ck); clearkey_texto(&ck, t, sizeof t);
+      OK(!strcmp(t, KV "," KA), "clearkey_texto: hex kid:chave para o Android"); }
+    free(v); }
+
+  // --- DASH ao vivo pelo proxy: chaves do addon (behaviorHints) -------------
+  snprintf(fonte, sizeof fonte, "%s/live.mpd", argv[1]);
+  assert(proxyts_url(fonte, url, sizeof url));
+  snprintf(arq, sizeof arq, "%s/dash.ts", argv[2]);
+  n = baixar(url, 8, arq);
+  { FILE *f = fopen(arq, "rb");
+    unsigned char *b = malloc(n > 0 ? (size_t)n : 1);
+    long bons = 0;
+    if (f && n > 0 && fread(b, 1, (size_t)n, f) == (size_t)n)
+      for (long i = 0; i + 188 <= n; i += 188) if (b[i] == 0x47) bons++;
+    if (f) fclose(f);
+    OK(n > 50000 && n % 188 == 0 && bons == n / 188 && pxPid(b) == 0,
+       "dash pelo proxy (chaves do addon): TS continuo, alinhado, abre com o PAT");
+    free(b); }
+  proxyts_parar();
+
+  // O mesmo MPD com clearkey= na URL (sem registro para ela).
+  snprintf(fonte, sizeof fonte, "%s/live.mpd?clearkey=" KV "," KA, argv[1]);
+  assert(proxyts_url(fonte, url, sizeof url));
+  snprintf(arq, sizeof arq, "%s/dashurl.ts", argv[2]);
+  n = baixar(url, 8, arq);
+  OK(n > 50000 && n % 188 == 0, "dash pelo proxy (chaves na URL): TS");
+  proxyts_parar();
+
+  // MPD sem chave nenhuma: o player vai direto, como antes.
+  snprintf(fonte, sizeof fonte, "%s/live.mpd?semchave=1", argv[1]);
+  assert(proxyts_url(fonte, url, sizeof url));
+  snprintf(arq, sizeof arq, "%s/dashsem.ts", argv[2]);
+  n = baixar(url, 4, arq);
+  OK(n < 188 * 10, "dash sem chave: redireciona o player (sem TS do proxy)");
   proxyts_parar();
 
   free(l);

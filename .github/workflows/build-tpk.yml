@@ -44,14 +44,22 @@ jobs:
       part: tpk
       artifact: p2p-engine-tpk
 
+  # libmpv.so for the mpv engine (NuvioTpk60 and NuvioTpk only; tools/mpv-tpk/build.sh).
+  mpv:
+    uses: ./.github/workflows/build-mpv-tpk.yml
+    with:
+      artifact: mpv-tpk
+
   build:
-    needs: engine
+    needs: [engine, mpv]
     runs-on: ubuntu-24.04
     timeout-minutes: 180
     env:
       NV_TPK_PACOTES: ${{ inputs.pacotes || 'NuvioTpk60 NuvioTpk65 NuvioTpk' }}
       # P2P engine from the engine job; tools/tpk.sh checks every 6+ package carries it.
       NUVIO_P2P_MOTOR: /home/runner/p2p-motor
+      # libmpv from the mpv job; tools/tpk.sh puts it in NuvioTpk60 and NuvioTpk.
+      NUVIO_MPV_TPK: /home/runner/mpv-tpk
       DOTNET_ROOT: ${{ github.workspace }}/.dotnet
       DOTNET_CLI_TELEMETRY_OPTOUT: "1"
       NUVIO_TPK_CACHE: ${{ github.workspace }}/.cache/nuvio-tpk
@@ -64,6 +72,12 @@ jobs:
         with:
           name: p2p-engine-tpk
           path: /home/runner/p2p-motor/tpk
+
+      - name: Download mpv
+        uses: actions/download-artifact@v4
+        with:
+          name: mpv-tpk
+          path: /home/runner/mpv-tpk
 
       # Audio from another source: the app state, the version list, the
       # add-on filter and the automatic match's pure part (seconds, no FFmpeg).

@@ -1,0 +1,95 @@
+name: Build mpv (TPK)
+
+# libmpv.so for the mpv engine of the Samsung .tpk (NuvioTpk60 and NuvioTpk),
+# built by tools/mpv-tpk/build.sh from the pinned commit of github.com/Namer03/mpv
+# (KhooLy's Tizen esplusplayer work + our fixes) with the webOS toolchain image
+# (tools/Dockerfile, aarch64 host, so an arm64 runner runs it natively).
+# Cached on the build script (which holds the pin) and this file, so only the
+# first run, or a new pin, compiles. Uploaded as the artifact named by `artifact`:
+# libmpv.so, include/mpv/*.h, licenses/, .pin.
+
+on:
+  workflow_call:
+    inputs:
+      artifact:
+        type: string
+        default: mpv-tpk
+  workflow_dispatch:
+    inputs:
+      artifact:
+        type: string
+        default: mpv-tpk
+
+permissions:
+  contents: read
+
+jobs:
+  mpv:
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 150
+    env:
+      MPV_ROOT: /home/runner/mpv-tpk
+      NV_JOBS: '4'
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Restore mpv cache
+        id: cache
+        uses: actions/cache/restore@v4
+        with:
+          path: /home/runner/mpv-tpk/out
+          key: mpv-tpk-${{ hashFiles('tools/mpv-tpk/build.sh', 'tools/Dockerfile', '.github/workflows/build-mpv-tpk.yml') }}
+
+      - uses: docker/setup-buildx-action@v3
+        if: steps.cache.outputs.cache-hit != 'true'
+
+      # Same image and cache scope as build-ipk.yml, so this is a cache load.
+      - name: Build the webOS SDK image
+        if: steps.cache.outputs.cache-hit != 'true'
+        uses: docker/build-push-action@v6
+        with:
+          context: tools
+          file: tools/Dockerfile
+          platforms: linux/arm64
+          tags: nuvio-webos-sdk
+          load: true
+          cache-from: type=gha,scope=webos-sdk
+
+      - name: Build libmpv
+        if: steps.cache.outputs.cache-hit != 'true'
+        run: |
+          set -o pipefail
+          mkdir -p "$MPV_ROOT"
+          bash tools/mpv-tpk/build.sh "$MPV_ROOT/work" 2>&1 | tee mpv.log
+          W="$MPV_ROOT/work"; O="$MPV_ROOT/out"
+          sudo rm -rf "$O"; mkdir -p "$O"
+          sudo cp -R "$W/libmpv.so" "$W/include" "$W/licenses" "$W/.pin" "$O/"
+          sudo chown -R "$USER" "$O"
+          find "$O" -type f | sed 's/^/  /'
+
+      - name: Save mpv cache
+        if: steps.cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: /home/runner/mpv-tpk/out
+          key: ${{ steps.cache.outputs.cache-primary-key }}
+
+      - name: Show build error summary
+        if: failure()
+        run: |
+          {
+            echo '### mpv build failed - last 80 lines'
+            echo '```'
+            tail -n 80 mpv.log 2>/dev/null
+            tail -n 80 /home/runner/mpv-tpk/work/build.log 2>/dev/null
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload mpv
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ inputs.artifact }}
+          path: /home/runner/mpv-tpk/out
+          include-hidden-files: true
+          if-no-files-found: error
+          retention-days: 3

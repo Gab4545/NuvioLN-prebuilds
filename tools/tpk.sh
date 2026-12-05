@@ -199,7 +199,25 @@ tools/env.sh --env-file "$ENVF"
 nv_p2p_resolver tpk
 P2P_VOL=""
 [ -n "$NV_P2P_DIR" ] && P2P_VOL="-v $NV_P2P_DIR:/p2p"
-ctr_run --rm --platform "$TPK_PLATFORM" --env-file "$ENVF" $P2P_VOL $DTS_VOL \
+# Motor mpv (claude/mpv-tizen-PLAN.md): libmpv.so de tools/mpv-tpk/build.sh (pasta em
+# NUVIO_MPV_TPK). So o cabecalho entra na compilacao (-DNV_MPV, src/video_mpv_tpk.c):
+# a libnuvio.so abre a libmpv.so por dlopen, sem NEEDED. A .so vai SO no lib/ do
+# NuvioTpk60 e do NuvioTpk (as TVs de teste); nos outros pacotes o dlopen falha e
+# a linha "Player engine" nao aparece. Sem a pasta, compila sem o motor mpv.
+NV_MPV_DIR=""
+if [ -n "${NUVIO_MPV_TPK:-}" ]; then
+  [ -f "$NUVIO_MPV_TPK/libmpv.so" ] && [ -f "$NUVIO_MPV_TPK/include/mpv/client.h" ] \
+    || { echo "NUVIO_MPV_TPK=$NUVIO_MPV_TPK sem libmpv.so/include (rode tools/mpv-tpk/build.sh)" >&2; exit 2; }
+  NV_MPV_DIR=$(cd "$NUVIO_MPV_TPK" && pwd)
+  echo "  motor mpv: $NV_MPV_DIR ($(cat "$NV_MPV_DIR/.pin" 2>/dev/null || echo sem pin))"
+else
+  echo "  motor mpv: DESLIGADO (sem NUVIO_MPV_TPK)"
+fi
+MPV_PACOTES="NuvioTpk60 NuvioTpk"
+MPV_VOL=""
+[ -n "$NV_MPV_DIR" ] && MPV_VOL="-v $NV_MPV_DIR:/mpv"
+ctr_run --rm --platform "$TPK_PLATFORM" --env-file "$ENVF" $P2P_VOL $MPV_VOL $DTS_VOL \
+  -e NUVIO_MPV="${NV_MPV_DIR:+1}" \
   -e NUVIO_BUILD_JOBS="${NUVIO_BUILD_JOBS:-6}" \
   -e NUVIO_SDK_ID="$(ctr_image_inspect "$TPK_IMAGE"):$CACHE:$NV_P2P_DIR" \
   -e NUVIO_P2P_MOTOR="${NV_P2P_DIR:+1}" \
@@ -236,6 +254,10 @@ ctr_run --rm --platform "$TPK_PLATFORM" --env-file "$ENVF" $P2P_VOL $DTS_VOL \
   # o -D tem de ir na linha de comando, SO para esse arquivo.
   P2P_CFLAGS=""
   [ "${NUVIO_P2P_MOTOR:-}" = "1" ] && P2P_CFLAGS="-DNV_P2P_MOTOR -DNV_P2P_MOTOR_DLOPEN -I/p2p/include"
+  MPV_CFLAGS=""
+  [ "${NUVIO_MPV:-}" = "1" ] && MPV_CFLAGS="-DNV_MPV -I/mpv/include"
+  if grep -l "NV_MPV" src/*.h src/dts/*.h >/dev/null 2>&1; then
+    echo "NV_MPV num .h: use so em .c (um objeto comum reaproveitado levaria o motor para outra .so)" >&2; exit 1; fi
   FLAGS="$CFLAGS -DNV_TPK $ASS_CFLAGS -include src/tpk.h -fvisibility=hidden -Wno-unused-result $NUVIO_EXTRA_CFLAGS"
   # DTS/TrueHD -> AC3: o FFmpeg montado em /dts (bloco [deps] acima; ausente com
   # NV_TPK_SEM_DTS=1). -DNV_DTS_FFMPEG vale para as duas .so; com NV_TPK40_SEM_FFMPEG=1 o
@@ -248,11 +270,11 @@ ctr_run --rm --platform "$TPK_PLATFORM" --env-file "$ENVF" $P2P_VOL $DTS_VOL \
   fi
   if grep -l NV_DTS_FFMPEG src/*.h src/dts/*.h >/dev/null 2>&1; then
     echo "NV_DTS_FFMPEG num .h: um objeto comum levaria o FFmpeg para uma .so sem ele (use so em .c)" >&2; exit 1; fi
-  KEY=$( { cat /tmp/flags; sha256sum tools/tpk.sh tools/native-objects.mk; printf "%s" "$NUVIO_SDK_ID|$FLAGS|$P2P_CFLAGS|$DTS_CFLAGS"; } | sha256sum | cut -d" " -f1)
+  KEY=$( { cat /tmp/flags; sha256sum tools/tpk.sh tools/native-objects.mk; printf "%s" "$NUVIO_SDK_ID|$FLAGS|$P2P_CFLAGS|$DTS_CFLAGS|$MPV_CFLAGS"; } | sha256sum | cut -d" " -f1)
   O="build/tpk/objects/$KEY/common"; O40="build/tpk/objects/$KEY/tpk40"
   SOURCES=$(ls src/*.c src/dts/*.c | grep -v "src/video_tizen.c")
   make -s -f tools/native-objects.mk -j "$NUVIO_BUILD_JOBS" CC=gcc OBJDIR="$O" SOURCES="$SOURCES" \
-    NATIVE_FLAGS="$FLAGS $P2P_CFLAGS $DTS_CFLAGS @/tmp/flags -I/deps/include -I/deps/include/SDL2" MOTOR_FLAGS=-D_GNU_SOURCE
+    NATIVE_FLAGS="$FLAGS $P2P_CFLAGS $DTS_CFLAGS $MPV_CFLAGS @/tmp/flags -I/deps/include -I/deps/include/SDL2" MOTOR_FLAGS=-D_GNU_SOURCE
   # Preserva a ordem original de link (basename alfabetico), inclusive dts/.
   ORDER=$(for f in $SOURCES; do echo "$(basename "$f") $f"; done | sort | cut -d" " -f2)
   OBJECTS=""
@@ -393,6 +415,10 @@ for p in $PACOTES; do
     cp "$SAIDA/libnuvio.so" "$H/lib/"
     # Motor P2P (6+): a .so ao lado da libnuvio.so, aberta por dlopen.
     [ -n "$NV_P2P_DIR" ] && cp "$NV_P2P_DIR/libnuvio_engine.so" "$H/lib/"
+    # Motor mpv: so nos pacotes de teste (MPV_PACOTES), com a licenca (GPL) dele.
+    if [ -n "$NV_MPV_DIR" ] && grep -qw "$p" <<<"$MPV_PACOTES"; then
+      cp "$NV_MPV_DIR/libmpv.so" "$H/lib/"
+    fi
   fi
   cp -R "$ARTE" "$H/res/art"
   # Versao EMPACOTADA para a auto-atualizacao (tizen-tpk/Carga.cs): o host so
@@ -401,6 +427,10 @@ for p in $PACOTES; do
   cp -R deploy/app/fonts "$H/res/fonts"
   # Avisos de licenca de terceiros (libtorrent, Boost, OpenSSL, nuvio-engine).
   cp -R deploy/app/licencas "$H/res/licencas"
+  if [ -n "$NV_MPV_DIR" ] && grep -qw "$p" <<<"$MPV_PACOTES" && [ -d "$NV_MPV_DIR/licenses" ]; then
+    mkdir -p "$H/res/licencas/mpv"; cp -R "$NV_MPV_DIR/licenses/." "$H/res/licencas/mpv/"
+    printf "%s\n" "https://github.com/Namer03/mpv $(cat "$NV_MPV_DIR/.pin" 2>/dev/null)" > "$H/res/licencas/mpv/SOURCE.txt"
+  fi
   # FFmpeg do DTS -> AC3 (LGPL): texto da licenca e a procedencia exata, em todo pacote
   # cuja .so o leva (o 4/5 tambem, a menos de NV_TPK40_SEM_FFMPEG=1).
   if [ -n "$DTS_VOL" ] && { [ "$p" != NuvioTpk40 ] || [ -n "$FF40" ]; }; then
@@ -459,6 +489,14 @@ for T in "$SAIDA"/*.tpk; do
          grep -qE " lib/libnuvio_engine.so$" <<<"$L" || { echo "$T sem lib/libnuvio_engine.so (motor P2P configurado)" >&2; exit 1; }
        fi ;;
   esac
+  # Motor mpv: os pacotes de teste levam a libmpv.so; os outros, nunca.
+  if [ -n "$NV_MPV_DIR" ]; then
+    case "$T" in
+      *-NuvioTpk60.tpk|*-NuvioTpk.tpk|*-NuvioTpk-texto.tpk)
+        grep -qE " lib/libmpv.so$" <<<"$L" || { echo "$T sem lib/libmpv.so (motor mpv configurado)" >&2; exit 1; } ;;
+      *) ! grep -qE " lib/libmpv.so$" <<<"$L" || { echo "$T leva a libmpv.so (so NuvioTpk60/NuvioTpk)" >&2; exit 1; } ;;
+    esac
+  fi
   echo "  $T ($(du -h "$T" | cut -f1))"
 done
 # O NuvioTpk40 tem de levar a .so SEM TLS, e os outros a de sempre (bytes iguais).

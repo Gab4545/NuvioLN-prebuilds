@@ -29,6 +29,12 @@ int main(int argc, char **argv) {
   long n;
   if (argc != 3 || !l) return 2;
 
+  // --- pxHost: o host da URL para o log, nunca usuario e senha ---------------
+  { char h[96];
+    OK(!strcmp(pxHost("http://usu:senha@painel.tv:8080/live/a.m3u8", h, sizeof h), "painel.tv") &&
+       !strcmp(pxHost("https://cdn.x/a@b/seg.m4s?t=1", h, sizeof h), "cdn.x") &&
+       !strcmp(pxHost("http://usu@cdn.y/v.mpd", h, sizeof h), "cdn.y"), "pxHost: so o host, sem usuario e senha"); }
+
   // --- clearkey_da_url ----------------------------------------------------
   OK(clearkey_da_url("http://h/d/master.m3u8?d=x&clearkey=" KV "," KA "&h_User-Agent=a", &ck) == 2 &&
      ck.p[1].kid[0] == 0x8d && ck.p[1].key[15] == 0x00 && ck.p[0].key[0] == 0x00 && ck.p[0].key[1] == 0x11,

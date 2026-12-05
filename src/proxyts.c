@@ -578,7 +578,11 @@ static unsigned char *pxBaixarCancelavel(PxConexao *c, const char *url, int segu
 
 static const char *pxHost(const char *url, char *d, size_t n) {
   const char *h = url ? strstr(url, "://") : NULL;
+  const char *a;
   h = h ? h + 3 : (url ? url : "");
+  // "usuario:senha@host" (Xtream): so o host vai para o log.
+  a = memchr(h, '@', strcspn(h, "/?#"));
+  if (a) h = a + 1;
   snprintf(d, n, "%.*s", (int)strcspn(h, "/?#:@"), h);
   return d;
 }

@@ -8,7 +8,7 @@
 // mostly downloads as fast as playback reads, so the speed is the scene's
 // bitrate, not the link's (Homatics log 27/11/2026: 15 s buffer, no stall,
 // 66.6 < 71.8 Mbps flagged and autoplay dropped a good source).
-// Startup: windows before the first frame are not judged, and a window whose
+// Startup: a window that closes before the first frame is not judged, and one whose
 // buffer rose by REDEFIT_SOBE_MS is never a deficit: media piled up faster than
 // it played, whatever the speed vs the file's average bitrate says (SEI box log
 // 05/12/2026: three 68 Mbps remuxes, buffer 0.6 -> 1.1 -> 3.7 s, all flagged

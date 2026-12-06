@@ -319,7 +319,16 @@ typedef struct {
   int  epgResolvidos, epgCom, epgPor[EPG_M_MANUAL + 1];
   char urlTvg[1024];            // M3U: url-tvg do cabecalho (nunca em log)
   int  fusoS;                   // deslocamento da grade (M6), das prefs
+  int  rej[13];                 // diagnostico: por que canais recebidos nao entraram (REJ_*)
 } GFonteLtv;
+// Diagnostico (log `[ltv] fonte=... rej=`): um canal valido recebido da fonte
+// que nao chegou a lista, e em que filtro ele caiu.
+enum { REJ_SEL_LER, REJ_SEL_ADD, REJ_CAT_OCULTA, REJ_CANAL_OCULTO, REJ_QUALIDADE, REJ_DUP,
+       REJ_TETO, REJ_CAND, REJ_SEM_CAT, REJ_FIM_SEL, REJ_FIM_OCULTO, REJ_FIM_TETO, REJ_PUBLICAR, REJ_N };
+static const char *const rejNome[REJ_N] = { "grupos-escolhidos(carga)", "grupos-escolhidos(add)",
+  "categoria-oculta", "canal-oculto", "qualidade", "duplicado", "teto", "candidatos", "sem-categoria",
+  "final-grupos", "final-oculto", "final-teto", "publicar" };
+#define REJ(f, k) (sLtvF[f].rej[k]++)
 
 // Publicados (so o fio de desenho le).
 static GCanal *canais;   static int nCanais, capCanais;
@@ -607,20 +616,21 @@ static int sCanalAdd(int f, const GCru *c) {
   }
   if (!sLtvF[f].deCache &&
       (sFltLive.modo != GF_TODAS || sFltLive.nCat || sFltLive.nCan || sCategoriasTemOcultas())) cacheCru(f, original, c);
-  if (ns && !pendente && !nomeNaLista(grupo, sel, ns)) return 0;
-  if (sCategoriaOculta(f,grupo)) { sFiltrados++; return 0; }
+  if (ns && !pendente && !nomeNaLista(grupo, sel, ns)) { REJ(f, REJ_SEL_ADD); return 0; }
+  if (sCategoriaOculta(f,grupo)) { sFiltrados++; REJ(f, REJ_CAT_OCULTA); return 0; }
   // Skip known invisible entries without spending the bounded candidate budget.
-  if (guiafiltro_canal_oculto_fonte(&sFltLive, sLtvF[f].chave, c->id)) { sFiltrados++; return 0; }
+  if (guiafiltro_canal_oculto_fonte(&sFltLive, sLtvF[f].chave, c->id)) { sFiltrados++; REJ(f, REJ_CANAL_OCULTO); return 0; }
   int velho = -1;
   int quem = guiafiltro_avaliar(&sFltLive, &sDup, f, grupo, c->id, c->nome, sLtvF[f].nome, &velho);
-  if (quem == GF_FORA) { sFiltrados++; return 0; }
+  if (quem == GF_FORA) { sFiltrados++; REJ(f, REJ_QUALIDADE); return 0; }
   if (quem == GF_FORA_DUP) {
+    REJ(f, REJ_DUP);
     if (velho >= 0) sAltAdd(sCanais[velho].id, c->id, c->nome);
     return 0;
   }
   if (quem != GF_TROCA &&
       (sCotaCompleta() || sNCanais >= G_CANDIDATOS_MAX || (pendente && sPendentes >= G_MAX_PENDENTES))) {
-    sLtvF[f].cortada = 1; return 0;
+    sLtvF[f].cortada = 1; REJ(f, REJ_TETO); return 0;
   }
   // Stable rows cannot free slots later. Keep scanning for inventory and filters.
   if (quem != GF_TROCA && sFltLive.modo != GF_PREFERIR_4K && !ajustes_livetv_sugerir()) {
@@ -631,11 +641,11 @@ static int sCanalAdd(int f, const GCru *c) {
     }
     if (sNCanais >= sTeto ||
         (!found && nc >= GUIACORTE_MAX_CAT)) {
-      sLtvF[f].cortada = 1; return 0;
+      sLtvF[f].cortada = 1; REJ(f, REJ_CAND); return 0;
     }
   }
   cat = sCatDe(f, grupo);
-  if (cat < 0) return 0;
+  if (cat < 0) { REJ(f, REJ_SEM_CAT); return 0; }
   if (sNCanais >= sCapCanais) {
     int cap = sCapCanais ? sCapCanais * 2 : 512;
     GCanal *no = realloc(sCanais, sizeof *no * (size_t)cap);
@@ -1432,7 +1442,7 @@ static int lerPagina(const GFonte *f, int fl, int skip, int *novos) {
       c.sug = semCat;
       sLtvF[fl].total++;
       { int gi = sGrupoInfo(fl, gen, 1);
-        if (nsel && !(semCat && ajustes_livetv_sugerir()) && !nomeNaLista(gen, sel, nsel)) { if (gi >= 0) sLtvF[fl].gi[gi].entra = 0; }
+        if (nsel && !(semCat && ajustes_livetv_sugerir()) && !nomeNaLista(gen, sel, nsel)) { REJ(fl, REJ_SEL_LER); if (gi >= 0) sLtvF[fl].gi[gi].entra = 0; }
         else if (sCanalAdd(fl, &c)) (*novos)++;
         else {
           int resolvido = 0;
@@ -1443,6 +1453,7 @@ static int lerPagina(const GFonte *f, int fl, int skip, int *novos) {
     }
     p = js_prox(fim);
   }
+  printf("[ltv] pagina fonte=%s catalogo=%s skip=%d metas=%d novos=%d\n", sLtvF[fl].chave, f->id, skip, n, *novos);
   free(corpo);
   return n;
 }
@@ -2229,11 +2240,13 @@ static void empacotar(void) {
   }
   nLogoM3u = nLogoVar = 0;  // Invalidate indexes even if repacking runs out of memory.
   // Apply current visibility rules even when an offline refresh keeps this list.
+  for (i = 0; i < nLtvF; i++) ltvF[i].rej[REJ_PUBLICAR] = 0;
   for (i = 0, w = 0; i < nCanais; i++)
     if (fonteAtiva(canais[i].fonte) && (!canais[i].base[0] || (baseLigada(canais[i].base) && !baseOculta(canais[i].base))) &&
         !guiafiltro_canal_oculto_fonte(&fltLive, ltvF[canais[i].fonte].chave, canais[i].id) &&
         !(canais[i].cat >= 0 && guiafiltro_cat_oculta(&fltLive, cats[canais[i].cat].nome)))
       canais[w++] = canais[i];
+    else if (canais[i].fonte >= 0 && canais[i].fonte < nLtvF) ltvF[canais[i].fonte].rej[REJ_PUBLICAR]++;
   nCanais = w;
   for (i = 0; i < nLtvF; i++) {
     LtvPref *p = ltv_pref(ltvF[i].chave, 0);
@@ -2299,9 +2312,9 @@ static void selecionarSecoes(void) {
     GCanal *g = &sCanais[i];
     const char *sel[256];
     int ns = sGruposEscolhidos(g->fonte, sel, 256);
-    if (ns && !nomeNaLista(sCats[g->cat].nome, sel, ns)) continue;
+    if (ns && !nomeNaLista(sCats[g->cat].nome, sel, ns)) { REJ(g->fonte, REJ_FIM_SEL); continue; }
     if (sCategoriaOculta(g->fonte,sCats[g->cat].nome) || guiafiltro_cat_oculta(&sFltLive, sCats[g->cat].nome) ||
-        guiafiltro_canal_oculto_fonte(&sFltLive, sLtvF[g->fonte].chave, g->id)) { sFiltrados++; continue; }
+        guiafiltro_canal_oculto_fonte(&sFltLive, sLtvF[g->fonte].chave, g->id)) { sFiltrados++; REJ(g->fonte, REJ_FIM_OCULTO); continue; }
     sCanais[w++] = *g;
   }
   guiafiltro_dup_zerar(&sDup);
@@ -2311,7 +2324,7 @@ static void selecionarSecoes(void) {
     GCanal *g = &sCanais[i];
     for (j = 0; j < nc && visiveis[j] != g->cat; j++) {}
     if ((j == nc && nc >= GUIACORTE_MAX_CAT) || w >= sTeto) {
-      sLtvF[g->fonte].cortada = 1; continue;
+      sLtvF[g->fonte].cortada = 1; REJ(g->fonte, REJ_FIM_TETO); continue;
     }
     if (j == nc) visiveis[nc++] = g->cat;
     sCanais[w++] = *g;
@@ -2547,10 +2560,15 @@ static void publicar(void) {
          nCanais, nCats, nLtvF, tetoCarga, nFavOrd, igual ? ", igual a da tela" : "");
   // Uma linha por fonte: chave e contas, nunca URL nem credencial (M6).
   for (i = 0; i < nLtvF; i++)
-    printf("[ltv] fonte=%s tipo=%s canais=%d/%d grupos=%d%s%s%s\n", ltvF[i].chave,
+  { char rj[256] = ""; size_t u = 0;
+      for (int k = 0; k < REJ_N; k++)
+        if (ltvF[i].rej[k] && u < sizeof rj - 40)
+          u += (size_t)snprintf(rj + u, sizeof rj - u, "%s%s:%d", u ? "," : "", rejNome[k], ltvF[i].rej[k]);
+      printf("[ltv] fonte=%s tipo=%s canais=%d/%d grupos=%d%s%s%s%s%s\n", ltvF[i].chave,
            ltv_tipo_nome(ltvF[i].tipo), ltvF[i].nCanais, ltvF[i].total, ltvF[i].nGrupos,
            ltvF[i].cortada ? " cortada=sim" : "", ltvF[i].deCache ? " lista=cache" : "",
-           ltvF[i].saude == LTV_SAUDE_FORA ? " estado=fora" : "");
+           ltvF[i].saude == LTV_SAUDE_FORA ? " estado=fora" : "",
+           rj[0] ? " rej=" : "", rj); }
   printf("[ltv] memoria da lista: %lu KB de texto + %lu KB de canais\n",
          (unsigned long)(ltv_arena_bytes(&arena) / 1024),
          (unsigned long)(sizeof(GCanal) * (size_t)capCanais / 1024));
